@@ -1605,6 +1605,93 @@ static bool hy4_fill_experts(uint8_t *dst, int fd, const uint64_t src[3], const 
     return true;
 }
 
+/* Retain whole expert triples. Each 512-slot pool can serve any layer
+ * mapped to it. Publish no slot until all three projections succeeded. */
+enum { HY4_RUN=16, HY4_SLOTS=HY4_STREAM_NE };
+typedef struct {
+    uint16_t key[HY4_SLOTS], prev[HY4_SLOTS], next[HY4_SLOTS], first;
+    bool ready;
+} hy4_pool;
+static struct {
+    hy4_pool bank[HY4_STREAM_MAX];
+    uint16_t index[HY4_STREAM_MAX*HY4_SLOTS];
+    uint8_t *scratch;
+    uint64_t hit, miss, bytes;
+} g_hy4_lru;
+
+static void hy4_touch(hy4_pool *p, unsigned slot) {
+    unsigned a=p->prev[slot], b=p->next[slot];
+    if (p->first==slot) { p->first=b; return; }
+    p->next[a]=b; p->prev[b]=a;
+    a=p->prev[p->first];
+    p->next[a]=slot; p->prev[slot]=a;
+    p->next[slot]=p->first; p->prev[p->first]=slot;
+}
+
+static bool hy4_pool_fill(unsigned idx, unsigned il, uint8_t *dst, int fd,
+                          const uint64_t src[3], int32_t *ids, size_t count) {
+    const size_t page=vm_kernel_page_size, stride=HY4_STREAM_STRIDE;
+    hy4_pool *p=&g_hy4_lru.bank[idx];
+    if (!ids || !dst || fd<0 || il>=HY4_STREAM_MAX) return false;
+    if (!p->ready) {
+        for (unsigned i=0; i<HY4_SLOTS; ++i) {
+            p->prev[i]=(i+HY4_SLOTS-1)%HY4_SLOTS;
+            p->next[i]=(i+1)%HY4_SLOTS;
+        }
+        p->ready=true;
+    }
+    unsigned base=il*HY4_SLOTS;
+    uint8_t need[HY4_SLOTS]={0};
+    uint16_t slot[HY4_SLOTS];
+    /* Pin hits before replacing victims. Each ID occurs at most once
+     * in this plan even when many tokens select it. */
+    for (size_t i=0; i<count; ++i) {
+        if (ids[i]==-1) continue;
+        unsigned e=ids[i];
+        if (e>=HY4_SLOTS) return false;
+        if (need[e]) continue;
+        unsigned at=g_hy4_lru.index[base+e];
+        if (p->key[at]==base+e+1) {
+            slot[e]=at;
+            need[e]=1;
+            hy4_touch(p,at);
+            ++g_hy4_lru.hit;
+        } else need[e]=2;
+    }
+    for (unsigned e=0; e<HY4_SLOTS; ++e) if (need[e]==2) {
+        slot[e]=p->first;
+        p->key[slot[e]]=0;
+        hy4_touch(p,slot[e]);
+        ++g_hy4_lru.miss;
+    }
+    for (unsigned b=0; b<3; ++b) {
+        uint8_t *bank=dst+b*(stride*HY4_SLOTS+page);
+        for (unsigned e=0; e<HY4_SLOTS;) {
+            if (need[e]!=2) { ++e; continue; }
+            unsigned start=e++;
+            while (e<HY4_SLOTS && e-start<HY4_RUN && need[e]==2) ++e;
+            uint64_t off=src[b]+start*stride;
+            size_t lead=off%page, len=((e-start)*stride+lead+page-1)/page*page;
+            for (size_t n=0; n<len;) {
+                ++g_hy4_stream.calls;
+                ssize_t got=pread(fd,g_hy4_lru.scratch+n,len-n,(off_t)(off-lead+n));
+                if (got<0 && errno==EINTR) continue;
+                if (got<=0) return false;
+                n+=(size_t)got;
+            }
+            g_hy4_lru.bytes+=len;
+            for (unsigned j=start; j<e; ++j)
+                memcpy(bank+slot[j]*stride,g_hy4_lru.scratch+lead+(j-start)*stride,stride);
+        }
+    }
+    for (unsigned e=0; e<HY4_SLOTS; ++e) if (need[e]==2) {
+        g_hy4_lru.index[base+e]=slot[e];
+        p->key[slot[e]]=base+e+1;
+    }
+    for (size_t i=0; i<count; ++i) if (ids[i]>=0) ids[i]=slot[ids[i]];
+    return true;
+}
+
 static uint64_t hy4_bank_bytes(void) {
     return 3ull * (HY4_STREAM_NE * HY4_STREAM_STRIDE + vm_kernel_page_size);
 }
@@ -1612,6 +1699,7 @@ static uint64_t hy4_bank_bytes(void) {
 static void hy4_drop_bank(unsigned i) {
     if (g_hy4_stream.banks[i]) ds4_gpu_tensor_free(g_hy4_stream.banks[i]);
     g_hy4_stream.banks[i] = NULL;
+    memset(&g_hy4_lru.bank[i],0,sizeof g_hy4_lru.bank[i]);
     free(g_hy4_stream.owner[i]);
     g_hy4_stream.owner[i] = NULL;
 }
@@ -1701,7 +1789,10 @@ static bool hy4s_ffn(hy4_spec_ctx *s, uint32_t il, uint32_t n) {
             uint64_t begin = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
             unsigned idx = ok ? hy4_select_bank(il) : 0;
             staged = g_hy4_stream.banks[idx];
-            HY4_STEP(hy4_fill_experts(ds4_gpu_tensor_contents(staged), m->hy4_source-1, src, ds4_gpu_tensor_contents(selU),
+            if (g_hy4_lru.scratch) {
+                HY4_STEP(hy4_pool_fill(idx, il, ds4_gpu_tensor_contents(staged), m->hy4_source-1, src,
+                                       ds4_gpu_tensor_contents(selU), (size_t)n*K), "remapped expert triples");
+            } else HY4_STEP(hy4_fill_experts(ds4_gpu_tensor_contents(staged), m->hy4_source-1, src, ds4_gpu_tensor_contents(selU),
                                      (size_t)n*K, HY4_STREAM_STRIDE, vm_kernel_page_size,
                                      g_hy4_stream.owner[idx], il+1), "selected expert copies");
             g_hy4_stream.fill_ns += clock_gettime_nsec_np(CLOCK_UPTIME_RAW)-begin;
@@ -2561,7 +2652,7 @@ static void hy4_plan_stream(const ds4_model *m) {
             if (t->type != 16 || t->bytes != bank || t->abs_offset > m->size || bank > m->size - t->abs_offset)
                 ds4_die("Hy4: invalid LT12 extent");
             g_hy4_stream.source[il][b] = t->abs_offset;
-            g_hy4_stream.slot[il][b] = hy4_bank_slot(b, t->abs_offset, HY4_STREAM_STRIDE, vm_kernel_page_size);
+            g_hy4_stream.slot[il][b] = hy4_bank_slot(b, g_hy4_lru.scratch ? 0 : t->abs_offset, HY4_STREAM_STRIDE, vm_kernel_page_size);
             uint32_t k=n++;
             while (k && omitted[k-1] > t->abs_offset) { omitted[k] = omitted[k-1]; --k; }
             omitted[k] = t->abs_offset;
@@ -2897,6 +2988,12 @@ static uint64_t hy4_memory_plan(const ds4_model *m, bool resident_ngrams) {
     if (actual > base) planned = ds4_add_sat_u64(planned, actual - base);
     if (resident_ngrams && m->ngram_tensor)
         planned = ds4_add_sat_u64(planned, m->ngram_tensor->bytes);
+    if (getenv("DS4_M1_POOL") && getenv("DS4_M1_STREAM_LAYERS")) {
+        size_t n=HY4_RUN*HY4_STREAM_STRIDE+2*vm_kernel_page_size;
+        if (posix_memalign((void **)&g_hy4_lru.scratch,vm_kernel_page_size,n))
+            ds4_die("Hy4: cannot allocate staging scratch");
+        planned=ds4_add_sat_u64(planned,n+sizeof g_hy4_lru);
+    }
     hy4_plan_stream(m);
     if (g_hy4_stream.saved > planned) ds4_die("Hy4: invalid streaming budget");
     planned -= g_hy4_stream.saved;
@@ -3295,6 +3392,7 @@ static int hy4_serve(ds4_model *m, const ds4_weights *w) {
         }
         /* rows before stop_at are fed (the trunk's and the draft block's caches hold them); the token at stop_at is the pending one */
         fed = stop_at;
+        if (g_hy4_lru.scratch) fprintf(stderr,"pool hits %llu misses %llu bytes %llu\n",g_hy4_lru.hit,g_hy4_lru.miss,g_hy4_lru.bytes);
         if (g_hy4_stream.layers)
             fprintf(stderr, "hy4 cache: banks %u hit %llu miss %llu reads %llu fill_ns %llu\n",
                     g_hy4_stream.capacity, g_hy4_stream.hits, g_hy4_stream.misses,
@@ -3314,6 +3412,8 @@ static int hy4_serve(ds4_model *m, const ds4_weights *w) {
     dispatch_release(g_hy4_host.ng_group);
     free(s->views);
     for (unsigned i=0; i<g_hy4_stream.capacity; ++i) hy4_drop_bank(i);
+    free(g_hy4_lru.scratch);
+    memset(&g_hy4_lru,0,sizeof g_hy4_lru);
     memset(&g_hy4_host, 0, sizeof g_hy4_host);
     if (!feof(stdin) || ferror(stdin)) {
         fprintf(stderr, "hy4 serve: input stream failed\n");
