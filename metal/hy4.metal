@@ -1264,23 +1264,24 @@ kernel void kernel_hy4n_tmac_down(
         device const half    * L_od   [[buffer(4)]],
         device const int32_t * ids    [[buffer(5)]],
         device       float   * dst    [[buffer(6)]],
+        device const float   * weights [[buffer(7)]],
         uint3  tgpig [[threadgroup_position_in_grid]],
         ushort tiisg [[thread_index_in_simdgroup]],
         ushort sgitg [[simdgroup_index_in_threadgroup]]) {
     const uint half_ = tiisg >> 4;
     const uint lane  = tiisg & 15u;
     const uint row0  = (tgpig.x * (uint)a.nsg + sgitg) * 8u + half_ * 4u;
-    const uint iid1_loc = tgpig.z / a.ne20;
-    const uint idx      = tgpig.z % a.ne20;
-    const uint iid1     = a.t0 + iid1_loc;
-    const int32_t i02   = ids[(ulong)iid1 * a.nb21_i32 + idx];
-    device float * dst_row = dst + (ulong)iid1 * a.nb2_f32 + (ulong)idx * a.nb1_f32;
-    if (i02 < 0) {
-        if (row0 < a.M && lane == 0) {
-            for (uint r = 0u; r < 4u; ++r) if (row0 + r < a.M) dst_row[row0 + r] = 0.0f;
-        }
-        return;
-    }
+    // A zero output slot stride denotes a direct token reduction.
+    const bool fuse = a.nb2_f32 == 0;
+    const uint iid1_loc = fuse ? tgpig.z : tgpig.z / a.ne20;
+    const uint iid1 = a.t0 + iid1_loc;
+    const uint start = fuse ? 0u : tgpig.z % a.ne20;
+    threadgroup half sh_le[16 * 130];
+    threadgroup half sh_lo[16 * 130];
+    float total[4] = {};
+    for (uint idx=start; idx < (fuse ? a.ne20 : start+1u); ++idx) {
+    const int32_t i02 = ids[(ulong)iid1 * a.nb21_i32 + idx];
+    if (i02 < 0) continue;
     const uint nw   = a.D >> 5;
     const uint nblk = a.D >> 8;
     const uint vec  = (idx % a.ne11) + iid1_loc * a.ne11;
@@ -1290,8 +1291,6 @@ kernel void kernel_hy4n_tmac_down(
     device const uint2 * bm0 = P_bits + (a.exp_stride_u2 ? ((ulong)i02 * a.exp_stride_u2 + (ulong)min(row0, a.M - 1u) * nw) : (((ulong)i02 * a.M + min(row0, a.M - 1u)) * nw));
     device const half  * sm0 = scales + (a.exp_stride_u2 ? ((ulong)i02 * (a.exp_stride_u2 * 4u) + (ulong)min(row0, a.M - 1u) * nblk) : (((ulong)i02 * a.M + min(row0, a.M - 1u)) * nblk));
 
-    threadgroup half sh_le[16 * 130];
-    threadgroup half sh_lo[16 * 130];
     float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     const uint lk = tid >> 4;
     const uint lo = (tid & 15u) * 8u;
@@ -1344,9 +1343,16 @@ kernel void kernel_hy4n_tmac_down(
             float v = acc[r];
             v += simd_shuffle_xor(v, 8); v += simd_shuffle_xor(v, 4);
             v += simd_shuffle_xor(v, 2); v += simd_shuffle_xor(v, 1);
-            if (lane == 0) dst_row[row0 + r] = v;
+            if (lane == 0) {
+                if (fuse) total[r] += weights[(ulong)iid1*a.nb21_i32+idx] * v;
+                else total[r] = v;
+            }
         }
     }
+    if (fuse && idx+1u < a.ne20) threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    const ulong off = fuse ? (ulong)iid1*a.M : (ulong)iid1*a.nb2_f32+(ulong)start*a.nb1_f32;
+    if (lane == 0) for (uint r=0; r<4 && row0+r<a.M; ++r) dst[off+row0+r]=total[r];
 }
 
 kernel void kernel_hy4n_tmac_gus(

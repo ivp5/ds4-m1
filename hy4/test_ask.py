@@ -1,12 +1,32 @@
 """Check the repair handoff without loading a model or executing a proposal."""
 import unittest
 from unittest.mock import mock_open, Mock
-from ask import FunctionEdit, proposed_python, save_change
+from ask import resolve, unique, FunctionEdit, proposed_python, save_change
 
 
 def response(source):
     fence = chr(96) * 3
     return fence + "python\n" + source + "\n" + fence
+
+
+class Evidence(unittest.TestCase):
+    def test_all_binary_three_candidate_verdicts(self):
+        # Independent integer oracle. Order of case IDs is irrelevant.
+        def evidence(code):
+            return {str(i):str((code>>i)&1) for i in range(3)}
+        for mask in range(4096):
+            target = mask & 7
+            trials = [(mask>>shift)&7 for shift in (3,6,9)]
+            got = resolve(dict(expected=evidence(target),
+                               observed={str(i):evidence(v) for i,v in enumerate(trials)}))
+            self.assertEqual(got,dict(matches=[str(i) for i,v in enumerate(trials) if v==target],generated=0))
+
+    def test_missing_extra_duplicate_and_ambiguous_values(self):
+        for row in ({}, {'0':'1','1':'1'}, {'0':True}, {'0':1}, {'1':'1'}):
+            with self.assertRaises(ValueError):
+                resolve(dict(expected={'0':'1'},observed={'trial':row}))
+        with self.assertRaises(ValueError):
+            unique([('x','yes'),('x','no')])
 
 
 class ProposedFile(unittest.TestCase):

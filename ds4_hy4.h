@@ -67,7 +67,7 @@ static struct {
     ds4_gpu_tensor *banks[HY4_STREAM_MAX];
     uint8_t *owner[HY4_STREAM_MAX];
     uint32_t capacity, layers;
-    bool striped;
+    bool striped, overlap;
     uint64_t hits, misses, calls, fill_ns;
 } g_hy4_stream;
 #endif
@@ -1637,6 +1637,17 @@ static unsigned hy4_select_bank(unsigned il) {
     return 0;
 }
 
+static bool hy4_shared_branch(hy4_spec_ctx *s, const ds4_layer_weights *l, uint32_t n) {
+    bool ok = true;
+    ds4_model *m = s->m;
+    const uint32_t E = DS4_N_EMBD, FFX = DS4_N_FF_EXP;
+    HY4_STEP(hy4_mm_n(s->hg, m, l->ffn_gate_shexp, l->ffn_gate_shexp->abs_offset, E, FFX, s->nrm, n), "spec shared gate");
+    HY4_STEP(hy4_mm_n(s->hu, m, l->ffn_up_shexp, l->ffn_up_shexp->abs_offset, E, FFX, s->nrm, n), "spec shared up");
+    HY4_STEP(ds4_gpu_swiglu_tensor(s->hmx, s->hg, s->hu, n * FFX, 0.0f, 1.0f), "spec shared SwiGLU");
+    HY4_STEP(hy4_mm_n(s->sh, m, l->ffn_down_shexp, l->ffn_down_shexp->abs_offset, FFX, E, s->hmx, n), "spec shared down");
+    return ok;
+}
+
 static bool hy4s_ffn(hy4_spec_ctx *s, uint32_t il, uint32_t n) {
     ds4_model *m = s->m;
     const ds4_layer_weights *l = &s->w->layer[il];
@@ -1669,13 +1680,24 @@ static bool hy4s_ffn(hy4_spec_ctx *s, uint32_t il, uint32_t n) {
         HY4_STEP(ds4_gpu_glm_router_select_batch_tensor(s->sel, s->wts, s->probs, m->map, m->size, l->ffn_exp_probs_b->abs_offset, s->rlog,
                                                         NE, K, DS4_EXPERT_WEIGHT_SCALE, n), "spec router");
     }
-    HY4_STEP(hy4_mm_n(s->rin, m, l->hy4_ffn_routed_down, l->hy4_ffn_routed_down->abs_offset, E, LAT, s->nrm, n), "spec routed down");
+    /* The independent command buffer never references a staged bank.
+     * Its results are consumed on the same ordered Metal queue. */
+    const bool overlap = g_hy4_stream.overlap && g_hy4_stream.source[il][0] &&
+                         g_hy4.expert_lt12 && l->ffn_gate_exps->type == 16;
+    if (!overlap) HY4_STEP(hy4_mm_n(s->rin, m, l->hy4_ffn_routed_down, l->hy4_ffn_routed_down->abs_offset, E, LAT, s->nrm, n), "spec routed down");
     if (g_hy4.expert_lt12 && l->ffn_gate_exps->type == 16) {
         ds4_gpu_tensor *staged = NULL;
         const uint64_t *src = g_hy4_stream.source[il];
         const uint64_t *slots = g_hy4_stream.slot[il];
         if (src[0]) {
             HY4_STEP(ds4_gpu_end_commands(), "publish expert IDs");
+            if (overlap) {
+                HY4_STEP(ds4_gpu_begin_commands(), "issue independent branch");
+                HY4_STEP(hy4_shared_branch(s, l, n), "shared branch");
+                HY4_STEP(hy4_mm_n(s->rin, m, l->hy4_ffn_routed_down, l->hy4_ffn_routed_down->abs_offset,
+                                  E, LAT, s->nrm, n), "routed down");
+                HY4_STEP(ds4_gpu_flush_commands(), "submit before expert reads");
+            }
             uint64_t begin = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
             unsigned idx = ok ? hy4_select_bank(il) : 0;
             staged = g_hy4_stream.banks[idx];
@@ -1683,7 +1705,7 @@ static bool hy4s_ffn(hy4_spec_ctx *s, uint32_t il, uint32_t n) {
                                      (size_t)n*K, HY4_STREAM_STRIDE, vm_kernel_page_size,
                                      g_hy4_stream.owner[idx], il+1), "selected expert copies");
             g_hy4_stream.fill_ns += clock_gettime_nsec_np(CLOCK_UPTIME_RAW)-begin;
-            HY4_STEP(ds4_gpu_begin_commands(), "resume after expert copies");
+            if (!overlap) HY4_STEP(ds4_gpu_begin_commands(), "resume after expert copies");
         }
         HY4_STEP(ds4_gpu_hy4_lt12_moe_rows_tensor(s->acc, staged, s->rin, selU, wtsU, s->xe12, s->xo12, s->mid12, s->outs12, m->map, m->size,
                                                   staged ? slots[0] : l->ffn_gate_exps->abs_offset,
@@ -1701,10 +1723,7 @@ static bool hy4s_ffn(hy4_spec_ctx *s, uint32_t il, uint32_t n) {
         }
     }
     HY4_STEP(hy4_mm_n(s->rup, m, l->hy4_ffn_routed_up, l->hy4_ffn_routed_up->abs_offset, LAT, E, s->acc, n), "spec routed up");
-    HY4_STEP(hy4_mm_n(s->hg, m, l->ffn_gate_shexp, l->ffn_gate_shexp->abs_offset, E, FFX, s->nrm, n), "spec shared gate");
-    HY4_STEP(hy4_mm_n(s->hu, m, l->ffn_up_shexp, l->ffn_up_shexp->abs_offset, E, FFX, s->nrm, n), "spec shared up");
-    HY4_STEP(ds4_gpu_swiglu_tensor(s->hmx, s->hg, s->hu, n * FFX, 0.0f, 1.0f), "spec shared SwiGLU");
-    HY4_STEP(hy4_mm_n(s->sh, m, l->ffn_down_shexp, l->ffn_down_shexp->abs_offset, FFX, E, s->hmx, n), "spec shared down");
+    if (!overlap) HY4_STEP(hy4_shared_branch(s, l, n), "shared branch");
     if (g_hy4_defer_post) return ok;   /* bit 8: the trunk's fused norm + expand takes rup + sh */
     if (hy4_glue_fuse() & 2u) HY4_STEP((g_hy4_glue_addnorm++, ds4_gpu_hy4_add_rms_norm_weight_rows_tensor(s->fo, s->sum, s->rup, s->sh, m->map, m->size,
                                                      l->hy4_post_ffw_norm->abs_offset, E, n, DS4_RMS_EPS) != 0), "spec routed + shared, post-ffn norm (fused)");
@@ -2568,6 +2587,7 @@ static void hy4_plan_stream(const ds4_model *m) {
      * headroom for the Metal view split at maxBufferLength. */
     uint64_t credit = (n-3)*bank;
     uint64_t debit = (2ull*g_hy4_stream.count + 3)*vm_kernel_page_size + 2*g_hy4_stream.max_tensor;
+    g_hy4_stream.overlap = getenv("DS4_M1_IO_OVERLAP") != NULL;
     g_hy4_stream.layers = (unsigned)layers;
     g_hy4_stream.saved = credit > debit ? credit - debit : 0;
     fprintf(stderr,"hy4: %lu streamed layers, %u spans, %.3f GiB less planned RAM\n",

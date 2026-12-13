@@ -142,17 +142,112 @@ def save_change(path, original, proposal):
     return True
 
 
+def resolve(record):
+    """Return every candidate matching all required observations, including ties."""
+    if not isinstance(record, dict) or set(record) != {'expected', 'observed'}:
+        raise ValueError('expected a prompt or expected and observed maps')
+    expected, observed = record['expected'], record['observed']
+    if not isinstance(expected, dict) or not expected or not isinstance(observed, dict) or not observed:
+        raise ValueError('supply nonempty expected and observed maps')
+    def valid(row):
+        return isinstance(row, dict) and row.keys()==expected.keys() and all(isinstance(x,str) for x in row.values())
+    if not valid(expected) or not all(valid(row) for row in observed.values()):
+        raise ValueError('each candidate must cover the same test IDs with exact string results')
+    return {'matches': [k for k,v in observed.items() if v==expected], 'generated': 0}
+
+
+def unique(pairs):
+    obj = dict(pairs)
+    if len(obj)!=len(pairs):
+        raise ValueError('duplicate record key')
+    return obj
+
+
+def load_model(parser, args):
+    try:
+        import hy4_chat
+        import hy4_tok
+        from hy4_ref import gguf_header
+    except ModuleNotFoundError as exc:
+        parser.exit(2, f'{exc}. Text prompts require numpy, regex, and Jinja2.\n')
+
+    here = Path(__file__).resolve().parent
+    directory = args.model_dir.resolve()
+    assets = json.loads((here / 'release.json').read_text())['files']
+    shard = next(name for name in assets if name.endswith('-00001-of-00002.gguf'))
+    missing = [name for name, item in assets.items()
+               if not (directory / name).is_file() or (directory / name).stat().st_size != item['bytes']]
+    if missing:
+        parser.exit(2, f'Missing or wrong-sized model file {missing[0]}. Check the model directory with hy4/get_model.py --plan.\n')
+    fd, metadata, _, _ = gguf_header(directory / shard)
+    os.close(fd)
+    model = SimpleNamespace(meta=metadata, vocab=metadata['tokenizer.ggml.tokens'])
+    return here, directory, model, hy4_chat, hy4_tok
+
+
+def batch(parser, args, context):
+    proc = None
+    try:
+        for line in sys.stdin:
+            record = json.loads(line, object_pairs_hook=unique)
+            if not isinstance(record,dict) or set(record)!={'prompt'}:
+                print(json.dumps(resolve(record)),flush=True)
+                continue
+            prompt = record['prompt']
+            if not isinstance(prompt,str):
+                raise ValueError('prompt must be text')
+            if proc is None:
+                here, directory, model, hy4_chat, hy4_tok = load_model(parser, args)
+            ids = hy4_tok.encode(model,hy4_chat.render(model,[dict(role='user',content=prompt)]))
+            if len(ids)+args.max_tokens>context:
+                raise ValueError('request exceeds context')
+            if proc is None:
+                env={k:v for k,v in os.environ.items() if not k.startswith(('HY4','NEON_'))}
+                env['HY4_MODEL_DIR']=str(directory)
+                proc=subprocess.Popen([here.parent/'hy4dsserve.sh'],env=env,text=True,
+                                      stdin=subprocess.PIPE,stdout=subprocess.PIPE)
+            proc.stdin.write(f'{args.max_tokens} 0 0 ' + ' '.join(map(str,ids)) + '\n')
+            proc.stdin.flush()
+            output=[]
+            for raw in proc.stdout:
+                fields=raw.split()
+                if fields[:1]==['t'] and len(fields)==2:
+                    token=int(fields[1])
+                    if not 0<=token<len(model.vocab):
+                        raise ValueError('native token outside vocabulary')
+                    output.append(token)
+                elif fields[:1]==['end']:
+                    if len(fields)<2 or fields[1] not in ('stop','length'):
+                        raise ValueError('failed native request')
+                    print(json.dumps(dict(answer=hy4_tok.decode(model,output),generated=len(output),
+                                          reason=fields[1],ids=output)),flush=True)
+                    break
+            else:
+                raise ValueError('worker exited before completing the request')
+    except (ValueError,BrokenPipeError) as exc:
+        parser.exit(1,f'Batch error: {exc}\n')
+    finally:
+        if proc is not None:
+            proc.stdin.close()
+            proc.stdout.close()
+            proc.wait()
+    return 0 if proc is None else proc.returncode
+
+
 def main():
     started = time.monotonic()
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('model_dir', type=Path)
-    parser.add_argument('prompt', help='one user message')
+    parser.add_argument('--batch',action='store_true',help='JSON Lines on stdin, one worker until EOF')
+    parser.add_argument('prompt', nargs='?', help='one user message')
     parser.add_argument('--max-tokens', type=int, default=512)
     parser.add_argument('--repair', type=Path, metavar='INPUT.py', help='include this Python file in the request')
     parser.add_argument('--function', metavar='NAME', help='edit one function or Class.method')
     parser.add_argument('--focus', action='store_true', help='show the model only the selected definition')
     parser.add_argument('--output', type=Path, metavar='NEW.py', help='write the proposed file here')
     args = parser.parse_args()
+    if args.batch == (args.prompt is not None) or (args.batch and args.repair):
+        parser.error('give one prompt or --batch without --repair')
     if bool(args.repair) != bool(args.output):
         parser.error('--repair and --output are used together')
     if args.function is not None and not args.repair:
@@ -179,24 +274,9 @@ def main():
     context = 4096 if os.environ.get('DS4_M1_STREAM_LAYERS', '0') not in ('', '0') else 32768
     if not 0 < args.max_tokens < context:
         parser.error(f'--max-tokens must be between 1 and {context - 1}')
-    try:
-        import hy4_chat
-        import hy4_tok
-        from hy4_ref import gguf_header
-    except ModuleNotFoundError as exc:
-        parser.exit(2, f'{exc}. Text prompts require numpy, regex, and Jinja2.\n')
-
-    here = Path(__file__).resolve().parent
-    directory = args.model_dir.resolve()
-    assets = json.loads((here / 'release.json').read_text())['files']
-    shard = next(name for name in assets if name.endswith('-00001-of-00002.gguf'))
-    missing = [name for name, item in assets.items()
-               if not (directory / name).is_file() or (directory / name).stat().st_size != item['bytes']]
-    if missing:
-        parser.exit(2, f'Missing or wrong-sized model file {missing[0]}. Check the model directory with hy4/get_model.py --plan.\n')
-    fd, metadata, _, _ = gguf_header(directory / shard)
-    os.close(fd)
-    model = SimpleNamespace(meta=metadata, vocab=metadata['tokenizer.ggml.tokens'])
+    if args.batch:
+        return batch(parser, args, context)
+    here, directory, model, hy4_chat, hy4_tok = load_model(parser, args)
     rendered = hy4_chat.render(model, [dict(role='user', content=prompt)])
     tokens = hy4_tok.encode(model, rendered)
     if len(tokens) + args.max_tokens > context:

@@ -281,25 +281,34 @@ typedef struct { uint32_t D, ne11, t0, ntok, nb11_f32, nb12_f32; int32_t nxp; fl
 typedef struct { uint32_t M, D, ne11, ne20, t0, ntok, nb21_i32, nb1_f32, nb2_f32; int32_t nxp, nsg; uint32_t exp_stride_u2; } hy4n_id_args_host;
 typedef struct { uint32_t M, D, ne11, ne20, t0, ntok, nb21_i32, nb1_f32, nb2_f32; int32_t nxp, nsg; uint32_t exp_stride_u2; int32_t has_limit; float limit; } hy4n_gus_args_host;
 static ds4_gpu_tensor *hy4n_le1, *hy4n_lo1, *hy4n_le2, *hy4n_lo2;
-static uint64_t hy4n_cap1, hy4n_cap2;
+static uint64_t hy4n_cap1, hy4n_cap2, hy4n_odd1, hy4n_odd2;
 static const uint32_t hy4n_taps_hex[12] = { 0xbee2c977u, 0xbedcd815u, 0x3e860109u, 0xbe556a9cu, 0xbe067ca7u, 0xbe60f484u,
                                             0x3c845617u, 0x3dac818cu, 0x3e819306u, 0x3e8a253au, 0x3ef665f9u, 0xbef533e5u };
-static int hy4n_tmac_encode(id<MTLCommandBuffer> cb, ds4_gpu_tensor *outs, ds4_gpu_tensor *mid, const ds4_gpu_tensor *x, const ds4_gpu_tensor *ids,
+/* Preserve the Metal resource through the current batch, including
+ * command buffers configured for unretained references. */
+static int hy4_scratch(ds4_gpu_tensor **slot, uint64_t *capacity, uint64_t need) {
+    if (*capacity >= need) return 1;
+    ds4_gpu_tensor *next = ds4_gpu_tensor_alloc(need);
+    if (!next) return 0;
+    if (*slot) {
+        [g_transient_buffers addObject:ds4_gpu_tensor_buffer(*slot)];
+        ds4_gpu_tensor_free(*slot);
+    }
+    *slot = next;
+    *capacity = need;
+    return 1;
+}
+
+static int hy4n_tmac_encode(id<MTLCommandBuffer> cb, ds4_gpu_tensor *outs, ds4_gpu_tensor *mid, const ds4_gpu_tensor *x, const ds4_gpu_tensor *ids, const ds4_gpu_tensor *weights,
                             id<MTLBuffer> gbuf, uint64_t gi, id<MTLBuffer> ubuf, uint64_t ui, id<MTLBuffer> dbuf, uint64_t di,
                             uint32_t n_tok, uint32_t n_used, uint32_t k, uint32_t rows, float lim, uint64_t exp_bytes, uint64_t plane_bytes) {
     if (k != 1536u || rows != 1536u || exp_bytes % 8u) return 0;
     const uint64_t tab = 3ull * 2048ull * 2ull;   /* one vector's tables (even or odd): 3 chunks x 2,048 halves */
     const uint64_t need1 = (uint64_t)n_tok * tab, need2 = (uint64_t)n_tok * n_used * tab;
-    if (need1 > hy4n_cap1) {
-        ds4_gpu_tensor *a = ds4_gpu_tensor_alloc(need1), *b = ds4_gpu_tensor_alloc(need1);
-        if (!a || !b) return 0;
-        hy4n_le1 = a; hy4n_lo1 = b; hy4n_cap1 = need1;
-    }
-    if (need2 > hy4n_cap2) {
-        ds4_gpu_tensor *a = ds4_gpu_tensor_alloc(need2), *b = ds4_gpu_tensor_alloc(need2);
-        if (!a || !b) return 0;
-        hy4n_le2 = a; hy4n_lo2 = b; hy4n_cap2 = need2;
-    }
+    if (!hy4_scratch(&hy4n_le1, &hy4n_cap1, need1) ||
+        !hy4_scratch(&hy4n_lo1, &hy4n_odd1, need1) ||
+        !hy4_scratch(&hy4n_le2, &hy4n_cap2, need2) ||
+        !hy4_scratch(&hy4n_lo2, &hy4n_odd2, need2)) return 0;
     id<MTLComputePipelineState> ppf = ds4_gpu_get_pipeline("kernel_hy4n_tmac_prefilter");
     id<MTLComputePipelineState> pgus = ds4_gpu_get_pipeline("kernel_hy4n_tmac_gus");
     id<MTLComputePipelineState> pdn = ds4_gpu_get_pipeline("kernel_hy4n_tmac_down");
@@ -345,7 +354,7 @@ static int hy4n_tmac_encode(id<MTLCommandBuffer> cb, ds4_gpu_tensor *outs, ds4_g
     [enc dispatchThreadgroups:MTLSizeMake(rows / 32u, (NSUInteger)n_tok * n_used, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
     ds4_gpu_end_compute_encoder(cb, enc);
     /* 4. the down products into outs [tok][slot][rows] */
-    hy4n_id_args_host da = { rows, rows, n_used, n_used, 0, n_tok, n_used, rows, n_used * rows, 7, 8, stride_u2 };
+    hy4n_id_args_host da = { rows, rows, n_used, n_used, 0, n_tok, n_used, rows, weights ? 0u : n_used * rows, 7, 8, stride_u2 };
     enc = ds4_gpu_compute_encoder(cb);
     [enc setComputePipelineState:pdn];
     [enc setBytes:&da length:sizeof(da) atIndex:0];
@@ -355,7 +364,9 @@ static int hy4n_tmac_encode(id<MTLCommandBuffer> cb, ds4_gpu_tensor *outs, ds4_g
     [enc setBuffer:ds4_gpu_tensor_buffer(hy4n_lo2) offset:ds4_gpu_tensor_offset(hy4n_lo2) atIndex:4];
     [enc setBuffer:ds4_gpu_tensor_buffer(ids) offset:ds4_gpu_tensor_offset(ids) atIndex:5];
     [enc setBuffer:ds4_gpu_tensor_buffer(outs) offset:ds4_gpu_tensor_offset(outs) atIndex:6];
-    [enc dispatchThreadgroups:MTLSizeMake(rows / 64u, 1, (NSUInteger)n_tok * n_used) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    const ds4_gpu_tensor *binding = weights ? weights : x;
+    [enc setBuffer:ds4_gpu_tensor_buffer(binding) offset:ds4_gpu_tensor_offset(binding) atIndex:7];
+    [enc dispatchThreadgroups:MTLSizeMake(rows / 64u, 1, weights ? n_tok : (NSUInteger)n_tok * n_used) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
     ds4_gpu_end_compute_encoder(cb, enc);
     return 1;
 }
@@ -396,7 +407,7 @@ int ds4_gpu_hy4_lt12_moe_tensor(ds4_gpu_tensor *acc, const ds4_gpu_tensor *x, co
         id<MTLCommandBuffer> cb = ds4_gpu_command_buffer(&owned);
         if (!cb) return 0;
         if (form == 4) {
-            if (!hy4n_tmac_encode(cb, outs, mid, x, ids, gbuf, gi, ubuf, ui, dbuf, di, 1, n_sel, k, rows, lim, exp_bytes, plane_bytes)) return 0;
+            if (!hy4n_tmac_encode(cb, outs, mid, x, ids, NULL, gbuf, gi, ubuf, ui, dbuf, di, 1, n_sel, k, rows, lim, exp_bytes, plane_bytes)) return 0;
             const uint32_t wa4[2] = { rows, n_sel };
             id<MTLComputeCommandEncoder> e4 = ds4_gpu_compute_encoder(cb);
             [e4 setComputePipelineState:pws];
@@ -802,10 +813,8 @@ static int hy4g_encode(id<MTLCommandBuffer> cb, ds4_gpu_tensor *outs, ds4_gpu_te
                        uint32_t n_tok, uint32_t n_used, uint32_t k, uint32_t rows, float lim, uint64_t exp_bytes, uint64_t plane_bytes) {
     if (k != 1536u || rows != 1536u || exp_bytes % 8u) return 0;
     const uint32_t n_sel = n_tok * n_used, max_tiles = (n_sel + 31u) / 32u + 513u;
-    if ((uint64_t)n_sel * 4u > hy4g_cap_s) { ds4_gpu_tensor *t = ds4_gpu_tensor_alloc((uint64_t)n_sel * 4u); if (!t) return 0; hy4g_slots = t; hy4g_cap_s = (uint64_t)n_sel * 4u; }
-    if ((uint64_t)(1u + 3u * max_tiles) * 4u > hy4g_cap_t) {
-        ds4_gpu_tensor *t = ds4_gpu_tensor_alloc((uint64_t)(1u + 3u * max_tiles) * 4u); if (!t) return 0; hy4g_tiles = t; hy4g_cap_t = (uint64_t)(1u + 3u * max_tiles) * 4u;
-    }
+    if (!hy4_scratch(&hy4g_slots, &hy4g_cap_s, (uint64_t)n_sel * 4u) ||
+        !hy4_scratch(&hy4g_tiles, &hy4g_cap_t, (uint64_t)(1u + 3u * max_tiles) * 4u)) return 0;
     id<MTLComputePipelineState> pt = ds4_gpu_get_pipeline("kernel_hy4g_tiles"), pg = ds4_gpu_get_pipeline(hy4g_f32() ? "kernel_hy4g_gus_f" : (hy4g_pair() ? "kernel_hy4g_gus_p" : "kernel_hy4g_gus")),
                                 pd = ds4_gpu_get_pipeline(hy4g_f32() ? "kernel_hy4g_dn_f" : (hy4g_pair() ? "kernel_hy4g_dn_p" : "kernel_hy4g_dn"));
     if (hy4g_pair() && !hy4g_f32()) g_hy4g_pair++;
@@ -955,7 +964,13 @@ int ds4_gpu_hy4_lt12_moe_rows_tensor(ds4_gpu_tensor *acc, const ds4_gpu_tensor *
         if (!cb) return 0;
         if (lt12_form_r == 4) {
             if (hy4g_on(n)) { if (!hy4g_encode(cb, outs, mid, x, ids, gbuf, gi, ubuf, ui, dbuf, di, n, n_used, k, rows, lim, exp_bytes, plane_bytes)) return 0; }
-            else if (!hy4n_tmac_encode(cb, outs, mid, x, ids, gbuf, gi, ubuf, ui, dbuf, di, n, n_used, k, rows, lim, exp_bytes, plane_bytes)) return 0;
+            else if (n>=8 && getenv("DS4_M1_DOWN_REDUCE")) {
+                if (!hy4n_tmac_encode(cb, acc, mid, x, ids, w, gbuf, gi, ubuf, ui, dbuf, di, n, n_used, k, rows, lim, exp_bytes, plane_bytes)) return 0;
+                static int shown;
+                if (!shown++) fprintf(stderr, "hy4 fused down reduction active\n");
+                return ds4_gpu_finish_command_buffer(cb, owned, "Hy4 fused reduction");
+            }
+            else if (!hy4n_tmac_encode(cb, outs, mid, x, ids, NULL, gbuf, gi, ubuf, ui, dbuf, di, n, n_used, k, rows, lim, exp_bytes, plane_bytes)) return 0;
             const uint32_t wa4[2] = { rows, n_used };
             id<MTLComputeCommandEncoder> e4 = ds4_gpu_compute_encoder(cb);
             [e4 setComputePipelineState:pws];
