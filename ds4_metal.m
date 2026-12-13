@@ -4959,7 +4959,6 @@ static NSString *ds4_gpu_full_source(void) {
         [paths addObject:spec[1]];
 
         NSString *loaded = nil;
-        NSString *loaded_path = nil;
         for (NSString *path in paths) {
             if (![fm fileExistsAtPath:path]) continue;
 
@@ -4972,7 +4971,6 @@ static NSString *ds4_gpu_full_source(void) {
                         [path UTF8String], [[error localizedDescription] UTF8String]);
                 return nil;
             }
-            loaded_path = path;
             break;
         }
 
@@ -4982,7 +4980,9 @@ static NSString *ds4_gpu_full_source(void) {
                     [spec[1] UTF8String], [spec[0] UTF8String]);
             return nil;
         }
-        [source appendFormat:@"\n// appended %@\n%@\n", loaded_path, loaded];
+        /* VERDICT 12-13 (JOURNAL 04:41): a path-only change costs 5.39 s
+         * on a cache miss. Keep diagnostics local and compiler input stable. */
+        [source appendFormat:@"\n// appended %@\n%@\n", spec[1], loaded];
     }
     return source;
 }
