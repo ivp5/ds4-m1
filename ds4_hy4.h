@@ -2881,6 +2881,8 @@ static uint64_t hy4_memory_plan(const ds4_model *m, bool resident_ngrams) {
     if (g_hy4_stream.saved > planned) ds4_die("Hy4: invalid streaming budget");
     planned -= g_hy4_stream.saved;
     g_hy4_stream.capacity = 1;
+    /* VERDICT 12-13 (JOURNAL 04:21): cold win vs 20 resident layers,
+     * warm time tied. Keep opt-in. */
     const char *opt = getenv("DS4_M1_EXPERT_CACHE_MIB");
     if (!opt || !*opt || !g_hy4_stream.layers) return planned;
     char *end;
