@@ -2988,6 +2988,8 @@ static uint64_t hy4_memory_plan(const ds4_model *m, bool resident_ngrams) {
     if (actual > base) planned = ds4_add_sat_u64(planned, actual - base);
     if (resident_ngrams && m->ngram_tensor)
         planned = ds4_add_sat_u64(planned, m->ngram_tensor->bytes);
+    /* VERDICT 12-13 (JOURNAL 04:38): 3.09x and 6.01x on paired warm
+     * requests. Cold sign differs. For persistent workers. */
     if (getenv("DS4_M1_POOL") && getenv("DS4_M1_STREAM_LAYERS")) {
         size_t n=HY4_RUN*HY4_STREAM_STRIDE+2*vm_kernel_page_size;
         if (posix_memalign((void **)&g_hy4_lru.scratch,vm_kernel_page_size,n))
