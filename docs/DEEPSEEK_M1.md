@@ -30,9 +30,9 @@ LLMS_DS4_EXPERT_CACHE_EXPERIMENT=1 LLMS_DS4_EXPERT_CACHE_GIB=8 \
 
 The smaller cache trades SSD reads for headroom. One launch with 24 GiB of expert cache tripped the compression monitor. With 8 GiB the runner planned 19.12 GiB for resident model, cache and context buffers. This excludes other allocations and file cache. Keep the monitor enabled. Engram data stays on disk.
 
-Use the default thinking mode for reasoning. On one warehouse task the no-thinking run copied records instead of returning the requested list. The thinking run returned both correct names. The CLI prints reasoning as well as the answer, so the combined display is unsuitable as a JSON document.
+Use the default thinking mode for reasoning. On one warehouse task the no-thinking run copied records instead of returning the requested list. Thinking runs found both correct names, but one emitted a second closing delimiter with prose between the two. That response failed strict JSON grading. The CLI prints reasoning as well as the answer, so the combined display is unsuitable as a JSON document.
 
-The engine releases the drafter expert bank, prompt ring, prefill scratch, verification buffers and Metal route table at shutdown. These buffers stay available throughout a session. The change concerns teardown and does not reduce the running bank size. DeepSeek uses its own trained speculative drafter. The experimental recurrent adapter is separate from this release.
+The engine releases the drafter expert bank, prompt ring, prefill scratch, verification buffers and Metal route table at shutdown. These buffers stay available throughout a session. On the tested CLI path, the original cleanup discarded 159 owning handles totaling 1,363,782,272 bytes. The patched runner reached shutdown with none outstanding. This measures teardown. The bank remains allocated during inference. DeepSeek uses its own trained speculative drafter. The experimental recurrent adapter is separate from this release.
 
 ## Earlier release
 
