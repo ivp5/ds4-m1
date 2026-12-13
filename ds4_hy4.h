@@ -64,7 +64,11 @@ static struct {
     uint64_t source[HY4_STREAM_MAX][3]; /* zero denotes a resident layer */
     uint64_t offsets[3 * HY4_STREAM_MAX + 1], sizes[3 * HY4_STREAM_MAX + 1];
     uint64_t max_tensor, saved;
-    ds4_gpu_tensor *banks;
+    ds4_gpu_tensor *banks[HY4_STREAM_MAX];
+    uint8_t *owner[HY4_STREAM_MAX];
+    uint32_t capacity, layers;
+    bool striped;
+    uint64_t hits, misses, calls, fill_ns;
 } g_hy4_stream;
 #endif
 
@@ -1546,7 +1550,7 @@ static size_t hy4_bank_slot(unsigned b, uint64_t off, size_t stride, size_t page
 }
 
 static bool hy4_fill_experts(uint8_t *dst, int fd, const uint64_t src[3], const int32_t *ids,
-                             size_t count, size_t stride, size_t page) {
+                             size_t count, size_t stride, size_t page, uint8_t *owners, uint8_t layer) {
     uint64_t seen[HY4_STREAM_NE / 64] = {0};
     if (!dst || !ids || fd < 0) return false;
     for (size_t i=0; i<count; ++i) {
@@ -1570,11 +1574,28 @@ static bool hy4_fill_experts(uint8_t *dst, int fd, const uint64_t src[3], const 
                 size_t pos = first / page * page;
                 size_t end = (first + run*stride + page-1) / page * page;
                 if (pos < done) pos = done;
+                /* A boundary page belongs to both neighbors. Publish only
+                 * complete reads, revoking previous owners even on EOF. */
+                uint8_t *tag = owners ? owners + b*(HY4_STREAM_NE*stride/page + 1) : NULL;
                 while (pos < end) {
-                    ssize_t got = pread(fd, bank+pos, end-pos, (off_t)(base+pos));
-                    if (got < 0 && errno == EINTR) continue;
-                    if (got <= 0) return false;
-                    pos += (size_t)got;
+                    if (tag && tag[pos/page] == layer) {
+                        ++g_hy4_stream.hits;
+                        pos += page;
+                        continue;
+                    }
+                    size_t at = pos;
+                    do { pos += page; } while (pos < end && (!tag || tag[pos/page] != layer));
+                    size_t pages = (pos-at)/page;
+                    if (tag) memset(tag+at/page, 0, pages);
+                    for (size_t off=at; off<pos;) {
+                        ++g_hy4_stream.calls;
+                        ssize_t got = pread(fd, bank+off, pos-off, (off_t)(base+off));
+                        if (got < 0 && errno == EINTR) continue;
+                        if (got <= 0) return false;
+                        off += (size_t)got;
+                    }
+                    if (tag) memset(tag+at/page, layer, pages);
+                    g_hy4_stream.misses += pages;
                 }
                 done = end;
                 bits = lo+run < 64 ? bits & (UINT64_MAX << (lo+run)) : 0;
@@ -1582,6 +1603,38 @@ static bool hy4_fill_experts(uint8_t *dst, int fd, const uint64_t src[3], const 
         }
     }
     return true;
+}
+
+static uint64_t hy4_bank_bytes(void) {
+    return 3ull * (HY4_STREAM_NE * HY4_STREAM_STRIDE + vm_kernel_page_size);
+}
+
+static void hy4_drop_bank(unsigned i) {
+    if (g_hy4_stream.banks[i]) ds4_gpu_tensor_free(g_hy4_stream.banks[i]);
+    g_hy4_stream.banks[i] = NULL;
+    free(g_hy4_stream.owner[i]);
+    g_hy4_stream.owner[i] = NULL;
+}
+
+/* Called only after the GPU has retired all readers. If headroom
+ * evaporates or allocation fails, the original staging area suffices. */
+static unsigned hy4_select_bank(unsigned il) {
+    unsigned row = il - g_ds4_shape.n_leading_dense;
+    hy4_vm_reading r;
+    if (!row && g_hy4_stream.capacity > 1 &&
+        (!hy4_vm_sample(&r) || !hy4_physical_fits(r, 2*HY4_GIB))) {
+        while (g_hy4_stream.capacity > 1) hy4_drop_bank(--g_hy4_stream.capacity);
+    }
+    unsigned n = g_hy4_stream.capacity;
+    unsigned tail = g_hy4_stream.layers - n;
+    unsigned i = g_hy4_stream.striped ? row % n : (row > tail ? row-tail : 0);
+    if (!i || g_hy4_stream.banks[i]) return i;
+    g_hy4_stream.owner[i] = calloc(hy4_bank_bytes()/vm_kernel_page_size, 1);
+    if (g_hy4_stream.owner[i])
+        g_hy4_stream.banks[i] = ds4_gpu_tensor_alloc(hy4_bank_bytes());
+    if (g_hy4_stream.banks[i]) return i;
+    while (g_hy4_stream.capacity > i) hy4_drop_bank(--g_hy4_stream.capacity);
+    return 0;
 }
 
 static bool hy4s_ffn(hy4_spec_ctx *s, uint32_t il, uint32_t n) {
@@ -1622,10 +1675,14 @@ static bool hy4s_ffn(hy4_spec_ctx *s, uint32_t il, uint32_t n) {
         const uint64_t *src = g_hy4_stream.source[il];
         const uint64_t *slots = g_hy4_stream.slot[il];
         if (src[0]) {
-            staged = g_hy4_stream.banks;
             HY4_STEP(ds4_gpu_end_commands(), "publish expert IDs");
+            uint64_t begin = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+            unsigned idx = ok ? hy4_select_bank(il) : 0;
+            staged = g_hy4_stream.banks[idx];
             HY4_STEP(hy4_fill_experts(ds4_gpu_tensor_contents(staged), m->hy4_source-1, src, ds4_gpu_tensor_contents(selU),
-                                     (size_t)n*K, HY4_STREAM_STRIDE, vm_kernel_page_size), "selected expert copies");
+                                     (size_t)n*K, HY4_STREAM_STRIDE, vm_kernel_page_size,
+                                     g_hy4_stream.owner[idx], il+1), "selected expert copies");
+            g_hy4_stream.fill_ns += clock_gettime_nsec_np(CLOCK_UPTIME_RAW)-begin;
             HY4_STEP(ds4_gpu_begin_commands(), "resume after expert copies");
         }
         HY4_STEP(ds4_gpu_hy4_lt12_moe_rows_tensor(s->acc, staged, s->rin, selU, wtsU, s->xe12, s->xo12, s->mid12, s->outs12, m->map, m->size,
@@ -2511,6 +2568,7 @@ static void hy4_plan_stream(const ds4_model *m) {
      * headroom for the Metal view split at maxBufferLength. */
     uint64_t credit = (n-3)*bank;
     uint64_t debit = (2ull*g_hy4_stream.count + 3)*vm_kernel_page_size + 2*g_hy4_stream.max_tensor;
+    g_hy4_stream.layers = (unsigned)layers;
     g_hy4_stream.saved = credit > debit ? credit - debit : 0;
     fprintf(stderr,"hy4: %lu streamed layers, %u spans, %.3f GiB less planned RAM\n",
             layers, g_hy4_stream.count, g_hy4_stream.saved / 1073741824.0);
@@ -2518,8 +2576,10 @@ static void hy4_plan_stream(const ds4_model *m) {
 
 static int hy4_map_model(ds4_model *m) {
     if (g_hy4_stream.count) {
-        g_hy4_stream.banks = ds4_gpu_tensor_alloc(3ull * (HY4_STREAM_NE*HY4_STREAM_STRIDE + vm_kernel_page_size));
-        return g_hy4_stream.banks && ds4_gpu_set_model_map_spans(m->map, m->size,
+        g_hy4_stream.banks[0] = ds4_gpu_tensor_alloc(hy4_bank_bytes());
+        if (g_hy4_stream.capacity > 1)
+            g_hy4_stream.owner[0] = calloc(hy4_bank_bytes()/vm_kernel_page_size, 1);
+        return g_hy4_stream.banks[0] && ds4_gpu_set_model_map_spans(m->map, m->size,
             g_hy4_stream.offsets, g_hy4_stream.sizes, g_hy4_stream.count, g_hy4_stream.max_tensor);
     }
     const char *e = getenv("HY4_VIEW_CUT");
@@ -2819,7 +2879,28 @@ static uint64_t hy4_memory_plan(const ds4_model *m, bool resident_ngrams) {
         planned = ds4_add_sat_u64(planned, m->ngram_tensor->bytes);
     hy4_plan_stream(m);
     if (g_hy4_stream.saved > planned) ds4_die("Hy4: invalid streaming budget");
-    return planned - g_hy4_stream.saved;
+    planned -= g_hy4_stream.saved;
+    g_hy4_stream.capacity = 1;
+    const char *opt = getenv("DS4_M1_EXPERT_CACHE_MIB");
+    if (!opt || !*opt || !g_hy4_stream.layers) return planned;
+    char *end;
+    unsigned long mib = strtoul(opt, &end, 10);
+    if (*end || mib > 65536 || (HY4_STREAM_NE * HY4_STREAM_STRIDE) % vm_kernel_page_size ||
+        HY4_STREAM_MAX > UINT8_MAX) ds4_die("Hy4: invalid expert cache");
+    g_hy4_stream.striped = getenv("DS4_M1_CACHE_STRIPE") != NULL;
+    uint64_t page = vm_kernel_page_size;
+    uint64_t tags = ((hy4_bank_bytes()/page + page-1)/page)*page;
+    hy4_vm_reading r;
+    if (hy4_vm_sample(&r)) {
+        for (unsigned n=g_hy4_stream.layers; n>1; --n) {
+            uint64_t cost = (n-1)*hy4_bank_bytes() + n*tags;
+            if (cost <= (mib<<20) && hy4_physical_fits(r, ds4_add_sat_u64(planned,cost+2*HY4_GIB))) {
+                g_hy4_stream.capacity = n;
+                return planned + cost;
+            }
+        }
+    }
+    return planned;
 }
 #endif
 
@@ -3192,6 +3273,10 @@ static int hy4_serve(ds4_model *m, const ds4_weights *w) {
         }
         /* rows before stop_at are fed (the trunk's and the draft block's caches hold them); the token at stop_at is the pending one */
         fed = stop_at;
+        if (g_hy4_stream.layers)
+            fprintf(stderr, "hy4 cache: banks %u hit %llu miss %llu reads %llu fill_ns %llu\n",
+                    g_hy4_stream.capacity, g_hy4_stream.hits, g_hy4_stream.misses,
+                    g_hy4_stream.calls, g_hy4_stream.fill_ns);
         const double tg = (t3 - t2) / 1000.0;
         fprintf(stderr, "hy4 serve: kept %u fed %u in %.2f s, made %u in %.2f s, %u passes, %u drafted, %u accepted\n",
                 keep, n_req - keep, (t2 - t1) / 1000.0, made, tg, passes, drafted, accepted);
@@ -3206,8 +3291,7 @@ static int hy4_serve(ds4_model *m, const ds4_weights *w) {
     free(g_hy4_host.ng_ok);
     dispatch_release(g_hy4_host.ng_group);
     free(s->views);
-    if (g_hy4_stream.banks) ds4_gpu_tensor_free(g_hy4_stream.banks);
-    g_hy4_stream.banks = NULL;
+    for (unsigned i=0; i<g_hy4_stream.capacity; ++i) hy4_drop_bank(i);
     memset(&g_hy4_host, 0, sizeof g_hy4_host);
     if (!feof(stdin) || ferror(stdin)) {
         fprintf(stderr, "hy4 serve: input stream failed\n");
