@@ -89,7 +89,19 @@
      {
 --- a/ds4.c
 +++ b/ds4.c
-@@ -44051,6 +44051,8 @@
+@@ -42800,6 +42800,11 @@
+ #define postload_prefetch_armed (sp_cur->postload_prefetch_armed)
+ #define async_mode_of_step (sp_cur->async_mode_of_step)
+ #define async_serial_tickets (sp_cur->async_serial_tickets)
++static void ds41_drop_engram_stage(struct sp_ctx *ctx) {
++    ds4_gpu_tensor_free(ctx->engram_table1_rows);
++    ctx->engram_table1_rows = NULL;
++    ctx->engram_table1_bytes = 0;
++}
+ #define engram_table1_rows (sp_cur->engram_table1_rows)
+ #define engram_table1_bytes (sp_cur->engram_table1_bytes)
+ #define ring_attention_try (sp_cur->ring_attention_try)
+@@ -44051,6 +44056,8 @@
  
  static int ane_qb_check = -1, ane_qb_checkn = 40; static uint64_t ane_qb_checks; static double ane_qb_check_sum, ane_qb_check_max; static ds4_gpu_tensor *ane_qb_scratch;
  int ds4_gpu_llms_vss_on(void); void ds4_gpu_llms_vss_want(int w); void ds4_gpu_llms_ss(int s); void ds4_gpu_llms_ss_signal(unsigned tag); void ds4_gpu_llms_ss_wait(unsigned tag);
@@ -98,7 +110,7 @@
  static int verify_all_rows;
  static int vssa_state = -1, vssa_active; static uint32_t vssa_layer; static uint64_t vssa_cones, vssa_fallback_joins;
  #define VSSA_TAG(il, k) ((unsigned)(330u + ((il) % 15u) * 2u + (k)))   /* llms VSSA: 330..359 */
-@@ -48199,7 +48201,7 @@
+@@ -48199,7 +48206,7 @@
              ok = ds4_gpu_llms_owed_force(-1) && ({
                  bool inl_ret_move_suffix_rows;
                  uint32_t off = rows_ending_layer19; uint32_t n = suffix_rows_here;
@@ -107,7 +119,7 @@
                  const uint64_t w[5] = { (uint64_t)DS4_N_HC * DS4_N_EMBD, DS4_N_HC, 24u, DS4_N_INDEXER_TOP_K, (g->ctx + 7u) / 8u };
                  ds4_gpu_tensor *tt[5] = { g->batch.residual, g->batch.pre, g->batch.ffn_split, g->batch.selected_comp, g->batch.block_mask };
                  uint64_t need = 0; for (int k = 0; k < 5; k++) need += (uint64_t)n * w[k] * sizeof(float);
-@@ -48662,7 +48664,7 @@
+@@ -48662,7 +48669,7 @@
          ds4_gpu_tensor_bytes(g->batch.mid) >= rows * logits_bytes)
          batch_logits = ds4_gpu_tensor_view(g->batch.mid, 0, rows * logits_bytes);
      else if (ok && !prefill_only && !getenv("DS4_METAL_DISABLE_V41_BATCH_HEAD")) {
@@ -116,7 +128,7 @@
          if (hb_on < 0) { const char *e = getenv("LLMS_DS4_HEAD_BUF"); hb_on = e && *e && *e != '0';
                           if (hb_on) ((void)0); }
          if (hb_on && (!head_buffer_tensor || head_buffer_bytes < rows * logits_bytes)) {
-@@ -81838,6 +81840,64 @@
+@@ -81838,6 +81845,66 @@
      return DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_DEEPSEEK41;
  }
  
@@ -124,6 +136,8 @@
 +/* A session borrows these buffers. Release the owning handles only when
 + * the engine closes, before the GPU live-handle table disappears. */
 +static void ds41_release_worker(void) {
++    ds41_drop_engram_stage(&sp_ctx0);
++    ds41_drop_engram_stage(&sp_ctx1);
 +#define DROP(x) do { ds4_gpu_tensor_free(x); (x) = NULL; } while (0)
 +    for (int k=0; k<2; k++) {
 +        for (int i=0; i<20; i++) {
@@ -181,7 +195,7 @@
  void ds4_engine_close(ds4_engine *e) {
      if (!e) return;
      ds4_engine_tp_unbind(e);
-@@ -81851,6 +81911,8 @@
+@@ -81851,6 +81918,8 @@
  #endif
      ds4_expert_profile_close();
  #ifdef DS4_HAS_DEEPSEEK41_GPU
