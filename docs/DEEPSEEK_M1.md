@@ -18,6 +18,22 @@ aria2c --no-conf -c -j4 -x16 -s16 --min-split-size=32M --piece-length=4M \
 
 Once all four checks succeed, go to [Run](#4-run). The older server uses a different pair of expert files.
 
+## Smaller working set on a shared Mac
+
+For a small question on a busy 64 GB M1 Max, start inside `build/deepseek` with the following command. Point `-m` at the actual first file. Leave the three companion files beside it.
+
+```sh
+LLMS_DS4_EXPERT_CACHE_EXPERIMENT=1 LLMS_DS4_EXPERT_CACHE_GIB=8 \
+  ./ds4 -m ds4m1/DeepSeek-V4.1-Flash-1017-ds4m1.gguf -c 4096 -n 512 \
+  -p 'Explain how to merge two sorted arrays without losing repeated integers.'
+```
+
+The smaller cache trades SSD reads for headroom. One launch with 24 GiB of expert cache tripped the compression monitor. With 8 GiB the runner planned 19.12 GiB for resident model, cache and context buffers. This excludes other allocations and file cache. Keep the monitor enabled. Engram data stays on disk.
+
+Use the default thinking mode for reasoning. On one warehouse task the no-thinking run copied records instead of returning the requested list. The thinking run returned both correct names. The CLI prints reasoning as well as the answer, so the combined display is unsuitable as a JSON document.
+
+The engine releases the drafter expert bank, prompt ring, prefill scratch, verification buffers and Metal route table at shutdown. These buffers stay available throughout a session. The change concerns teardown and does not reduce the running bank size. DeepSeek uses its own trained speculative drafter. The experimental recurrent adapter is separate from this release.
+
 ## Earlier release
 
 The following release notes and measurements describe the earlier revision `6c165638`.

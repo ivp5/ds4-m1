@@ -45,13 +45,36 @@ The downloader uses [the hf CLI](https://huggingface.co/docs/huggingface_hub/gui
 
 The install check sends two recorded requests to one native worker and compares the tool call and receipt token for token. Expect `Passed both turns`. It checks a specific conversation. It does not invoke a real tool or measure coding ability. Each call to `ask.py` starts a new worker. Text goes to stdout and diagnostics to stderr. On this M1 Max the two booking commands took 5.59 and 27.38 seconds overall to produce 103 and 106 tokens. Native generation took 1.95 and 1.99 seconds. Two observations cannot predict your runtime. Setup, reading the prompt and closing the worker can dominate a short request.
 
-## If the model does not fit
+## Reuse one worker
 
-Run the same check with `DS4_M1_STREAM_LAYERS=all`. This leaves the routed experts on the SSD. After each router runs, the worker reads the selected experts into one reusable Metal buffer. Each layer waits for the disk, so large prompts can be slow. The dense weights stay resident. A number from 1 to 41 streams only that many routed layers, starting with the first.
+For repeated prompts, send one JSON object per line. Keep stdin open for more requests. Closing it releases the worker. Each prompt must include all the context it needs.
 
 ```sh
-DS4_M1_STREAM_LAYERS=all python3 hy4/check_install.py "$MODEL"
+python3 hy4/ask.py "$MODEL" --batch --max-tokens 96 <<'JSON'
+{"prompt":"Sort these numbers in increasing order. Return JSON only. [31, 7, 2]"}
+{"prompt":"Sort these numbers in increasing order. Return JSON only. [31, 7, 2, 5]"}
+{"expected":{"test":"ok"},"observed":{"a":{"test":"fail"},"b":{"test":"ok"}}}
+JSON
 ```
+
+Read one JSON reply per line. Prompt replies contain `answer`, `ids`, `generated` and `reason`. Check for `length` before using an answer. The third request compares supplied test results exactly, returns every matching name and generates zero tokens. It neither runs tests nor starts the worker. Repairs with `--repair` use the single-request interface.
+
+On a 64 GB M1 Max we compared two experimental builds with the same memory budget. One assigned cache space by layer. The other shared slots across layers. The times below include the first request separately and sum the two follow-ups in each sequence. Both builds used overlap and fused reduction. These comparisons isolate cache layout, with one sequence per workload and a different launch order on each.
+
+| Request sequence | First, fixed / shared | Two follow-ups, fixed / shared |
+| --- | ---: | ---: |
+| Sorting | 14.99 / 21.49 s | 8.74 / 2.83 s |
+| Incident log | 21.17 / 19.89 s | 9.36 / 1.56 s |
+
+The first sorting run cost more overall with the shared pool. Metal compilation can dominate startup. The current loader keeps source labels stable when the checkout moves. A first compilation can still take several seconds.
+
+## Memory settings
+
+The launcher streams all routed layers by default. It reads selected experts on demand, overlaps independent work with storage reads, and keeps reusable slots across layers. The dense weights stay resident. The worker fuses the down projection and weighted sum on eligible batches. The cache budget allows up to 18 GiB of additional expert banks, rounded down to fit the memory available at launch. The worker can still refuse admission.
+
+- Set `DS4_M1_EXPERT_CACHE_MIB=0` to keep only the working bank.
+- Set `DS4_M1_STREAM_LAYERS=1` through `41` to stream only the first consecutive routed layers. Fewer streamed layers require more memory for resident experts.
+- Set `DS4_M1_STREAM_LAYERS=0` to request the resident 32,768-token configuration. The default streaming context holds 4,096 tokens including the response.
 
 The default swap limit can reject memory left over from an earlier workload. If the system has free RAM and swap is stable, add `DS4_M1_QUIET_SWAP=1` to the command. This requires half a second with no new compression or swapouts. The 4 GiB reserve remains in force. Any new swapout, increase in swap usage or 16 MiB of new compression stops the worker. Exit 77 means admission failed. Exit 76 means pressure rose after launch.
 
@@ -85,7 +108,7 @@ For the opposite request, change “highest” to “lowest” and use a differe
 - The prompt and output allowance together must fit 32,768 tokens, or 4,096 when streaming experts via `ask.py`. The default output allowance is 512. Exit 3 means generation reached the limit. Exit 4 means a byte-identical repair. Neither writes a proposal.
 - On a lock or memory refusal, let the other worker finish or free memory. On a checksum error inspect the reported path and link target before fetching it again. For a failed install check, record the source revision, Mac chip, RAM, macOS version, exit code and first error. Keep private prompts and source code out of bug reports.
 
-The supported interface is the single-request CLI. The preview uses speculative decoding, a full draft vocabulary head and custom Metal kernels. It can make errors, repeat text or exhaust its budget. Matching the cloud model is an open question.
+The preview supports single requests and JSON Lines batches. The preview uses speculative decoding, a full draft vocabulary head and custom Metal kernels. It can make errors, repeat text or exhaust its budget. Matching the cloud model is an open question.
 
 ## Credits and terms
 

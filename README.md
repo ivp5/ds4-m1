@@ -13,6 +13,10 @@ Both builds share an engine lock. This checkout tightens the older DeepSeek memo
 
 Try `python3 -B examples/replay.py --all` to see a saved coding repair and a regression without downloading weights. For live tests, follow the guide for your model above.
 
+### Reuse one Hy4 worker
+
+For repeated questions use [batch mode](HY4.md#reuse-one-worker). It starts on the first prompt, keeps frequently used experts in a shared Metal cache and exits at end of input. Each request carries its own prompt. The default streams all 41 routed layers with a 4,096-token context and a memory-dependent cache. Set `DS4_M1_STREAM_LAYERS=0` for the 32,768-token resident configuration if it fits. The [timing examples](HY4.md#reuse-one-worker) separate first answers from follow-ups.
+
 ## Upstream DwarfStar
 
 The rest of this page describes the upstream targets. Use the M1 commands above for these two conversions.

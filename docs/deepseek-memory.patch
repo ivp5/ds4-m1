@@ -87,3 +87,136 @@
 +    initial_swap_bytes = v.swap;
 +    for (int i = 0; i < 4; ++i) compression_history[i] = (uint64_t)v.comps;
      {
+--- a/ds4.c
++++ b/ds4.c
+@@ -44051,6 +44051,8 @@
+ 
+ static int ane_qb_check = -1, ane_qb_checkn = 40; static uint64_t ane_qb_checks; static double ane_qb_check_sum, ane_qb_check_max; static ds4_gpu_tensor *ane_qb_scratch;
+ int ds4_gpu_llms_vss_on(void); void ds4_gpu_llms_vss_want(int w); void ds4_gpu_llms_ss(int s); void ds4_gpu_llms_ss_signal(unsigned tag); void ds4_gpu_llms_ss_wait(unsigned tag);
++static ds4_gpu_tensor *saved_rows_tensor; static uint64_t saved_rows_bytes;
++static ds4_gpu_tensor *head_buffer_tensor; static uint64_t head_buffer_bytes;
+ static int verify_all_rows;
+ static int vssa_state = -1, vssa_active; static uint32_t vssa_layer; static uint64_t vssa_cones, vssa_fallback_joins;
+ #define VSSA_TAG(il, k) ((unsigned)(330u + ((il) % 15u) * 2u + (k)))   /* llms VSSA: 330..359 */
+@@ -48199,7 +48201,7 @@
+             ok = ds4_gpu_llms_owed_force(-1) && ({
+                 bool inl_ret_move_suffix_rows;
+                 uint32_t off = rows_ending_layer19; uint32_t n = suffix_rows_here;
+-                static ds4_gpu_tensor *saved_rows_tensor; static uint64_t saved_rows_bytes;
++
+                 const uint64_t w[5] = { (uint64_t)DS4_N_HC * DS4_N_EMBD, DS4_N_HC, 24u, DS4_N_INDEXER_TOP_K, (g->ctx + 7u) / 8u };
+                 ds4_gpu_tensor *tt[5] = { g->batch.residual, g->batch.pre, g->batch.ffn_split, g->batch.selected_comp, g->batch.block_mask };
+                 uint64_t need = 0; for (int k = 0; k < 5; k++) need += (uint64_t)n * w[k] * sizeof(float);
+@@ -48662,7 +48664,7 @@
+         ds4_gpu_tensor_bytes(g->batch.mid) >= rows * logits_bytes)
+         batch_logits = ds4_gpu_tensor_view(g->batch.mid, 0, rows * logits_bytes);
+     else if (ok && !prefill_only && !getenv("DS4_METAL_DISABLE_V41_BATCH_HEAD")) {
+-        static int hb_on = -1; static ds4_gpu_tensor *head_buffer_tensor; static uint64_t head_buffer_bytes;
++        static int hb_on = -1;
+         if (hb_on < 0) { const char *e = getenv("LLMS_DS4_HEAD_BUF"); hb_on = e && *e && *e != '0';
+                          if (hb_on) ((void)0); }
+         if (hb_on && (!head_buffer_tensor || head_buffer_bytes < rows * logits_bytes)) {
+@@ -81838,6 +81840,64 @@
+     return DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_DEEPSEEK41;
+ }
+ 
++#ifdef DS4_HAS_DEEPSEEK41_GPU
++/* A session borrows these buffers. Release the owning handles only when
++ * the engine closes, before the GPU live-handle table disappears. */
++static void ds41_release_worker(void) {
++#define DROP(x) do { ds4_gpu_tensor_free(x); (x) = NULL; } while (0)
++    for (int k=0; k<2; k++) {
++        for (int i=0; i<20; i++) {
++            DROP(prefill_lag_selected_k[k][i]); DROP(prefill_lag_weights_k[k][i]);
++            DROP(prefill_lag_counts_k[k][i]); DROP(prefill_lag_inputs_k[k][i]);
++        }
++        for (int j=0; j<4; j++) DROP(prefill_lag_scratch_k[k][j]);
++        DROP(prefill_lag_output_k[k]);
++    }
++    prefill_lag_state = -1;
++    DROP(lookahead_log_logits); DROP(lookahead_log_probs);
++    DROP(lookahead_log_weights); DROP(lookahead_log_selected);
++    lookahead_log_state = 0;
++    DROP(prompt_capture_ring); capture_ring_first = capture_ring_end = 0;
++    DROP(verify_rows_logits); verify_logits_capacity = 0;
++    DROP(saved_rows_tensor); saved_rows_bytes = 0;
++    DROP(head_buffer_tensor); head_buffer_bytes = 0;
++    DROP(ringpre_stage); ringpre_valid = 0;
++    for (int i=0; i<DRAFTER_STAGES; i++) {
++        DROP(g_dsp.ring[i]);
++        /* Lean banks lend these aliases to the coded path. */
++        if (dsp_bs64_codes[i][0] == drafter_bank_gate[i]) dsp_bs64_codes[i][0] = NULL;
++        if (dsp_bs64_codes[i][1] == drafter_bank_up[i]) dsp_bs64_codes[i][1] = NULL;
++        if (dsp_g32d_codes[i] == drafter_bank_down[i]) dsp_g32d_codes[i] = NULL;
++        DROP(drafter_bank_gate[i]); DROP(drafter_bank_up[i]); DROP(drafter_bank_down[i]);
++        DROP(drafter_bank_slot_of_expert[i]); DROP(drafter_bank_router_bias[i]);
++        for (int j=0; j<2; j++) {
++            DROP(dsp_bs64_addr[i][j]); DROP(dsp_bs64_codes[i][j]);
++        }
++        DROP(dsp_g32d_addr[i]); DROP(dsp_g32d_codes[i]);
++    }
++    DROP(drafter_stream_capture); DROP(drafter_selected_slots); DROP(count_selection_copy);
++    DROP(dsp_bs64_xp); DROP(dsp_bs64_xs); DROP(dsp_bs64_entries);
++    DROP(dsp_g32d_xp); DROP(dsp_g32d_xs);
++    drafter_bank_on = dsp_bs64_on = dsp_g32d_on = dsp_bank_lean_on = 0;
++    DROP(g_dsp.hc); DROP(g_dsp.ahc); DROP(g_dsp.flat); DROP(g_dsp.mix);
++    DROP(g_dsp.asplit); DROP(g_dsp.fsplit); DROP(g_dsp.pre); DROP(g_dsp.pre_id);
++    DROP(g_dsp.quarter); DROP(g_dsp.x); DROP(g_dsp.n); DROP(g_dsp.qr);
++    DROP(g_dsp.q); DROP(g_dsp.kvb); DROP(g_dsp.heads); DROP(g_dsp.low);
++    DROP(g_dsp.blk); DROP(g_dsp.rl); DROP(g_dsp.sel); DROP(g_dsp.rw);
++    DROP(g_dsp.probs); DROP(g_dsp.sg); DROP(g_dsp.su); DROP(g_dsp.sm);
++    DROP(g_dsp.sh); DROP(g_dsp.rt); DROP(g_dsp.eg); DROP(g_dsp.eu);
++    DROP(g_dsp.em); DROP(g_dsp.ex); DROP(g_dsp.logits); DROP(g_dsp.mk_e);
++    DROP(g_dsp.mk_b); DROP(g_dsp.mx3); DROP(g_dsp.mx); DROP(g_dsp.mkv);
++    DROP(g_dsp.res0); DROP(g_dsp.pre0);
++#undef DROP
++    free(g_dsp.ql); free(g_dsp.qp); free(g_dsp.res); free(g_dsp.row_logits);
++    if (g_dsp.m.map) model_close(&g_dsp.m);
++    memset(&g_dsp, 0, sizeof g_dsp);
++    g_dsp.on = -1;
++    dsp_lora_model = NULL;
++}
++
++#endif
+ void ds4_engine_close(ds4_engine *e) {
+     if (!e) return;
+     ds4_engine_tp_unbind(e);
+@@ -81851,6 +81911,8 @@
+ #endif
+     ds4_expert_profile_close();
+ #ifdef DS4_HAS_DEEPSEEK41_GPU
++    (void)ds4_gpu_synchronize();
++    ds41_release_worker();
+     ds41_narrow_free();
+ #endif
+     weights_free(&e->weights);
+--- a/ds4_metal.m
++++ b/ds4_metal.m
+@@ -16029,6 +16029,7 @@
+ static void qwen4_nax_release_scratch(void);
+ static void qwen4_batch_release_scratch(void);
+ 
++static void ds41_drop_route_table(void);
+ void ds4_gpu_cleanup(void) {
+     if (!g_initialized) return;
+     ds4_gpu_queue_keepalive_stop_thread();
+@@ -16325,6 +16326,7 @@
+         g_model_mapped_max_tensor_bytes = 0;
+         qwen4_nax_release_scratch();
+         qwen4_batch_release_scratch();
++        ds41_drop_route_table();
+         ds4_gpu_tensor_tracking_reset();
+         g_flash_attn_mask_bytes = 0;
+         g_flash_attn_zero_mask_bytes = 0;
+@@ -62501,6 +62503,11 @@
+ #define ROUTE_TABLE_SLOTS 8192   /* llms RT_PERSIST (rtpersist_edit.py): 8,192 slots (2 MB), a fixed one per (position % 4096, kind) when the switch is set */
+ static uint8_t route_table_valid[ROUTE_TABLE_SLOTS];
+ static ds4_gpu_tensor *route_table_buffer;
++static void ds41_drop_route_table(void) {
++    ds4_gpu_tensor_free(route_table_buffer);
++    route_table_buffer = NULL;
++    memset(route_table_valid, 0, sizeof route_table_valid);
++}
+ static uint32_t route_table_start[ROUTE_TABLE_SLOTS], route_table_kind[ROUTE_TABLE_SLOTS];
+ static uint64_t route_tables_built, route_table_uses;
+ static int rope_table_preenc;

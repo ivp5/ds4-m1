@@ -23,7 +23,12 @@ export HY4_VERIFY_STOP_DRAW="${HY4_VERIFY_STOP_DRAW-1}"
 export HY4_BORROW_LOGITS="${HY4_BORROW_LOGITS-1}"
 export HY4_NGRAM_DIRECT="${HY4_NGRAM_DIRECT-1}"
 export HY4_GPU_ARGMAX="${HY4_GPU_ARGMAX-1}"
-case "${DS4_M1_STREAM_LAYERS:-0}" in
+# Keep the routed working set across requests. The native planner reduces
+# capacity to fit current VM headroom before allocating Metal buffers.
+export DS4_M1_STREAM_LAYERS="${DS4_M1_STREAM_LAYERS:-all}"
+export DS4_M1_EXPERT_CACHE_MIB="${DS4_M1_EXPERT_CACHE_MIB:-18432}"
+export DS4_M1_POOL=1 DS4_M1_CACHE_STRIPE=1 DS4_M1_IO_OVERLAP=1 DS4_M1_DOWN_REDUCE=1
+case "$DS4_M1_STREAM_LAYERS" in
     0) export HY4_SERVE_CHUNK="${HY4_SERVE_CHUNK:-1024}" ;;
     *) export HY4_SERVE_CHUNK="${HY4_SERVE_CHUNK:-256}" HY4V_CTX="${HY4V_CTX:-4096}" ;;
 esac

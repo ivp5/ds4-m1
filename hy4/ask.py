@@ -271,7 +271,7 @@ def main():
                            "python block. Preserve its public interface.\n\n" + original)
         except (ValueError, OSError, SyntaxError, tokenize.TokenError) as exc:
             parser.error(str(exc))
-    context = 4096 if os.environ.get('DS4_M1_STREAM_LAYERS', '0') not in ('', '0') else 32768
+    context = 4096 if os.environ.get('DS4_M1_STREAM_LAYERS') != '0' else 32768
     if not 0 < args.max_tokens < context:
         parser.error(f'--max-tokens must be between 1 and {context - 1}')
     if args.batch:
