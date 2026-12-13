@@ -63,6 +63,19 @@ typedef struct {
 typedef struct ds4_engine ds4_engine;
 typedef struct ds4_session ds4_session;
 
+typedef struct {
+    float temperature, top_p, min_p, presence_penalty;
+    int top_k;
+    bool temperature_set, top_p_set, min_p_set, presence_penalty_set, top_k_set;
+} ds4_sampling_options;
+
+void ds4_apply_qwen4_sampling_defaults(ds4_engine *e, ds4_think_mode mode,
+                                       ds4_sampling_options *options);
+/* Start a new assistant completion, then record only tokens actually emitted.
+ * Prompt tokens, cached history and rejected drafts do not count as output. */
+void ds4_session_begin_sampling(ds4_session *s, float presence_penalty);
+void ds4_session_note_output(ds4_session *s, int token);
+
 typedef void (*ds4_session_progress_fn)(void *ud, const char *event, int current, int total);
 typedef bool (*ds4_session_cancel_fn)(void *ud);
 
@@ -158,6 +171,7 @@ typedef struct {
     bool dspark_exact_sampling;
     bool dspark_confidence_threshold_set;
     bool cuda_tensor_parallel;
+    bool ngrams_in_ram;  /* Preload the original Qwen BF16 table into host memory. */
     bool ssd_streaming;
     bool ssd_streaming_cold;
     bool ssd_streaming_full_layers_set;
@@ -220,6 +234,8 @@ typedef struct {
     uint64_t bytes;
 } ds4_session_payload_file;
 
+/* A synchronous command completed and released the engine. *out is NULL. */
+#define DS4_ENGINE_COMMAND_COMPLETE (-2)
 int ds4_engine_open(ds4_engine **out, const ds4_engine_options *opt);
 
 /* Multi-GPU pipeline-parallel entry point (wave 2).
@@ -308,6 +324,7 @@ int ds4_engine_model_id(ds4_engine *e);
 bool ds4_engine_is_glm_dsa(ds4_engine *e);
 bool ds4_engine_is_glm53(ds4_engine *e);
 bool ds4_engine_is_qwen4(ds4_engine *e);
+bool ds4_engine_is_qwen4_35b(ds4_engine *e);
 /* Qwen3.8 reasoning-effort system instruction for a think mode (NULL when none) */
 const char *ds4_qwen4_reasoning_effort_text(ds4_think_mode mode);
 const char *ds4_backend_name(ds4_backend backend);
@@ -387,7 +404,6 @@ char *ds4_token_text(ds4_engine *e, int token, size_t *len);
 int ds4_token_eos(ds4_engine *e);
 bool ds4_token_is_stop(ds4_engine *e, int token);
 bool ds4_token_is_thinking_control(ds4_engine *e, int token);
-int ds4_token_think_end(ds4_engine *e);
 bool ds4_token_is_stop_for_think_mode(ds4_engine *e,
                                       int token,
                                       ds4_think_mode mode);
@@ -493,9 +509,6 @@ int ds4_session_argmax_ignoring_eos(ds4_session *s,
 int ds4_sample_logits(const float *logits, int n_vocab, float temperature,
                       int top_k, float top_p, float min_p, uint64_t *rng);
 int ds4_session_sample(ds4_session *s, float temperature, int top_k, float top_p, float min_p, uint64_t *rng);
-void ds4_session_escalate(ds4_session *s, int on);
-void ds4_session_dry_feed(int tok, int inside);
-void ds4_session_set_next_bias(ds4_session *s, int tok, float delta);
 #ifdef DS4_TEST_HOOKS
 /* Teacher-force a V4.1 verification block, returning logits after each token. */
 int ds4_test_ds41_verify_tokens(ds4_session *s, const int *tokens, int count,
@@ -532,22 +545,13 @@ uint64_t ds4_test_mixed_native_count(void);
 uint64_t ds4_test_ds41_batch_count(void);
 #endif
 int ds4_session_top_logprobs(ds4_session *s, ds4_token_score *out, int k);
-int ds4_session_top_logprobs_and_token(ds4_session *s, ds4_token_score *out, int k,
-                                     int token, ds4_token_score *score);
 int ds4_session_token_logprob(ds4_session *s, int token, ds4_token_score *out);
 int ds4_session_copy_logits(ds4_session *s, float *out, int cap);
-int ds4_session_copy_tail(ds4_session *s, int row, float *x, float *pre, float *split, float *f);
-void ds4_llms_tail_publish(int on);
-int ds4_session_copy_tail_l39(int row, float *out);      
 int ds4_session_set_logits(ds4_session *s, const float *logits, int n);
 /* Pay the one-time first-submission GPU cost outside any measured window;
  * used by the TP worker right after session create (no-op on CPU/GLM). */
 void ds4_session_gpu_warmup(ds4_session *s);
 int ds4_session_eval(ds4_session *s, int token, char *err, size_t errlen);
-int ds4_session_eval_rows(ds4_session *s, const int *tokens, int k, float *row_logits, char *err, size_t errlen);
-int ds4_session_rollback_rows(ds4_session *s, int keep, int k);
-int ds4_session_llms_scrub_mark(ds4_session *s);
-int ds4_session_llms_scrub_restore(ds4_session *s);
 
 typedef struct {
     ds4_session *session;
@@ -628,11 +632,6 @@ bool ds4_engine_has_output_head(ds4_engine *e);
 bool ds4_engine_has_mtp(ds4_engine *e);
 int ds4_engine_mtp_draft_tokens(ds4_engine *e);
 bool ds4_engine_mtp_exact_sampling(ds4_engine *e);
-bool ds4_session_dsp41_restore_raw(ds4_session *s);
-int ds4_session_dsp41_sample_row(ds4_session *s, int pos, int row, float temperature, int top_k, float top_p, float min_p, uint64_t *rng);
-void ds4_session_set_draft_hint_seq(ds4_session *s, const int *tokens, int n);
-void ds4_session_set_route_class(ds4_session *s, int noncall);
-void ds4_session_set_draft_hint(ds4_session *s, int token);   
 const ds4_tokens *ds4_session_tokens(ds4_session *s);
 
 /* Low-level graph slice entry points used by distributed inference.  The

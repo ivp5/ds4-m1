@@ -42,12 +42,7 @@ typedef struct {
     int fd;
     uint64_t offset;
     uint32_t rows;
-    uint32_t row_bytes;   /* llms ENGRAM_IQ4 (apply_engram_iq4.py): 0 = the GGUF's 264-byte MXFP8 rows; 144 = IQ4_NL rows (codec/engram_iq4nl.c) */
 } ds4_engram_table;
-static inline uint32_t ds4_engram_row_bytes(const ds4_engram_table *t) { return t->row_bytes ? t->row_bytes : (uint32_t)DS4_ENGRAM_ROW_BYTES; }
-/* llms ENGRAM_IQ4: open the table that replaces the GGUF's table at gguf_offset in an EIQ4 file (header: "EIQ4", version 1, 2 tables, row bytes 144;
- * per table at 16 + 32 k: the GGUF offset it replaces, rows, data offset). The row count must equal the GGUF's. */
-bool ds4_engram_table_open_iq4(ds4_engram_table *table, const char *path, uint64_t gguf_offset, uint32_t rows);
 
 /* A separate uncached file descriptor, never an mmap or Metal model view.
  * Each GGUF I8 row is 256 E4M3 bytes followed by 8 original E8M0 scales. */
@@ -56,9 +51,6 @@ bool ds4_engram_table_open(ds4_engram_table *table, const char *path,
 void ds4_engram_table_close(ds4_engram_table *table);
 /* Output uses F32 storage for the reference's BF16-rounded values. No whole
  * table allocation; caller owns count * DIM floats. Failure invalidates output. */
-/* llms ENGRAM_RA: the same decode from a read-only mapping (map = the mapping's start, map_file_off = its file offset) */
-bool ds4_engram_read_mapped(const ds4_engram_table *t, const uint8_t *map, uint64_t map_file_off,
-                            const uint32_t *rows, size_t count, float *out);
 bool ds4_engram_read(const ds4_engram_table *table, const uint32_t *rows,
                      size_t count, float *out);
 /* Read COLS rows per token, restoring token order after deduplicated disk reads.

@@ -8,7 +8,6 @@
 #include "ds4_tp.h"
 #include "ds4_web.h"
 #include "linenoise.h"
-void ds4_gpu_llms_startup_mark(const char *label);
 
 #include <errno.h>
 #include <ctype.h>
@@ -19,12 +18,6 @@ void ds4_gpu_llms_startup_mark(const char *label);
 #include <math.h>
 #include <poll.h>
 #include <pthread.h>
-#ifdef __APPLE__
-#include <pthread/qos.h>   /* llms WORKER_RT */
-#include <mach/mach.h>
-#include <mach/thread_policy.h>
-#include <mach/mach_time.h>
-#endif
 #include <regex.h>
 #include <signal.h>
 #include <spawn.h>
@@ -38,9 +31,6 @@ void ds4_gpu_llms_startup_mark(const char *label);
 #include <sys/ioctl.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
-#ifdef __APPLE__
-#include <sys/event.h>   /* llms BASH_KQ */
-#endif
 #include <time.h>
 #include <unistd.h>
 #ifdef __APPLE__
@@ -83,12 +73,7 @@ typedef struct {
     bool raw_prompt;
     int n_predict;
     int ctx_size;
-    float temperature;
-    float top_p;
-    float min_p;
-    bool temperature_set;
-    bool top_p_set;
-    bool min_p_set;
+    ds4_sampling_options sampling;
     uint64_t seed;
     ds4_think_mode think_mode;
 } agent_generation_options;
@@ -144,6 +129,15 @@ typedef struct {
 } agent_hints;
 
 typedef struct {
+    FILE *fp;
+    char *path;
+    unsigned turn;
+    bool midline;
+} agent_chatlog;
+
+static void chatlog_byte(agent_chatlog *log, const char *role, unsigned char c);
+
+typedef struct {
     ds4_engine *engine;
     agent_config *cfg;
     ds4_session *session;
@@ -151,6 +145,8 @@ typedef struct {
     ds4_vision_span *images;
     size_t image_count;
     size_t image_cap;
+    agent_chatlog chatlog;
+    bool chatlog_needs_prompt;
     char *cache_dir;
     char *sysprompt_path;
     char session_sha[41];
@@ -162,7 +158,6 @@ typedef struct {
     pthread_t thread;
     pthread_mutex_t mu;
     pthread_cond_t cond;
-    pthread_cond_t bash_cv;
     int wake_fd[2];
     FILE *trace;
     bool wake_pending;
@@ -226,6 +221,8 @@ typedef struct agent_syntax agent_syntax;
 typedef struct {
     ds4_engine *engine;
     agent_worker *worker;
+    agent_chatlog *chatlog;
+    bool log_only;
     bool format_thinking;
     bool format_markdown;
     bool in_think;
@@ -317,40 +314,8 @@ typedef enum {
     AGENT_DSML_ERROR,
 } agent_dsml_state;
 
-#ifndef DSML_CLOSE_SCANNER_H
-#define DSML_CLOSE_SCANNER_H
-#include <stdio.h>
-#include <stdint.h>
-#include <stddef.h>
-#include <stdbool.h>
-#include <string.h>
-typedef struct {unsigned state; size_t start,offset,found,len; bool visible,partial; unsigned char prefix[64]; size_t plen;} dsml_close_scanner;
-static void dsml_close_scan_init(dsml_close_scanner *s,const char *name) {
- memset(s,0,sizeof(*s));snprintf((char*)s->prefix,sizeof(s->prefix),"</｜DSML｜%s",name);s->plen=strlen((char*)s->prefix);s->visible=true;s->found=SIZE_MAX;
-}
-static bool dsml_close_scan_ws(unsigned char c) {return c==' '||c=='\t'||c=='\n'||c=='\r';}
-static void dsml_close_scan_byte(dsml_close_scanner *s,unsigned char c) {
- size_t pos=s->offset++;bool complete=false;
- if(!c)s->visible=false;
- if(c=='<'){s->start=pos;s->state=1;}
- else if(s->state && s->state<s->plen) {
-  if(c==s->prefix[s->state]) {if(++s->state==s->plen)s->state=100;}
-  else s->state=0;
- } else if(s->state==100) {
-  if(dsml_close_scan_ws(c)){}else if(c==(unsigned char)"｜"[0])s->state=101;else if(c=='>')complete=true;else s->state=0;
- } else if(s->state==101) {s->state=c==(unsigned char)"｜"[1]?102:0;}
- else if(s->state==102) {s->state=c==(unsigned char)"｜"[2]?103:0;}
- else if(s->state==103) {if(dsml_close_scan_ws(c)){}else if(c=='>')complete=true;else s->state=0;}
- if(complete){if(s->visible && s->found==SIZE_MAX){s->found=s->start;s->len=pos+1-s->start;}s->state=0;}
- s->partial=s->state && s->offset-s->start<=64;
-}
-#endif
-
-static const int dsml_linear_scan = 1;
-
 typedef struct {
     agent_tool_syntax syntax;
-    dsml_close_scanner param_scanner;
     agent_dsml_state state;
     char search_tail[64];
     size_t search_len;
@@ -423,7 +388,6 @@ typedef struct {
     bool dsml_in_think;
     bool dsml_in_think_reported;
     bool post_think_gap;
-    bool prev_nl, lt_line_start;
     bool tool_preflight_error;
     char tool_preflight_error_msg[256];
 } agent_stream_renderer;
@@ -434,8 +398,6 @@ typedef struct {
 } agent_edit_upto_forcer;
 
 static volatile sig_atomic_t agent_sigint;
-static volatile sig_atomic_t agent_term;
-static void agent_term_handler(int sig) { (void)sig; agent_term = 1; }
 static agent_worker *agent_completion_worker;
 
 static void worker_apply_pending_power(agent_worker *w);
@@ -488,9 +450,11 @@ static bool agent_syntax_is_xml_tool_call(agent_tool_syntax syntax) {
 }
 
 static void agent_worker_append_assistant_turn_end(agent_worker *w) {
-    if (agent_tool_syntax_assistant_turn_uses_eos(
-            agent_tool_syntax_for_engine(w->engine)))
+    agent_tool_syntax syntax = agent_tool_syntax_for_engine(w->engine);
+    if (agent_tool_syntax_assistant_turn_uses_eos(syntax))
         ds4_tokens_push(&w->transcript, ds4_token_eos(w->engine));
+    if (syntax == AGENT_TOOL_SYNTAX_QWEN)
+        ds4_tokenize_text(w->engine, "\n", &w->transcript);
 }
 
 static int agent_worker_effective_ctx_size(const agent_worker *w) {
@@ -755,7 +719,6 @@ static const char *need_arg(int *i, int argc, char **argv, const char *opt) {
     return argv[++(*i)];
 }
 
-static int llms_think_arg_seen;
 static agent_config parse_options(int argc, char **argv) {
     agent_config c = {
         .engine = {
@@ -768,9 +731,9 @@ static agent_config parse_options(int argc, char **argv) {
             .system = "You are a helpful coding assistant running inside ds4-agent.",
             .n_predict = 50000,
             .ctx_size = 100000,
-            .temperature = DS4_DEFAULT_TEMPERATURE,
-            .top_p = DS4_DEFAULT_TOP_P,
-            .min_p = DS4_DEFAULT_MIN_P,
+            .sampling.temperature = DS4_DEFAULT_TEMPERATURE,
+            .sampling.top_p = DS4_DEFAULT_TOP_P,
+            .sampling.min_p = DS4_DEFAULT_MIN_P,
             .think_mode = DS4_THINK_HIGH,
         },
     };
@@ -899,28 +862,33 @@ static agent_config parse_options(int argc, char **argv) {
         } else if (!strcmp(arg, "-n") || !strcmp(arg, "--tokens")) {
             c.gen.n_predict = parse_int(need_arg(&i, argc, argv, arg), arg);
         } else if (!strcmp(arg, "--temp")) {
-            c.gen.temperature = parse_float_range(need_arg(&i, argc, argv, arg), arg, 0.0f, 100.0f);
-            c.gen.temperature_set = true;
+            c.gen.sampling.temperature = parse_float_range(need_arg(&i, argc, argv, arg), arg, 0.0f, 100.0f);
+            c.gen.sampling.temperature_set = true;
+        } else if (!strcmp(arg, "--top-k")) {
+            c.gen.sampling.top_k = parse_nonnegative_int(need_arg(&i, argc, argv, arg), arg);
+            c.gen.sampling.top_k_set = true;
+        } else if (!strcmp(arg, "--presence-penalty")) {
+            c.gen.sampling.presence_penalty = parse_float_range(need_arg(&i, argc, argv, arg), arg, -2.0f, 2.0f);
+            c.gen.sampling.presence_penalty_set = true;
         } else if (!strcmp(arg, "--top-p")) {
-            c.gen.top_p = parse_float_range(need_arg(&i, argc, argv, arg), arg, 0.0f, 1.0f);
-            c.gen.top_p_set = true;
+            c.gen.sampling.top_p = parse_float_range(need_arg(&i, argc, argv, arg), arg, 0.0f, 1.0f);
+            c.gen.sampling.top_p_set = true;
         } else if (!strcmp(arg, "--min-p")) {
-            c.gen.min_p = parse_float_range(need_arg(&i, argc, argv, arg), arg, 0.0f, 1.0f);
-            c.gen.min_p_set = true;
+            c.gen.sampling.min_p = parse_float_range(need_arg(&i, argc, argv, arg), arg, 0.0f, 1.0f);
+            c.gen.sampling.min_p_set = true;
         } else if (!strcmp(arg, "--seed")) {
             c.gen.seed = parse_u64(need_arg(&i, argc, argv, arg), arg);
         } else if (!strcmp(arg, "--think-level")) {
-            llms_think_arg_seen = 1;
             if (!ds4_think_mode_parse_level(need_arg(&i, argc, argv, arg), &c.gen.think_mode)) {
                 fprintf(stderr, "ds4-agent: --think-level requires an integer from 0 to 100\n");
                 exit(2);
             }
         } else if (!strcmp(arg, "--think")) {
-            c.gen.think_mode = DS4_THINK_HIGH; llms_think_arg_seen = 1;
+            c.gen.think_mode = DS4_THINK_HIGH;
         } else if (!strcmp(arg, "--think-max")) {
-            c.gen.think_mode = DS4_THINK_MAX; llms_think_arg_seen = 1;
+            c.gen.think_mode = DS4_THINK_MAX;
         } else if (!strcmp(arg, "--nothink")) {
-            c.gen.think_mode = DS4_THINK_NONE; llms_think_arg_seen = 1;
+            c.gen.think_mode = DS4_THINK_NONE;
         } else if (!strcmp(arg, "--backend")) {
             c.engine.backend = parse_backend(need_arg(&i, argc, argv, arg));
         } else if (!strcmp(arg, "--metal")) {
@@ -946,6 +914,8 @@ static agent_config parse_options(int argc, char **argv) {
             c.chdir_path = need_arg(&i, argc, argv, arg);
         } else if (!strcmp(arg, "--quality")) {
             c.engine.quality = true;
+        } else if (!strcmp(arg, "--ngrams-in-ram")) {
+            c.engine.ngrams_in_ram = true;
         } else if (!strcmp(arg, "--ssd-streaming")) {
             c.engine.ssd_streaming = true;
         } else if (!strcmp(arg, "--ssd-streaming-cold")) {
@@ -1054,11 +1024,13 @@ static agent_config parse_options(int argc, char **argv) {
 static void agent_apply_model_sampling_defaults(
         ds4_engine               *engine,
         agent_generation_options *gen) {
-    if (!engine || !gen || !ds4_engine_is_glm_dsa(engine)) return;
+    if (!engine || !gen) return;
+    ds4_apply_qwen4_sampling_defaults(engine, gen->think_mode, &gen->sampling);
+    if (!ds4_engine_is_glm_dsa(engine)) return;
 
-    if (!gen->temperature_set) gen->temperature = 1.0f;
-    if (!gen->top_p_set) gen->top_p = 0.95f;
-    if (!gen->min_p_set) gen->min_p = 0.0f;
+    if (!gen->sampling.temperature_set) gen->sampling.temperature = 1.0f;
+    if (!gen->sampling.top_p_set) gen->sampling.top_p = 0.95f;
+    if (!gen->sampling.min_p_set) gen->sampling.min_p = 0.0f;
 }
 
 static ds4_think_mode effective_think_mode(const agent_config *cfg) {
@@ -1352,70 +1324,148 @@ static char *agent_build_dsml_tools_prompt(bool edit_upto, bool vision) {
     memcpy(out + a + b, agent_tools_prompt_after_edit, schemas);
     if (vision) snprintf(out + a + b + schemas, v + 1, "%s%s}\n", vision_start, agent_vision_tool_schema);
     memcpy(out + a + b + schemas + v, rules, c - schemas + 1);
-    {
-        const char *e = getenv("LLMS_DS4_AGENT_SCHEMA_DIET");
-        if (e && *e && *e != '0') {
-            static const char *cut[3][2] = {
-                { "        \"command\": {\"type\": \"string\"},\n        \"timeout_sec\": {\"type\": \"integer\"},\n        \"refresh_sec\": {\"type\": \"integer\"}\n",
-                  "        \"command\": {\"type\": \"string\"}\n" },
-                { "For long-running bash commands, pass refresh_sec. If a bash job", "If a bash job" },
-                { "bash timeout_sec defaults to 3600; refresh_sec defaults to 60 and waits up to that many seconds. ", "bash waits up to 60 seconds; a command still running then keeps running as a job. " } };
-            int made = 0;
-            for (int i = 0; i < 3; i++) {
-                char *p = strstr(out, cut[i][0]); if (!p) continue;
-                const size_t n = strlen(cut[i][0]), w = strlen(cut[i][1]); if (w > n) continue;
-                memmove(p + w, p + n, strlen(p + n) + 1); memcpy(p, cut[i][1], w); made++;
-            }
-            static int said; if (!said) { said = 1; ((void)0); }
-        }
-    }
-    {
-        const char *e = getenv("LLMS_DS4_AGENT_ACT_RULE");
-        if (e && *e && *e != '0') {
-            static const char rule[] = "\n# Debugging\n\nWhen you suspect a specific line is wrong, change it with the edit tool right away and run the tests. "
-                "An edit and a test run cost less than tracing the code by hand, and if the tests still fail you can undo the edit. "
-                "Prefer running code to simulating it in your head.\n";
-            size_t n = strlen(out), r = strlen(rule); char *o2 = xmalloc(n + r + 1); memcpy(o2, out, n); memcpy(o2 + n, rule, r + 1); free(out); out = o2;
-            static int said2; if (!said2) { said2 = 1; ((void)0); }
-        }
-    }
-    {
-        const char *e = getenv("LLMS_DS4_AGENT_READ_RULE");
-        if (e && *e && *e != '0') {
-            static const char rule[] = "\n# Debugging\n\nBefore you run experiments, read the code that the failing test exercises, one function at a time, "
-                "and say for each line whether it does what the function is meant to do. "
-                "Most bugs are visible in the code once you read it closely; experiments are for checking what you found.\n";
-            size_t n = strlen(out), r = strlen(rule); char *o2 = xmalloc(n + r + 1); memcpy(o2, out, n); memcpy(o2 + n, rule, r + 1); free(out); out = o2;
-            static int said3; if (!said3) { said3 = 1; ((void)0); }
-        }
-    }
-    {
-        const char *e = getenv("LLMS_DS4_AGENT_ORIGIN_RULE");
-        if (e && *e && *e != '0') {
-            static const char rule[] = "\n# Debugging\n\nThe tests decide what is correct. Do not look for an original or upstream copy of the code you are fixing, "
-                "and do not rely on remembering one: with the modified code in front of you, a remembered version tends to repeat what you just read. "
-                "When the code or a test run shows which line causes the failure, edit that line and run the tests.\n";
-            size_t n = strlen(out), r = strlen(rule); char *o2 = xmalloc(n + r + 1); memcpy(o2, out, n); memcpy(o2 + n, rule, r + 1); free(out); out = o2;
-            static int said4; if (!said4) { said4 = 1; ((void)0); }
-        }
-    }
     return out;
 }
 
+static const char agent_glm_tools_prompt_intro[] =
+    "You are a coding agent running in a local workspace. Use tools for local file and system work. "
+    "Avoid printing large file contents or large code blocks as answers; create or edit files with tools, "
+    "then summarize results briefly.\n\n"
+    "# Tools\n\n"
+    "You may call one or more functions to assist with the user query.\n\n"
+    "You are provided with function signatures within <tools></tools> XML tags:\n"
+    "<tools>\n";
 
+static const char agent_glm_tools_prompt_after_schemas[] =
+    "</tools>\n\n"
+    AGENT_TOOL_CONTRACTS
+    "Inside argument values only, escape a literal </arg_value> as &lt;/arg_value>. "
+    "To write that escaped spelling literally, use &amp;lt;/arg_value>. Other HTML entities are unchanged.\n\n"
+    "For a function call, output the function name and arguments within exactly this XML format:\n"
+    "<tool_call>{function-name}<arg_key>{arg-key-1}</arg_key><arg_value>{arg-value-1}</arg_value>"
+    "<arg_key>{arg-key-2}</arg_key><arg_value>{arg-value-2}</arg_value>...</tool_call>\n\n"
+    "Tool calls are not allowed inside <think></think>; finish thinking before emitting <tool_call>.\n\n"
+    "# Rules\n\n"
+    "- Use strict native GLM tool-call syntax with <tool_call>, <arg_key>, and <arg_value> tags.\n"
+    "- read path alone returns a context-sized bounded chunk, not the whole file; for first looks at large files, prefer max_lines around 80-160.\n"
+    "- If read says more lines are available, call more with count=<lines> to read the next chunk.\n"
+    "- Use whole=true only when the user explicitly asks for the complete file contents or when bounded chunks are insufficient for the task; add raw=true only when line numbers would corrupt the payload.\n"
+    "- " AGENT_EDIT_TARGET_RULE "\n";
 
+static const char agent_glm_tools_prompt_edit_exact[] =
+    "- Use edit with exact old text and replacement new text; old must match exactly once.\n";
 
+static const char agent_glm_tools_prompt_edit_upto[] =
+    "- Use edit with exact old text and replacement new text; old may contain one [upto] marker between unique anchors.\n";
 
+static const char agent_glm_tools_prompt_rules_tail[] =
+    "- For long bash jobs, pass refresh_sec and then poll with bash_status or stop with bash_stop.\n"
+    "- Preserve the current system configuration unless the user explicitly asks otherwise.\n";
 
+static const char agent_glm_tool_schemas[] =
+    "{\"name\":\"google_search\",\"description\":\"Search web pages.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\"}},\"required\":[\"query\"]}}\n"
+    "{\"name\":\"visit_page\",\"description\":\"Read a URL in browser.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"url\":{\"type\":\"string\"}},\"required\":[\"url\"]}}\n"
+    "{\"name\":\"bash\",\"description\":\"Run a shell command.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\"},\"timeout_sec\":{\"type\":\"integer\"},\"refresh_sec\":{\"type\":\"integer\"}},\"required\":[\"command\"]}}\n"
+    "{\"name\":\"bash_status\",\"description\":\"Check a bash job.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"job\":{\"type\":\"integer\"},\"pid\":{\"type\":\"integer\"},\"refresh_sec\":{\"type\":\"integer\"}},\"required\":[\"job\"]}}\n"
+    "{\"name\":\"bash_stop\",\"description\":\"Stop a bash job.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"job\":{\"type\":\"integer\"},\"pid\":{\"type\":\"integer\"},\"refresh_sec\":{\"type\":\"integer\"}},\"required\":[\"job\"]}}\n"
+    "{\"name\":\"read\",\"description\":\"Read a text file/range.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"start_line\":{\"type\":\"integer\"},\"max_lines\":{\"type\":\"integer\"},\"whole\":{\"type\":\"boolean\"},\"raw\":{\"type\":\"boolean\"}},\"required\":[\"path\"]}}\n"
+    "{\"name\":\"more\",\"description\":\"Continue previous read-like output.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"count\":{\"type\":\"integer\"}}}}\n"
+    "{\"name\":\"write\",\"description\":\"Create or overwrite a file.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"content\":{\"type\":\"string\"}},\"required\":[\"path\",\"content\"]}}\n"
+    "{\"name\":\"edit\",\"description\":\"Replace one exact old text match.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"old\":{\"type\":\"string\"},\"new\":{\"type\":\"string\"}},\"required\":[\"path\",\"old\",\"new\"]}}\n"
+    "{\"name\":\"search\",\"description\":\"Search files.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\"},\"path\":{\"type\":\"string\"},\"mode\":{\"type\":\"string\",\"enum\":[\"literal\",\"regex\"]},\"glob\":{\"type\":\"string\"},\"context\":{\"type\":\"integer\"},\"max_results\":{\"type\":\"integer\"},\"case_sensitive\":{\"type\":\"boolean\"}},\"required\":[\"query\"]}}\n"
+    "{\"name\":\"list\",\"description\":\"List one directory.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}},\"required\":[\"path\"]}}\n";
 
+static char *agent_build_glm_tools_prompt(bool edit_upto, bool vision) {
+    size_t schemas_len = strlen(agent_glm_tool_schemas);
+    const char *schemas = agent_glm_tool_schemas;
+    const char *edit = edit_upto ? agent_glm_tools_prompt_edit_upto
+                                 : agent_glm_tools_prompt_edit_exact;
+    size_t a = strlen(agent_glm_tools_prompt_intro);
+    size_t v = vision ? strlen(agent_vision_tool_schema) + 1 : 0;
+    size_t b = schemas_len + v;
+    size_t c = strlen(agent_glm_tools_prompt_after_schemas);
+    size_t d = strlen(edit);
+    size_t e = strlen(agent_glm_tools_prompt_rules_tail);
+    char *out = xmalloc(a + b + c + d + e + 1);
+    memcpy(out, agent_glm_tools_prompt_intro, a);
+    memcpy(out + a, schemas, schemas_len);
+    if (vision) snprintf(out + a + schemas_len, v + 1, "%s\n", agent_vision_tool_schema);
+    memcpy(out + a + b, agent_glm_tools_prompt_after_schemas, c);
+    memcpy(out + a + b + c, edit, d);
+    memcpy(out + a + b + c + d, agent_glm_tools_prompt_rules_tail, e + 1);
+    return out;
+}
 
+static const char agent_qwen_tools_prompt_intro[] =
+    "You are a coding agent running in a local workspace. Use tools for local file and system work. "
+    "Avoid printing large file contents or large code blocks as answers; create or edit files with tools, "
+    "then summarize results briefly.\n\n"
+    "# Tools\n\n"
+    "You have access to the following functions:\n\n"
+    "<tools>";
 
+static const char agent_qwen_tools_prompt_after_schemas[] =
+    "\n</tools>\n\n"
+    AGENT_TOOL_CONTRACTS
+    "Inside string values only, escape a literal </parameter> as &lt;/parameter>. "
+    "To write that escaped spelling literally, use &amp;lt;/parameter>. Other HTML entities are unchanged.\n\n"
+    "If you choose to call a function ONLY reply in the following format with NO suffix:\n\n"
+    "<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n"
+    "<parameter=example_parameter_2>\nThis is the value for the second parameter\nthat can span\nmultiple lines\n"
+    "</parameter>\n</function>\n</tool_call>\n\n<IMPORTANT>\nReminder:\n"
+    "- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested "
+    "within <tool_call></tool_call> XML tags\n"
+    "- Required parameters MUST be specified\n"
+    "- You may provide optional reasoning for your function call in natural language BEFORE the function call, "
+    "but NOT after\n"
+    "- If there is no function call available, answer the question like normal with your current knowledge and "
+    "do not tell the user about function calls\n</IMPORTANT>\n\n"
+    "Tool calls are not allowed inside <think></think>; finish thinking before emitting <tool_call>.\n\n"
+    "# Rules\n\n"
+    "- read path alone returns a context-sized bounded chunk, not the whole file; for first looks at large files, prefer max_lines around 80-160.\n"
+    "- If read says more lines are available, call more with count=<lines> to read the next chunk.\n"
+    "- Use whole=true only when the user explicitly asks for the complete file contents or when bounded chunks are insufficient for the task; add raw=true only when line numbers would corrupt the payload.\n"
+    "- " AGENT_EDIT_TARGET_RULE "\n";
 
 /* the GLM schema list, each line wrapped as {"type": "function", "function": ...} */
+static char *agent_build_qwen_tools_prompt(bool edit_upto, bool vision) {
+    static const char wrap[] = "\n{\"type\": \"function\", \"function\": ";
+    const char *edit = edit_upto ? agent_glm_tools_prompt_edit_upto
+                                 : agent_glm_tools_prompt_edit_exact;
+    size_t lines = 1;
+    for (const char *q = agent_glm_tool_schemas; *q; q++) lines += *q == '\n';
+    size_t cap = strlen(agent_qwen_tools_prompt_intro) +
+                 strlen(agent_glm_tool_schemas) + lines * sizeof(wrap) +
+                 strlen(agent_qwen_tools_prompt_after_schemas) + strlen(edit) +
+                 strlen(agent_glm_tools_prompt_rules_tail) + 1;
+    if (vision) cap += strlen(wrap) + strlen(agent_vision_tool_schema) + 1;
+    char *out = xmalloc(cap);
+    size_t n = (size_t)snprintf(out, cap, "%s", agent_qwen_tools_prompt_intro);
+    const char *p = agent_glm_tool_schemas;
+    while (*p) {
+        const char *nl = strchr(p, '\n');
+        size_t len = nl ? (size_t)(nl - p) : strlen(p);
+        if (len) n += (size_t)snprintf(out + n, cap - n, "%s%.*s}", wrap, (int)len, p);
+        p += len + (nl ? 1 : 0);
+    }
+    if (vision) n += (size_t)snprintf(out + n, cap - n, "%s%s}", wrap, agent_vision_tool_schema);
+    snprintf(out + n, cap - n, "%s%s%s", agent_qwen_tools_prompt_after_schemas, edit,
+             agent_glm_tools_prompt_rules_tail);
+    return out;
+}
 
 static char *agent_dsml41_tools_prompt(const char *source);
 
-static char *agent_build_tools_prompt(ds4_engine *engine, bool edit_upto) {
+static const char chatlog_instruction[] =
+    "The conversation log is available in the bash tool at \"$DS4_CHAT_LOG\". "
+    "It keeps earlier turns across compaction. Use grep -nF or tail to recall them. "
+    "Each line starts with a turn number and <user>, <agent>, <tool>, or <event>.\n";
+
+static char *agent_model_tools_prompt(ds4_engine *engine, bool edit_upto) {
+    if (agent_tool_syntax_for_engine(engine) == AGENT_TOOL_SYNTAX_QWEN)
+        return agent_build_qwen_tools_prompt(edit_upto, ds4_engine_has_vision(engine));
+    if (agent_tool_syntax_for_engine(engine) == AGENT_TOOL_SYNTAX_GLM)
+        return agent_build_glm_tools_prompt(edit_upto, ds4_engine_has_vision(engine));
     char *prompt = agent_build_dsml_tools_prompt(edit_upto, ds4_engine_has_vision(engine));
     if (ds4_engine_is_deepseek41(engine)) {
         char *next = agent_dsml41_tools_prompt(prompt);
@@ -1423,6 +1473,15 @@ static char *agent_build_tools_prompt(ds4_engine *engine, bool edit_upto) {
         prompt = next;
     }
     return prompt;
+}
+
+static char *agent_build_tools_prompt(ds4_engine *engine, bool edit_upto) {
+    char *model = agent_model_tools_prompt(engine, edit_upto);
+    size_t n = strlen(model);
+    model = xrealloc(model, n + 1 + sizeof(chatlog_instruction));
+    model[n] = '\n';
+    memcpy(model + n + 1, chatlog_instruction, sizeof(chatlog_instruction));
+    return model;
 }
 
 static const char agent_dsml_syntax_reminder[] =
@@ -1550,14 +1609,10 @@ static void agent_worker_note_system_prompt_seen(agent_worker *w) {
     w->last_system_prompt_reminder_at = w->transcript.len;
 }
 
-static time_t llms_agent_now(void) {
-    const char *e = getenv("LLMS_DS4_AGENT_NOW"); if (e && *e) { const long long v = atoll(e); if (v > 0) { static int warning_printed; if (!warning_printed) { warning_printed = 1; ((void)0); } return (time_t)v; } }
-    return time(NULL);
-}
 static void agent_worker_maybe_append_datetime_context(agent_worker *w) {
     if (w->datetime_context_injected) return;
 
-    time_t now = llms_agent_now();
+    time_t now = time(NULL);
     struct tm tm;
     localtime_r(&now, &tm);
 
@@ -1832,75 +1887,6 @@ static void agent_tool_calls_push(agent_tool_calls *calls, agent_tool_call *call
     memset(call, 0, sizeof(*call));
 }
 
-static long g_llms_canon_checked, g_llms_canon_rewritten, g_llms_canon_cut;
-static int llms_canon_dsml_text(const char *in, char **out) {
-    const char *P_OPEN = "<｜DSML｜ parameter name=\"", *P_CLOSE = "</｜DSML｜ parameter>", *I_OPEN = "<｜DSML｜ invoke", *I_CLOSE = "</｜DSML｜ invoke>";
-    size_t n = strlen(in); char *o = xmalloc(n + 1); size_t w = 0; int cut = 0;
-    char names[32][96]; int nn = 0;
-    const char *p = in, *end = in + n;
-    while (p < end) {
-        if (!strncmp(p, I_OPEN, strlen(I_OPEN)) || !strncmp(p, I_CLOSE, strlen(I_CLOSE))) nn = 0;
-        if (!strncmp(p, P_OPEN, strlen(P_OPEN))) {
-            const char *nm = p + strlen(P_OPEN); const char *q = strchr(nm, '"'); const char *cl = q ? strstr(q, P_CLOSE) : NULL;
-            if (q && cl && (size_t)(q - nm) < 95) {
-                char name[96]; memcpy(name, nm, (size_t)(q - nm)); name[q - nm] = 0;
-                const char *e = cl + strlen(P_CLOSE); if (*e == '\n') e++;
-                bool seen = false; for (int i = 0; i < nn; i++) if (!strcmp(names[i], name)) { seen = true; break; }
-                if (seen) { cut++; p = e; continue; }
-                if (nn < 32) { snprintf(names[nn], sizeof names[nn], "%s", name); nn++; }
-                memcpy(o + w, p, (size_t)(e - p)); w += (size_t)(e - p); p = e; continue;
-            }
-        }
-        o[w++] = *p++;
-    }
-    o[w] = 0; *out = o; return cut;
-}
-static int llms_canon_calls_on(void) {
-    static int on = -1;
-    if (on < 0) {
-        const char *e = getenv("LLMS_DS4_AGENT_CANON_CALLS"); on = e && *e && *e != '0';
-        if (on) {
-            const char *a = "<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"bash\">\n<｜DSML｜ parameter name=\"command\" string=\"true\">ls</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"refresh_sec\" string=\"false\">60</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"refresh_sec\" string=\"false\">60</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n<｜DSML｜ invoke name=\"bash\">\n<｜DSML｜ parameter name=\"refresh_sec\" string=\"false\">5</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>";
-            const char *b = "<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"bash\">\n<｜DSML｜ parameter name=\"command\" string=\"true\">ls</｜DSML｜ parameter>\n<｜DSML｜ parameter name=\"refresh_sec\" string=\"false\">60</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n<｜DSML｜ invoke name=\"bash\">\n<｜DSML｜ parameter name=\"refresh_sec\" string=\"false\">5</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>";
-            char *r = NULL; int c = llms_canon_dsml_text(a, &r); char *r2 = NULL; int c2 = llms_canon_dsml_text(b, &r2);
-            bool ok = c == 1 && !strcmp(r, b) && c2 == 0 && !strcmp(r2, b); free(r); free(r2);
-            if (!ok) exit(78);
-        }
-    }
-    return on;
-}
-static void llms_canon_calls(agent_worker *w, int assistant_start, const agent_tool_calls *calls) {
-    if (!llms_canon_calls_on()) return;
-    g_llms_canon_checked++;
-    bool dup = false;
-    for (int c = 0; c < calls->len && !dup; c++)
-        for (int i = 0; i < calls->v[c].argc && !dup; i++)
-            for (int j = 0; j < i; j++)
-                if (calls->v[c].args[i].name && calls->v[c].args[j].name && !strcmp(calls->v[c].args[i].name, calls->v[c].args[j].name)) { dup = true; break; }
-    if (!dup) return;
-    int nt = w->transcript.len - assistant_start; if (nt <= 0) return;
-    size_t cap = 1 << 16, len = 0; char *txt = xmalloc(cap); size_t *offs = xmalloc(sizeof(size_t) * (size_t)(nt + 1));
-    for (int i = 0; i < nt; i++) {
-        size_t l = 0; char *t = ds4_token_text(w->engine, w->transcript.v[assistant_start + i], &l);
-        if (len + l + 1 > cap) { while (len + l + 1 > cap) cap *= 2; txt = xrealloc(txt, cap); }
-        offs[i] = len; memcpy(txt + len, t, l); len += l; free(t);
-    }
-    offs[nt] = len; txt[len] = 0;
-    const char *start = "<｜DSML｜ calls>"; char *blk = NULL; for (char *q = strstr(txt, start); q; q = strstr(q + 1, start)) blk = q;
-    int k = -1; if (blk) { size_t at = (size_t)(blk - txt); for (int i = 0; i < nt; i++) if (offs[i] == at) { k = i; break; } }
-    if (k < 0) { ((void)0); free(txt); free(offs); return; }
-    char *edited = NULL; int cut = llms_canon_dsml_text(blk, &edited);
-    if (cut > 0) {
-        ds4_tokens tk = {0}; ds4_tokenize_rendered_chat(w->engine, edited, &tk);
-        int before = nt - k; w->transcript.len = assistant_start + k;
-        for (int i = 0; i < tk.len; i++) ds4_tokens_push(&w->transcript, tk.v[i]);
-        g_llms_canon_rewritten++; g_llms_canon_cut += cut;
-        agent_trace(w, "llms canon calls: %d repeated parameter elements cut, block %d -> %d tokens", cut, before, tk.len);
-        ds4_tokens_free(&tk);
-    }
-    free(edited); free(txt); free(offs);
-}
-
 static const char *agent_tool_arg_value(const agent_tool_call *call, const char *name) {
     for (int i = 0; i < call->argc; i++) {
         if (call->args[i].name && !strcmp(call->args[i].name, name))
@@ -1954,7 +1940,19 @@ static void agent_dsml_set_error(agent_dsml_parser *p, const char *msg) {
     snprintf(p->error, sizeof(p->error), "%s", msg);
 }
 
+static const char *agent_skip_ascii_space(const char *p, const char *end) {
+    while (p < end && (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n')) p++;
+    return p;
+}
 
+static void agent_trim_span(const char **p, const char **end) {
+    *p = agent_skip_ascii_space(*p, *end);
+    while (*end > *p) {
+        char c = (*end)[-1];
+        if (c != ' ' && c != '\t' && c != '\r' && c != '\n') break;
+        (*end)--;
+    }
+}
 
 static bool agent_dsml_open_tag_is(const char *tag, const char *name) {
     char prefix[64];
@@ -2012,20 +2010,40 @@ static bool agent_dsml_parameter_close_tail(agent_tool_syntax syntax, const char
     return true;
 }
 
+static bool agent_glm_arg_value_close_tail(const char *tail, size_t len,
+                                           bool *complete) {
+    static const char close[] = "</arg_value>";
+    *complete = false;
+    size_t close_len = sizeof(close) - 1;
+    if (len <= close_len && memcmp(close, tail, len) == 0) {
+        *complete = len == close_len;
+        return true;
+    }
+    return false;
+}
 
+static bool agent_qwen_param_close_tail(const char *tail, size_t len, bool *complete) {
+    static const char close[] = "</parameter>";
+    *complete = false;
+    size_t close_len = sizeof(close) - 1;
+    if (len <= close_len && memcmp(close, tail, len) == 0) {
+        *complete = len == close_len;
+        return true;
+    }
+    return false;
+}
 
 static bool agent_tool_value_close_tail(agent_tool_syntax syntax,
                                         const char *tail, size_t len,
                                         bool *complete) {
+    if (syntax == AGENT_TOOL_SYNTAX_QWEN)
+        return agent_qwen_param_close_tail(tail, len, complete);
+    if (syntax == AGENT_TOOL_SYNTAX_GLM)
+        return agent_glm_arg_value_close_tail(tail, len, complete);
     return agent_dsml_parameter_close_tail(syntax, tail, len, complete);
 }
 
 static void agent_dsml_update_param_close_prefix(agent_dsml_parser *p) {
-    if (dsml_linear_scan && !agent_syntax_is_xml_tool_call(p->syntax)) {
-        p->param_close_prefix = p->state == AGENT_DSML_PARAM_VALUE &&
-                                p->param_scanner.partial;
-        return;
-    }
     p->param_close_prefix = false;
     if (p->state != AGENT_DSML_PARAM_VALUE || p->raw_len <= p->param_value_start)
         return;
@@ -2059,14 +2077,276 @@ static char *agent_dsml_find_close_tag(const char *s, const char *name, size_t *
     return NULL;
 }
 
+static bool agent_bytes_starts_with(const char *p, const char *end,
+                                    const char *prefix) {
+    size_t n = strlen(prefix);
+    return (size_t)(end - p) >= n && memcmp(p, prefix, n) == 0;
+}
 
+static bool agent_bytes_partial_prefix_at(const char *p, const char *end,
+                                          const char *prefix) {
+    return bytes_is_partial_prefix(p, (size_t)(end - p), prefix);
+}
 
+static void agent_glm_tool_parse(agent_dsml_parser *p) {
+    static const char start[] = "<tool_call>";
+    static const char close[] = "</tool_call>";
+    static const char arg_key[] = "<arg_key>";
+    static const char arg_key_close[] = "</arg_key>";
+    static const char arg_value[] = "<arg_value>";
+    static const char arg_value_close[] = "</arg_value>";
+
+    if (p->raw_len < sizeof(start) - 1 ||
+        memcmp(p->raw, start, sizeof(start) - 1) != 0) {
+        return;
+    }
+
+    while (p->state == AGENT_DSML_STRUCTURAL ||
+           p->state == AGENT_DSML_PARAM_VALUE)
+    {
+        const char *raw = p->raw;
+        const char *end = p->raw + p->raw_len;
+        if (p->state == AGENT_DSML_PARAM_VALUE) {
+            const char *value_end = strstr(raw + p->param_value_start, arg_value_close);
+            if (!value_end) return;
+            agent_tool_call_add_arg(&p->current, p->param_name ? p->param_name : "",
+                                    raw + p->param_value_start,
+                                    (size_t)(value_end - (raw + p->param_value_start)),
+                                    true, arg_value_close);
+            free(p->param_name);
+            p->param_name = NULL;
+            p->param_close_prefix = false;
+            p->parse_pos = (size_t)(value_end - raw) + sizeof(arg_value_close) - 1;
+            p->state = AGENT_DSML_STRUCTURAL;
+            continue;
+        }
+
+        while (p->parse_pos < p->raw_len &&
+               (p->raw[p->parse_pos] == ' ' || p->raw[p->parse_pos] == '\t' ||
+                p->raw[p->parse_pos] == '\r' || p->raw[p->parse_pos] == '\n'))
+            p->parse_pos++;
+        if (p->parse_pos >= p->raw_len) return;
+
+        const char *cur = raw + p->parse_pos;
+        if (p->glm_after_call) {
+            if (agent_bytes_starts_with(cur, end, start)) {
+                p->parse_pos += sizeof(start) - 1;
+                p->glm_after_call = false;
+                continue;
+            }
+            if (agent_bytes_partial_prefix_at(cur, end, start)) return;
+            p->glm_after_call = false;
+            p->state = AGENT_DSML_DONE;
+            return;
+        }
+
+        if (!p->current.name) {
+            const char *name_start = agent_skip_ascii_space(cur, end);
+            const char *lt = memchr(name_start, '<', (size_t)(end - name_start));
+            if (!lt) return;
+            bool at_arg = agent_bytes_starts_with(lt, end, arg_key);
+            bool at_close = agent_bytes_starts_with(lt, end, close);
+            if (!at_arg && !at_close) {
+                if (agent_bytes_partial_prefix_at(lt, end, arg_key) ||
+                    agent_bytes_partial_prefix_at(lt, end, close))
+                    return;
+                agent_dsml_set_error(p, "expected <arg_key> or </tool_call> in GLM tool call");
+                return;
+            }
+            const char *name_end = lt;
+            agent_trim_span(&name_start, &name_end);
+            if (name_start >= name_end) {
+                agent_dsml_set_error(p, "GLM tool call without function name");
+                return;
+            }
+            agent_tool_call_free(&p->current);
+            p->current.name = xstrndup(name_start, (size_t)(name_end - name_start));
+            p->parse_pos = (size_t)(lt - raw);
+            cur = raw + p->parse_pos;
+        }
+
+        if (agent_bytes_starts_with(cur, end, close)) {
+            p->parse_pos += sizeof(close) - 1;
+            agent_tool_calls_push(&p->calls, &p->current);
+            p->glm_after_call = true;
+            continue;
+        }
+        if (agent_bytes_partial_prefix_at(cur, end, close)) return;
+
+        if (!agent_bytes_starts_with(cur, end, arg_key)) {
+            if (agent_bytes_partial_prefix_at(cur, end, arg_key)) return;
+            agent_dsml_set_error(p, "expected <arg_key> in GLM tool call");
+            return;
+        }
+        cur += sizeof(arg_key) - 1;
+        const char *key_end_mut = strstr(cur, arg_key_close);
+        if (!key_end_mut) return;
+        const char *key_start = cur;
+        const char *key_end = key_end_mut;
+        agent_trim_span(&key_start, &key_end);
+        if (key_start >= key_end) {
+            agent_dsml_set_error(p, "empty <arg_key> in GLM tool call");
+            return;
+        }
+        char *key = xstrndup(key_start, (size_t)(key_end - key_start));
+        ds4_tool_text_unescape(key, arg_key_close);
+        cur = key_end_mut + sizeof(arg_key_close) - 1;
+        cur = agent_skip_ascii_space(cur, end);
+        if (!agent_bytes_starts_with(cur, end, arg_value)) {
+            if (agent_bytes_partial_prefix_at(cur, end, arg_value)) {
+                free(key);
+                return;
+            }
+            free(key);
+            agent_dsml_set_error(p, "expected <arg_value> in GLM tool call");
+            return;
+        }
+        cur += sizeof(arg_value) - 1;
+        free(p->param_name);
+        p->param_name = key;
+        p->param_is_string = true;
+        p->param_value_start = (size_t)(cur - raw);
+        p->parse_pos = p->param_value_start;
+        p->param_close_prefix = false;
+        p->state = AGENT_DSML_PARAM_VALUE;
+    }
+}
 
 /* A Qwen parameter value is JSON when it is a number, true/false/null, or a
  * bracketed object/array; everything else stays a string. */
+static bool agent_qwen_value_is_json(const char *v, size_t n) {
+    while (n && (v[0] == ' ' || v[0] == '\t')) { v++; n--; }
+    while (n && (v[n - 1] == ' ' || v[n - 1] == '\t' || v[n - 1] == '\n')) n--;
+    if (!n) return false;
+    if ((v[0] == '{' && v[n - 1] == '}') || (v[0] == '[' && v[n - 1] == ']')) return true;
+    if ((n == 4 && !memcmp(v, "true", 4)) || (n == 5 && !memcmp(v, "false", 5)) ||
+        (n == 4 && !memcmp(v, "null", 4)))
+        return true;
+    char tmp[64];
+    if (n >= sizeof(tmp)) return false;
+    memcpy(tmp, v, n);
+    tmp[n] = '\0';
+    char *endp = NULL;
+    (void)strtod(tmp, &endp);
+    return endp && *endp == '\0' && endp != tmp;
+}
 
 /* Streaming parser for <tool_call>\n<function=NAME>\n<parameter=K>\nV\n</parameter>
  * ...</function>\n</tool_call>; incomplete input waits, malformed input errors. */
+static void agent_qwen_tool_parse(agent_dsml_parser *p) {
+    static const char start[] = "<tool_call>";
+    static const char close[] = "</tool_call>";
+    static const char fn_open[] = "<function=";
+    static const char fn_close[] = "</function>";
+    static const char param_open[] = "<parameter=";
+    static const char param_close[] = "</parameter>";
+
+    if (p->raw_len < sizeof(start) - 1 ||
+        memcmp(p->raw, start, sizeof(start) - 1) != 0) {
+        return;
+    }
+    while (p->state == AGENT_DSML_STRUCTURAL ||
+           p->state == AGENT_DSML_PARAM_VALUE)
+    {
+        const char *raw = p->raw;
+        const char *end = p->raw + p->raw_len;
+        if (p->state == AGENT_DSML_PARAM_VALUE) {
+            const char *value_end = strstr(raw + p->param_value_start, param_close);
+            /* The value may contain literal tool/reasoning tags. Wait for
+             * its own delimiter; an unfinished value is rejected at EOF. */
+            if (!value_end) return;
+            const char *vs = raw + p->param_value_start;
+            const char *ve = value_end;
+            if (vs < ve && *vs == '\n') vs++;
+            if (ve > vs && ve[-1] == '\n') ve--;
+            const bool is_json = agent_qwen_value_is_json(vs, (size_t)(ve - vs));
+            agent_tool_call_add_arg(&p->current, p->param_name ? p->param_name : "",
+                                    vs, (size_t)(ve - vs), !is_json, "</parameter>");
+            free(p->param_name);
+            p->param_name = NULL;
+            p->param_close_prefix = false;
+            p->parse_pos = (size_t)(value_end - raw) + sizeof(param_close) - 1;
+            p->state = AGENT_DSML_STRUCTURAL;
+            continue;
+        }
+
+        while (p->parse_pos < p->raw_len &&
+               (p->raw[p->parse_pos] == ' ' || p->raw[p->parse_pos] == '\t' ||
+                p->raw[p->parse_pos] == '\r' || p->raw[p->parse_pos] == '\n'))
+            p->parse_pos++;
+        if (p->parse_pos >= p->raw_len) return;
+
+        const char *cur = raw + p->parse_pos;
+        if (p->glm_after_call) {
+            if (agent_bytes_starts_with(cur, end, start)) {
+                p->parse_pos += sizeof(start) - 1;
+                p->glm_after_call = false;
+                continue;
+            }
+            if (agent_bytes_partial_prefix_at(cur, end, start)) return;
+            p->glm_after_call = false;
+            p->state = AGENT_DSML_DONE;
+            return;
+        }
+
+        if (!p->current.name) {
+            if (!agent_bytes_starts_with(cur, end, fn_open)) {
+                if (agent_bytes_partial_prefix_at(cur, end, fn_open)) return;
+                agent_dsml_set_error(p, "expected <function=...> in Qwen tool call");
+                return;
+            }
+            const char *name_start = cur + sizeof(fn_open) - 1;
+            const char *gt = memchr(name_start, '>', (size_t)(end - name_start));
+            if (!gt) return;
+            const char *name_end = gt;
+            agent_trim_span(&name_start, &name_end);
+            if (name_start >= name_end) {
+                agent_dsml_set_error(p, "Qwen tool call without function name");
+                return;
+            }
+            agent_tool_call_free(&p->current);
+            p->current.name = xstrndup(name_start, (size_t)(name_end - name_start));
+            p->parse_pos = (size_t)(gt + 1 - raw);
+            continue;
+        }
+
+        if (agent_bytes_starts_with(cur, end, fn_close)) {
+            const char *after = agent_skip_ascii_space(cur + sizeof(fn_close) - 1, end);
+            if (after >= end || agent_bytes_partial_prefix_at(after, end, close)) return;
+            if (!agent_bytes_starts_with(after, end, close)) {
+                agent_dsml_set_error(p, "expected </tool_call> after </function>");
+                return;
+            }
+            p->parse_pos = (size_t)(after - raw) + sizeof(close) - 1;
+            agent_tool_calls_push(&p->calls, &p->current);
+            p->glm_after_call = true;
+            continue;
+        }
+        if (agent_bytes_partial_prefix_at(cur, end, fn_close)) return;
+
+        if (!agent_bytes_starts_with(cur, end, param_open)) {
+            if (agent_bytes_partial_prefix_at(cur, end, param_open)) return;
+            agent_dsml_set_error(p, "expected <parameter=...> or </function> in Qwen tool call");
+            return;
+        }
+        const char *key_start = cur + sizeof(param_open) - 1;
+        const char *gt = memchr(key_start, '>', (size_t)(end - key_start));
+        if (!gt) return;
+        const char *key_end = gt;
+        agent_trim_span(&key_start, &key_end);
+        if (key_start >= key_end) {
+            agent_dsml_set_error(p, "empty <parameter=> name in Qwen tool call");
+            return;
+        }
+        free(p->param_name);
+        p->param_name = xstrndup(key_start, (size_t)(key_end - key_start));
+        p->param_is_string = true;
+        p->param_value_start = (size_t)(gt + 1 - raw);
+        p->parse_pos = p->param_value_start;
+        p->param_close_prefix = false;
+        p->state = AGENT_DSML_PARAM_VALUE;
+    }
+}
 
 static void agent_dsml_finish(agent_dsml_parser *p) {
     if (!p || p->state == AGENT_DSML_DONE || p->state == AGENT_DSML_ERROR)
@@ -2089,6 +2369,14 @@ static void agent_dsml_finish(agent_dsml_parser *p) {
  * until enough bytes arrive, while malformed completed input switches to
  * AGENT_DSML_ERROR so the model gets a retryable tool error. */
 static void agent_dsml_parse(agent_dsml_parser *p) {
+    if (p->syntax == AGENT_TOOL_SYNTAX_QWEN) {
+        agent_qwen_tool_parse(p);
+        return;
+    }
+    if (p->syntax == AGENT_TOOL_SYNTAX_GLM) {
+        agent_glm_tool_parse(p);
+        return;
+    }
 
     const char *calls = agent_dsml_tag_name(p->syntax, "tool_calls");
     const char *invoke = agent_dsml_tag_name(p->syntax, "invoke");
@@ -2096,16 +2384,8 @@ static void agent_dsml_parse(agent_dsml_parser *p) {
     while (p->state == AGENT_DSML_STRUCTURAL || p->state == AGENT_DSML_PARAM_VALUE) {
         if (p->state == AGENT_DSML_PARAM_VALUE) {
             size_t end_tag_len = 0;
-            char *end;
-            if (dsml_linear_scan) {
-                dsml_close_scanner *scan = &p->param_scanner;
-                while (scan->offset < p->raw_len - p->param_value_start && scan->found == SIZE_MAX)
-                    dsml_close_scan_byte(scan, (unsigned char)p->raw[p->param_value_start + scan->offset]);
-                end_tag_len = scan->len;
-                end = scan->found == SIZE_MAX ? NULL : p->raw + p->param_value_start + scan->found;
-            } else
-                end = agent_dsml_find_close_tag(p->raw + p->param_value_start,
-                                                parameter, &end_tag_len);
+            char *end = agent_dsml_find_close_tag(p->raw + p->param_value_start,
+                                                  parameter, &end_tag_len);
             if (!end) return;
             agent_tool_call_add_arg(&p->current, p->param_name ? p->param_name : "",
                                     p->raw + p->param_value_start,
@@ -2165,7 +2445,6 @@ static void agent_dsml_parse(agent_dsml_parser *p) {
             }
             p->parse_pos += tag_len;
             p->param_value_start = p->parse_pos;
-            dsml_close_scan_init(&p->param_scanner, parameter);
             p->param_close_prefix = false;
             p->state = AGENT_DSML_PARAM_VALUE;
         } else {
@@ -2278,6 +2557,7 @@ static char *agent_tail_capture_take(agent_tail_capture *t, size_t *len) {
 }
 
 static void renderer_write(agent_token_renderer *r, const char *s, size_t n) {
+    if (r->log_only) return;
     if (r->capture) agent_tail_capture_append(r->capture, s, n);
     else agent_publish(r->worker, s, n);
 }
@@ -3314,6 +3594,8 @@ static void renderer_markdown_finish(agent_token_renderer *r) {
 }
 
 static void renderer_write_char(agent_token_renderer *r, char c) {
+    if (r->chatlog && !r->in_think) chatlog_byte(r->chatlog, "agent", (unsigned char)c);
+    if (r->log_only) return;
     if (!r->format_markdown || r->in_think) {
         renderer_markdown_emit_pending_literals(r);
         renderer_hint_end(r);
@@ -4115,7 +4397,6 @@ static void agent_stream_note_plain_dsml_byte(agent_stream_renderer *sr,
  * the DSML detector.  The detector must hold short prefixes because the model
  * can split "<｜DSML｜tool_calls>" across arbitrary tokens. */
 static void agent_stream_normal_byte(agent_stream_renderer *sr, char c) {
-    const bool glt_was_nl = sr->prev_nl; sr->prev_nl = c == '\n';
     const char *canonical_invoke = sr->syntax == AGENT_TOOL_SYNTAX_DSML41 ?
         "<｜DSML｜ invoke" : "<｜DSML｜invoke";
     const char *start = agent_tool_start(sr->syntax);
@@ -4135,7 +4416,6 @@ static void agent_stream_normal_byte(agent_stream_renderer *sr, char c) {
     }
 
     if (sr->dsml_start_len || c == start[0]) {
-        if (sr->dsml_start_len == 0) sr->lt_line_start = glt_was_nl || sr->post_think_gap;
         if (sr->dsml_start_len < sizeof(sr->dsml_start_tail))
             sr->dsml_start_tail[sr->dsml_start_len++] = c;
         bool complete = false, implicit_invoke = false;
@@ -4453,6 +4733,139 @@ static bool agent_mkdir_p(const char *path) {
     return ok;
 }
 
+/* Each live conversation has its own append-only file, including after a
+ * switch. A saved KV records a point in history; a small, separate bookmark
+ * identifies its exact log prefix without changing the KV format. */
+static void chatlog_close(agent_chatlog *log) {
+    if (log->fp) {
+        if (log->midline) fputc('\n', log->fp);
+        fclose(log->fp);
+    }
+    free(log->path);
+    memset(log, 0, sizeof(*log));
+}
+
+static bool chatlog_new(agent_chatlog *log) {
+    const char *home = getenv("HOME");
+    char *dir = ds4_kvstore_path_join(home && *home ? home : ".", ".ds4/chatlogs");
+    struct stat st;
+    bool ok = agent_mkdir_p(dir) && lstat(dir, &st) == 0;
+    if (ok && (!S_ISDIR(st.st_mode) || st.st_uid != geteuid() || (st.st_mode & 077))) {
+        errno = EACCES;
+        ok = false;
+    }
+    char *absolute = ok ? realpath(dir, NULL) : NULL;
+    free(dir);
+    if (!absolute) return false;
+    char *path = ds4_kvstore_path_join(absolute, "chat-XXXXXX");
+    free(absolute);
+    int fd = mkstemp(path);
+    if (fd >= 0) {
+        if (fcntl(fd, F_SETFD, FD_CLOEXEC) == 0)
+            log->fp = fdopen(fd, "w");
+        if (!log->fp) {
+            int saved = errno;
+            close(fd);
+            unlink(path);
+            errno = saved;
+        }
+    }
+    if (!log->fp) { free(path); return false; }
+    setvbuf(log->fp, NULL, _IOLBF, 0);
+    log->path = path;
+    return true;
+}
+
+static void chatlog_byte(agent_chatlog *log, const char *role, unsigned char c) {
+    if (!log->midline) fprintf(log->fp, "%04u <%s> ", log->turn, role);
+    if ((c < 32 && c != '\n' && c != '\t') || c == 127)
+        fprintf(log->fp, "\\x%02x", c);
+    else
+        fputc(c, log->fp);
+    log->midline = c != '\n';
+}
+
+static bool chatlog_finish_line(agent_chatlog *log) {
+    if (log->midline) fputc('\n', log->fp);
+    log->midline = false;
+    return fflush(log->fp) == 0 && !ferror(log->fp);
+}
+
+static void chatlog_record(agent_chatlog *log, const char *role, const char *s, size_t n) {
+    if (!log->fp) return;
+    if (log->midline) chatlog_finish_line(log);
+    for (size_t i = 0; i < n; i++) chatlog_byte(log, role, (unsigned char)s[i]);
+    if (!n) chatlog_byte(log, role, '\n');
+    chatlog_finish_line(log);
+}
+
+static char *chatlog_sibling(agent_chatlog *log, const char *name) {
+    const char *slash = strrchr(log->path, '/');
+    char *dir = xstrndup(log->path, (size_t)(slash - log->path));
+    char *path = ds4_kvstore_path_join(dir, name);
+    free(dir);
+    return path;
+}
+
+static char *chatlog_bookmark(agent_chatlog *log, const char *id, const char *digest) {
+    char name[96];
+    snprintf(name, sizeof(name), "%s-%s.ref", id, digest);
+    return chatlog_sibling(log, name);
+}
+
+static bool chatlog_checkpoint(agent_chatlog *log, const char *id, const char *digest) {
+    if (!chatlog_finish_line(log)) return false;
+    off_t end = ftello(log->fp);
+    if (end < 0) return false;
+    char *tmp = chatlog_sibling(log, ".save-XXXXXX");
+    int fd = mkstemp(tmp);
+    if (fd < 0) { free(tmp); return false; }
+    const char *base = strrchr(log->path, '/') + 1;
+    bool ok = dprintf(fd, "%s %lld %u\n", base, (long long)end, log->turn) > 0;
+    if (close(fd) != 0) ok = false;
+    char *ref = chatlog_bookmark(log, id, digest);
+    if (ok) ok = rename(tmp, ref) == 0;
+    if (!ok) unlink(tmp);
+    free(ref);
+    free(tmp);
+    return ok;
+}
+
+/* Return 0 for an old save or a removed log, 1 for a restored prefix, and
+ * -1 for an unreadable or damaged checkpoint. Never mix in a later branch. */
+static int chatlog_restore(agent_chatlog *log, const char *id, const char *digest) {
+    char *ref = chatlog_bookmark(log, id, digest);
+    FILE *f = fopen(ref, "r");
+    free(ref);
+    if (!f) return errno == ENOENT ? 0 : -1;
+    char suffix[7], extra;
+    long long end;
+    unsigned turn;
+    int n = fscanf(f, "chat-%6[a-zA-Z0-9] %lld %u %c", suffix, &end, &turn, &extra);
+    fclose(f);
+    if (n != 3 || strlen(suffix) != 6 || end < 0) { errno = EINVAL; return -1; }
+    char base[12];
+    snprintf(base, sizeof(base), "chat-%s", suffix);
+    char *source = chatlog_sibling(log, base);
+    int fd = open(source, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    free(source);
+    if (fd < 0) return errno == ENOENT ? 0 : -1;
+    struct stat st;
+    bool ok = fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_size >= end;
+    char buf[16384];
+    while (ok && end > 0) {
+        size_t want = end > (long long)sizeof(buf) ? sizeof(buf) : (size_t)end;
+        ssize_t got = read(fd, buf, want);
+        if (got < 0 && errno == EINTR) continue;
+        ok = got > 0 && fwrite(buf, 1, (size_t)got, log->fp) == (size_t)got;
+        if (ok) end -= got;
+    }
+    close(fd);
+    if (!ok || !chatlog_finish_line(log)) { errno = EIO; return -1; }
+    log->turn = turn;
+    return 1;
+}
+
 static char *agent_default_cache_dir(void) {
     const char *home = getenv("HOME");
     if (!home || !home[0]) home = ".";
@@ -4499,6 +4912,8 @@ static void agent_worker_clear_session_identity(agent_worker *w) {
 }
 
 typedef struct {
+    char text_digest[41];
+    bool has_chatlog_prompt;
     bool has_title_trailer;
     bool legacy_identity;
     char *title;
@@ -4739,6 +5154,8 @@ static bool agent_kv_load_path(agent_worker *w, const char *path,
         }
         if (meta_out) {
             agent_kv_session_meta_free(meta_out);
+            ds4_kvstore_sha1_bytes_hex(text, text_bytes, meta_out->text_digest);
+            meta_out->has_chatlog_prompt = strstr(text, chatlog_instruction) != NULL;
             meta_out->has_title_trailer = has_title;
             meta_out->legacy_identity = !has_title;
             meta_out->created_at = hdr.created_at;
@@ -5091,8 +5508,8 @@ static int agent_worker_sync_tokens(agent_worker *w, const ds4_tokens *tokens,
     ds4_session_set_cancel(w->session, NULL, NULL);
     ds4_session_set_progress(w->session, NULL, NULL);
     ds4_session_set_display_progress(w->session, NULL, NULL);
-    agent_trace(w, "prefill sync done prompt=%d cached=%d suffix=%d rc=%d %.3f ms pos=%d common=%d",
-                tokens->len, cached, suffix, rc, (t_sync1 - t_sync0) * 1000.0, old_pos, common);
+    agent_trace(w, "prefill sync done prompt=%d cached=%d suffix=%d rc=%d %.3f ms",
+                tokens->len, cached, suffix, rc, (t_sync1 - t_sync0) * 1000.0);
     return rc;
 }
 
@@ -5101,36 +5518,8 @@ static int agent_worker_sync_tokens(agent_worker *w, const ds4_tokens *tokens,
  * rendered prompt text still matches the file.  The same fixed path is shared
  * by Flash and Pro; agent_kv_load_path() checks the model id, so switching
  * model families rebuilds this cache instead of restoring incompatible KV. */
-void ds4_llms_set_exact_sync(int on);
-void ds4_llms_set_append_exact(int on);
-
-static int llms_exact_append_rounds(void) {
-    static int v = -1;
-    if (v < 0) { const char *e = getenv("LLMS_DS4_AGENT_EXACT_APPEND"); v = (!e || !*e || !strcmp(e, "0")) ? 0 : !strcmp(e, "tools") ? 1 : !strcmp(e, "task") ? 2 : 0;
-                 if (v) ((void)0); }
-    return v;
-}
-static unsigned long long llms_tx_syncs, llms_tx_rows;
-static int llms_task_exact(void) {
-    static int v = -1;
-    if (v < 0) { const char *e = getenv("LLMS_DS4_AGENT_TASK_EXACT"); v = e && *e ? atoi(e) : 0; if (v < 0) v = 0;
-                 if (v) { ((void)0);
-                          atexit_b(^{ ((void)0); }); } }
-    return v;
-}
-static int llms_sysprompt_exact(void) {
-    static int v = -1;
-    if (v < 0) { const char *e = getenv("LLMS_DS4_AGENT_SYSPROMPT_EXACT"); v = e && *e && *e != '0';
-                 if (v) ((void)0); }
-    return v;
-}
-static volatile int llms_lb_attempt;
-static volatile int llms_rs_edited;
-static uint64_t llms_restart_salt;
-
 static bool agent_worker_reset_to_sysprompt(agent_worker *w, char *err, size_t err_len) {
     agent_worker_images_clear(w);
-    const int llms_spx = llms_sysprompt_exact();
     ds4_tokens sys = {0};
     agent_worker_build_system_tokens(w, &sys);
 
@@ -5142,27 +5531,6 @@ static bool agent_worker_reset_to_sysprompt(agent_worker *w, char *err, size_t e
         return false;
     }
 
-    if (llms_spx) {
-        uint64_t llms_h = 1469598103934665603ull; for (size_t i = 0; i < text_len; i++) { llms_h ^= (uint8_t)text[i]; llms_h *= 1099511628211ull; }
-        {
-            const char *llms_pk = getenv("LLMS_DS4_AGENT_SYSPROMPT_PAYLOAD");
-            if (llms_pk && *llms_pk && *llms_pk != '0') {
-                static const char *const llms_pv[] = {"LLMS_DS4_GATEUP_BS64", "LLMS_DS4_DOWN_G32", "LLMS_DS4_ROUTE_GAIN", "LLMS_DS4_ROUTE_GAIN_LAYERS", "DS4_METAL_MOE_SOURCE",
-                    "LLMS_DS4_GATEUP_BS64_P8", "LLMS_DS4_BS64_NPL", "LLMS_DS4_NPL45", "LLMS_DS4_DOWN_G32_NPL", "LLMS_DS4_DOWN_G8_FILE"};
-                for (size_t k = 0; k < sizeof llms_pv / sizeof llms_pv[0]; k++) {
-                    const char *v = getenv(llms_pv[k]); const char *q = v ? v : "(unset)";
-                    for (const char *c = llms_pv[k]; *c; c++) { llms_h ^= (uint8_t)*c; llms_h *= 1099511628211ull; }
-                    llms_h ^= 0xffu; llms_h *= 1099511628211ull;
-                    for (const char *c = q; *c; c++) { llms_h ^= (uint8_t)*c; llms_h *= 1099511628211ull; }
-                    struct stat llms_st; if (k < 2 && v && *v && stat(v, &llms_st) == 0) {
-                        const uint64_t f[2] = {(uint64_t)llms_st.st_size, (uint64_t)llms_st.st_mtimespec.tv_sec * 1000000000ull + (uint64_t)llms_st.st_mtimespec.tv_nsec};
-                        for (int j = 0; j < 2; j++) for (int b = 0; b < 8; b++) { llms_h ^= (uint8_t)(f[j] >> (8 * b)); llms_h *= 1099511628211ull; } }
-                }
-            }
-        }
-        char llms_nm[64]; snprintf(llms_nm, sizeof llms_nm, "sysprompt.exact.%016llx.kv", (unsigned long long)llms_h);
-        char *llms_p = ds4_kvstore_path_join(w->cache_dir, llms_nm); if (llms_p) { free(w->sysprompt_path); w->sysprompt_path = llms_p; }
-    }
     bool loaded = false;
     char load_err[160] = {0};
     if (w->sysprompt_path) {
@@ -5171,7 +5539,6 @@ static bool agent_worker_reset_to_sysprompt(agent_worker *w, char *err, size_t e
                                     NULL,
                                     load_err, sizeof(load_err));
         if (loaded) {
-            ds4_gpu_llms_startup_mark("agent: sysprompt kv loaded");
             agent_trace(w, "sysprompt kv hit file=%s tokens=%d",
                         w->sysprompt_path, w->transcript.len);
         }
@@ -5182,10 +5549,7 @@ static bool agent_worker_reset_to_sysprompt(agent_worker *w, char *err, size_t e
             agent_publish_system_status(w, "Updating system prompt cache...");
         ds4_tokens_free(&w->transcript);
         ds4_tokens_copy(&w->transcript, &sys);
-        if (llms_spx) { ds4_llms_set_exact_sync(1); ((void)0); }
-        const int llms_spx_rc = agent_worker_sync_tokens(w, &w->transcript, true, err, err_len);
-        if (llms_spx) ds4_llms_set_exact_sync(0);
-        if (llms_spx_rc != 0) {
+        if (agent_worker_sync_tokens(w, &w->transcript, true, err, err_len) != 0) {
             free(text);
             ds4_tokens_free(&sys);
             return false;
@@ -5234,6 +5598,8 @@ static bool agent_worker_reset_to_sysprompt(agent_worker *w, char *err, size_t e
     agent_wake_locked(w);
     pthread_mutex_unlock(&w->mu);
     w->datetime_context_injected = false;
+    chatlog_close(&w->chatlog);
+    w->chatlog_needs_prompt = false;
     agent_worker_clear_session_identity(w);
     free(text);
     ds4_tokens_free(&sys);
@@ -5345,6 +5711,14 @@ static bool agent_worker_save_session_now(agent_worker *w, char sha_out[41],
     agent_session_identity_sha(w->session_title, w->session_created_at, sha);
     char *path = agent_kv_path_for_sha(w->cache_dir, sha);
 
+    char digest[41];
+    ds4_kvstore_sha1_bytes_hex(text, text_len, digest);
+    if (w->chatlog.fp && !chatlog_checkpoint(&w->chatlog, sha, digest)) {
+        snprintf(err, err_len, "saving chat log: %s", strerror(errno));
+        free(path);
+        free(text);
+        return false;
+    }
     bool ok = agent_kv_save_path(w, path, &w->transcript,
                                  "agent-session", sha_out,
                                  w->session_title, w->session_created_at,
@@ -5497,30 +5871,57 @@ static char *agent_session_title_from_file(const char *path, size_t max_bytes) {
 #define AGENT_HISTORY_ASSISTANT_MAX_BYTES 12000
 
 typedef enum {
-    AGENT_HISTORY_MARK_NONE,
-    AGENT_HISTORY_MARK_USER,
-    AGENT_HISTORY_MARK_ASSISTANT,
-    AGENT_HISTORY_MARK_EOS,
-} agent_history_mark;
+    AGENT_ROLE_OTHER, AGENT_ROLE_USER, AGENT_ROLE_ASSISTANT, AGENT_ROLE_TOOL,
+    AGENT_ROLE_SYSTEM, AGENT_ROLE_END, AGENT_ROLE_COUNT
+} agent_role;
+
+/* Match token IDs, since source files and tool output can contain literal
+ * ChatML spellings. A Qwen opening header includes the role and newline. */
+typedef struct {
+    ds4_tokens header[AGENT_ROLE_COUNT];
+} agent_chat_headers;
+
+static agent_chat_headers agent_get_chat_headers(ds4_engine *engine) {
+    agent_chat_headers h = {0};
+    if (ds4_engine_is_qwen4(engine)) {
+        ds4_tokenize_rendered_chat(engine, "<|im_start|>user\n", &h.header[AGENT_ROLE_USER]);
+        ds4_tokenize_rendered_chat(engine, "<|im_start|>assistant\n", &h.header[AGENT_ROLE_ASSISTANT]);
+        ds4_tokenize_rendered_chat(engine, "<|im_start|>tool\n", &h.header[AGENT_ROLE_TOOL]);
+        ds4_tokenize_rendered_chat(engine, "<|im_start|>system\n", &h.header[AGENT_ROLE_SYSTEM]);
+    } else {
+        ds4_tokens_push(&h.header[AGENT_ROLE_USER], ds4_token_user(engine));
+        ds4_tokens_push(&h.header[AGENT_ROLE_ASSISTANT], ds4_token_assistant(engine));
+        if (ds4_engine_is_glm_dsa(engine)) {
+            ds4_tokenize_rendered_chat(engine, "<|observation|>", &h.header[AGENT_ROLE_TOOL]);
+            ds4_tokenize_rendered_chat(engine, "<|system|>", &h.header[AGENT_ROLE_SYSTEM]);
+        } else if (ds4_engine_is_deepseek41(engine)) {
+            ds4_tokenize_rendered_chat(engine, "<｜System｜>", &h.header[AGENT_ROLE_SYSTEM]);
+        }
+    }
+    ds4_tokens_push(&h.header[AGENT_ROLE_END], ds4_token_eos(engine));
+    return h;
+}
+
+static void agent_free_chat_headers(agent_chat_headers *h) {
+    for (int role = 0; role < AGENT_ROLE_COUNT; role++) ds4_tokens_free(&h->header[role]);
+}
+
+static bool agent_header_matches(const ds4_tokens *header, const int *at, int left) {
+    return header->len > 0 && header->len <= left && at[0] == header->v[0] &&
+           memcmp(at, header->v, (size_t)header->len * sizeof(*at)) == 0;
+}
+
+static agent_role agent_role_at(const agent_chat_headers *h, const int *at, int left) {
+    for (int role = AGENT_ROLE_USER; role < AGENT_ROLE_COUNT; role++) {
+        if (agent_header_matches(&h->header[role], at, left)) return (agent_role)role;
+    }
+    return AGENT_ROLE_OTHER;
+}
 
 typedef struct {
-    const char **v;
-    agent_history_mark *mark;
-    int len;
-    int cap;
-} agent_history_ptrs;
-
-static void agent_history_ptrs_push(agent_history_ptrs *p, const char *s,
-                                    agent_history_mark mark) {
-    if (p->len == p->cap) {
-        p->cap = p->cap ? p->cap * 2 : 16;
-        p->v = xrealloc(p->v, (size_t)p->cap * sizeof(p->v[0]));
-        p->mark = xrealloc(p->mark, (size_t)p->cap * sizeof(p->mark[0]));
-    }
-    p->v[p->len] = s;
-    p->mark[p->len] = mark;
-    p->len++;
-}
+    agent_role role;
+    size_t start, end;
+} agent_history_message;
 
 static const char *agent_memmem(const char *hay, size_t hay_len,
                                 const char *needle, size_t needle_len) {
@@ -5532,34 +5933,6 @@ static const char *agent_memmem(const char *hay, size_t hay_len,
         if (*p == first && memcmp(p, needle, needle_len) == 0) return p;
     }
     return NULL;
-}
-
-static const char *agent_history_next_marker(const char *p, const char *end,
-                                             agent_history_mark *mark,
-                                             size_t *mark_len) {
-    static const char user_mark[] = "<｜User｜>";
-    static const char assistant_mark[] = "<｜Assistant｜>";
-    static const char eos_mark[] = "<｜end▁of▁sentence｜>";
-    const char *u = agent_memmem(p, (size_t)(end - p),
-                                 user_mark, sizeof(user_mark) - 1);
-    const char *a = agent_memmem(p, (size_t)(end - p),
-                                 assistant_mark, sizeof(assistant_mark) - 1);
-    const char *e = agent_memmem(p, (size_t)(end - p),
-                                 eos_mark, sizeof(eos_mark) - 1);
-    if (!u && !a && !e) return NULL;
-    if (u && (!a || u < a) && (!e || u < e)) {
-        if (mark) *mark = AGENT_HISTORY_MARK_USER;
-        if (mark_len) *mark_len = sizeof(user_mark) - 1;
-        return u;
-    }
-    if (a && (!e || a < e)) {
-        if (mark) *mark = AGENT_HISTORY_MARK_ASSISTANT;
-        if (mark_len) *mark_len = sizeof(assistant_mark) - 1;
-        return a;
-    }
-    if (mark) *mark = AGENT_HISTORY_MARK_EOS;
-    if (mark_len) *mark_len = sizeof(eos_mark) - 1;
-    return e;
 }
 
 static void agent_history_trim(const char **p, const char **end) {
@@ -5580,8 +5953,9 @@ static bool agent_history_tool_result_payload(const char **p, const char **end) 
     const char *s = *p, *e = *end;
     agent_history_trim(&s, &e);
 
-    const char *open = "<tool_result>";
-    const char *close = "</tool_result>";
+    bool qwen = agent_history_has_prefix(s, e, "<tool_response>");
+    const char *open = qwen ? "<tool_response>" : "<tool_result>";
+    const char *close = qwen ? "</tool_response>" : "</tool_result>";
     const size_t open_len = strlen(open);
     const size_t close_len = strlen(close);
     if (!agent_history_has_prefix(s, e, open)) return false;
@@ -5604,75 +5978,23 @@ static bool agent_history_is_tool_user(const char *p, const char *end) {
            agent_history_has_prefix(p, end, "Tool result");
 }
 
-static void agent_history_ptrs_free(agent_history_ptrs *p) {
-    free(p->v);
-    free(p->mark);
-    memset(p, 0, sizeof(*p));
-}
-
-/* Find the oldest rendered-chat marker needed to show the last N user turns.
- * Tool-result pseudo-user turns are skipped while human turns exist, so
- * /history stays centered on the human conversation.  Compacted sessions can
- * legitimately have a tail made only of tool result turns; in that case we
- * fall back to recent tool/assistant events instead of showing an empty
- * history. */
-static const char *agent_history_start_for_turns(const char *text, size_t len,
-                                                 int user_turns,
-                                                 bool *tool_only) {
-    const char *end = text + len;
-    agent_history_ptrs marks = {0};
-    agent_history_ptrs users = {0};
-    agent_history_ptrs all_users = {0};
-    const char *p = text;
-    while (p < end) {
-        agent_history_mark mark = AGENT_HISTORY_MARK_NONE;
-        size_t mark_len = 0;
-        const char *m = agent_history_next_marker(p, end, &mark, &mark_len);
-        if (!m) break;
-        agent_history_ptrs_push(&marks, m, mark);
-        const char *content = m + mark_len;
-        agent_history_mark next_mark = AGENT_HISTORY_MARK_NONE;
-        size_t next_len = 0;
-        const char *next = agent_history_next_marker(content, end,
-                                                     &next_mark, &next_len);
-        const char *content_end = next ? next : end;
-        if (mark == AGENT_HISTORY_MARK_USER) {
-            agent_history_ptrs_push(&all_users, m, mark);
-            if (!agent_history_is_tool_user(content, content_end))
-                agent_history_ptrs_push(&users, m, mark);
-        }
-        p = content_end;
-    }
-
-    const char *start = end;
-    if (tool_only) *tool_only = false;
-    if (users.len > 0) {
-        int idx = users.len - user_turns;
-        if (idx < 0) idx = 0;
-        start = users.v[idx];
-    } else if (all_users.len > 0) {
-        int idx = all_users.len - user_turns;
-        if (idx < 0) idx = 0;
-        start = all_users.v[idx];
-        if (tool_only) *tool_only = true;
-
-        /* Tool result messages are stored as user-role turns after the
-         * assistant DSML stanza that produced them.  Include that preceding
-         * assistant marker when it is still in the retained tail, otherwise
-         * replay shows the result but hides the call that caused it. */
-        for (int i = marks.len - 1; i >= 0; i--) {
-            if (marks.v[i] >= start) continue;
-            if (marks.mark[i] == AGENT_HISTORY_MARK_USER) break;
-            if (marks.mark[i] == AGENT_HISTORY_MARK_ASSISTANT) {
-                start = marks.v[i];
-                break;
-            }
+/* Start at the oldest requested human turn. A compacted session may
+ * have only tool results left; include the call leading to the first one. */
+static int agent_history_start(const agent_history_message *messages, int count,
+                               int turns, bool *tool_only) {
+    int user = count, tool = count, users = 0, tools = 0;
+    for (int i = count - 1; i >= 0; i--) {
+        if (messages[i].role == AGENT_ROLE_USER) {
+            user = i;
+            if (++users == turns) break;
+        } else if (messages[i].role == AGENT_ROLE_TOOL && tools++ < turns) {
+            tool = i;
         }
     }
-    agent_history_ptrs_free(&marks);
-    agent_history_ptrs_free(&users);
-    agent_history_ptrs_free(&all_users);
-    return start;
+    *tool_only = user == count && tool != count;
+    if (!*tool_only) return user;
+    if (tool > 0 && messages[tool-1].role == AGENT_ROLE_ASSISTANT) tool--;
+    return tool;
 }
 
 static bool agent_history_latest_compaction_summary(const char *text,
@@ -5778,15 +6100,15 @@ static void agent_history_publish_limited(agent_worker *w, const char *p,
     if (end > start && end[-1] != '\n') agent_publish(w, "\n", 1);
 }
 
-static void agent_history_render_assistant(agent_worker *w,
+static void agent_history_render_assistant(agent_worker *w, agent_chatlog *log,
                                            const char *p, const char *end) {
-    agent_history_trim(&p, &end);
+    if (!log) agent_history_trim(&p, &end);
     if (p >= end) return;
     bool source_truncated = false;
-    (void)agent_history_tail_start(p, end,
-                                   AGENT_HISTORY_ASSISTANT_MAX_LINES,
-                                   AGENT_HISTORY_ASSISTANT_MAX_BYTES,
-                                   &source_truncated);
+    if (!log) {
+        (void)agent_history_tail_start(p, end, AGENT_HISTORY_ASSISTANT_MAX_LINES,
+                                      AGENT_HISTORY_ASSISTANT_MAX_BYTES, &source_truncated);
+    }
     bool use_color = isatty(STDOUT_FILENO) != 0;
     agent_tail_capture tail = {
         .cap = source_truncated ? AGENT_HISTORY_ASSISTANT_MAX_BYTES : 0,
@@ -5799,10 +6121,12 @@ static void agent_history_render_assistant(agent_worker *w,
          * switching back to a session, not reading a different transcript
          * format.  Tool calls are still dry-rendered below, so replay never
          * executes tools or mutates transcript state. */
-        .format_markdown = true,
-        .use_color = use_color && !source_truncated,
+        .format_markdown = !log,
+        .use_color = !log && use_color && !source_truncated,
         .last_output_newline = true,
         .capture = source_truncated ? &tail : NULL,
+        .chatlog = log,
+        .log_only = log != NULL,
     };
     agent_tool_syntax tool_syntax = agent_tool_syntax_for_engine(w->engine);
     agent_dsml_parser dsml = {
@@ -5848,19 +6172,17 @@ static void agent_history_render_assistant(agent_worker *w,
 /* Re-render saved transcript text for /history and /switch.  It intentionally
  * uses the same assistant/token renderer as live output, so restored history
  * looks like the original terminal stream instead of raw rendered-chat text. */
-static void agent_history_render_text(agent_worker *w, const char *text,
-                                      size_t len, int user_turns) {
+static void agent_history_render(agent_worker *w, const char *text, size_t len,
+                                 const agent_history_message *messages, int count,
+                                 int user_turns) {
     if (user_turns <= 0) return;
     if (user_turns > AGENT_HISTORY_MAX_TURNS)
         user_turns = AGENT_HISTORY_MAX_TURNS;
-
-    const char *end = text + len;
     agent_history_render_compaction_summary(w, text, len);
 
-    bool tool_only = false;
-    const char *p = agent_history_start_for_turns(text, len, user_turns,
-                                                  &tool_only);
-    if (p >= end) {
+    bool tool_only;
+    int start = agent_history_start(messages, count, user_turns, &tool_only);
+    if (start == count) {
         agent_publish(w, "\n(no user history)\n", strlen("\n(no user history)\n"));
         return;
     }
@@ -5876,22 +6198,12 @@ static void agent_history_render_text(agent_worker *w, const char *text,
     }
     if (color) agent_publish(w, "\x1b[0m", 4);
 
-    while (p < end) {
-        agent_history_mark mark = AGENT_HISTORY_MARK_NONE;
-        size_t mark_len = 0;
-        const char *m = agent_history_next_marker(p, end, &mark, &mark_len);
-        if (!m) break;
-        const char *content = m + mark_len;
-        agent_history_mark next_mark = AGENT_HISTORY_MARK_NONE;
-        size_t next_len = 0;
-        const char *next = agent_history_next_marker(content, end,
-                                                     &next_mark, &next_len);
-        const char *content_end = next ? next : end;
-        const char *tp = content, *te = content_end;
+    for (int i = start; i < count; i++) {
+        agent_role role = messages[i].role;
+        const char *tp = text + messages[i].start, *te = text + messages[i].end;
         agent_history_trim(&tp, &te);
-
-        if (mark == AGENT_HISTORY_MARK_USER) {
-            if (agent_history_is_tool_user(tp, te)) {
+        if (role == AGENT_ROLE_USER || role == AGENT_ROLE_TOOL) {
+            if (role == AGENT_ROLE_TOOL) {
                 const char *payload_start = tp;
                 const char *payload_end = te;
                 (void)agent_history_tool_result_payload(&payload_start,
@@ -5914,16 +6226,15 @@ static void agent_history_render_text(agent_worker *w, const char *text,
                 }
                 agent_history_publish_limited(w, tp, te, 24, 6000);
             }
-        } else if (mark == AGENT_HISTORY_MARK_ASSISTANT) {
+        } else if (role == AGENT_ROLE_ASSISTANT) {
             if (color) {
                 const char *s = "\x1b[1;37mAssistant:\x1b[0m\n";
                 agent_publish(w, s, strlen(s));
             } else {
                 agent_publish(w, "Assistant:\n", strlen("Assistant:\n"));
             }
-            agent_history_render_assistant(w, tp, te);
+            agent_history_render_assistant(w, NULL, tp, te);
         }
-        p = content_end;
     }
 
     if (color) {
@@ -5935,21 +6246,77 @@ static void agent_history_render_text(agent_worker *w, const char *text,
 }
 
 /* Render recent saved transcript text without mutating the live session. */
+static void agent_read_chat_history(agent_worker *w, const ds4_tokens *t, int user_turns,
+                                    agent_chatlog *log) {
+    agent_chat_headers h = agent_get_chat_headers(w->engine);
+    agent_history_message *messages = NULL;
+    int count = 0, cap = 0;
+    agent_buf text = {0};
+    agent_role role = AGENT_ROLE_OTHER;
+    size_t start = 0;
+    for (int i = 0; i <= t->len;) {
+        agent_role next = i == t->len ? AGENT_ROLE_END :
+                          agent_role_at(&h, t->v + i, t->len - i);
+        if (next != AGENT_ROLE_OTHER) {
+            if (role == AGENT_ROLE_USER || role == AGENT_ROLE_ASSISTANT || role == AGENT_ROLE_TOOL) {
+                if (count == cap) {
+                    cap = cap ? cap * 2 : 16;
+                    messages = xrealloc(messages, (size_t)cap * sizeof(*messages));
+                }
+                /* DeepSeek encodes a tool result as a user message. */
+                if (role == AGENT_ROLE_USER && text.ptr) {
+                    const char *p = text.ptr + start, *end = text.ptr + text.len;
+                    /* Older Qwen checkpoints also wrapped tools in user turns. */
+                    if (ds4_engine_is_qwen4(w->engine) ? agent_history_has_prefix(p, end, "<tool_response>\n") :
+                        agent_history_is_tool_user(p, end))
+                        role = AGENT_ROLE_TOOL;
+                }
+                messages[count++] = (agent_history_message){role, start, text.len};
+            }
+            if (i == t->len) break;
+            i += h.header[next].len;
+            role = next;
+            start = text.len;
+        } else {
+            size_t bytes = 0;
+            char *piece = ds4_token_text(w->engine, t->v[i++], &bytes);
+            agent_buf_append(&text, piece, bytes);
+            free(piece);
+        }
+    }
+    if (log) {
+        const char gap[] = "Recovered from the saved model context. Earlier compacted turns may be missing.";
+        chatlog_record(log, "event", gap, sizeof(gap) - 1);
+        for (int i = 0; i < count; i++) {
+            const agent_history_message *m = &messages[i];
+            const char *p = (text.ptr ? text.ptr : "") + m->start;
+            size_t n = m->end - m->start;
+            if (m->role == AGENT_ROLE_USER && agent_history_has_prefix(p, p + n,
+                    "[ds4-agent compacted earlier conversation. Durable task-state summary follows.]")) {
+                chatlog_record(log, "event", p, n);
+            } else if (m->role == AGENT_ROLE_USER) {
+                log->turn++;
+                chatlog_record(log, "user", p, n);
+            } else if (m->role == AGENT_ROLE_ASSISTANT) {
+                agent_history_render_assistant(w, log, p, p + n);
+                chatlog_finish_line(log);
+            }
+        }
+    } else {
+        agent_history_render(w, text.ptr ? text.ptr : "", text.len, messages, count, user_turns);
+    }
+    free(text.ptr);
+    free(messages);
+    agent_free_chat_headers(&h);
+}
+
 static bool agent_worker_show_history(agent_worker *w, int user_turns,
                                       char *err, size_t err_len) {
     if (!worker_is_idle(w)) {
         snprintf(err, err_len, "model is busy");
         return false;
     }
-    size_t text_len = 0;
-    char *text = ds4_kvstore_render_tokens_text(w->engine, &w->transcript,
-                                                &text_len);
-    if (!text) {
-        snprintf(err, err_len, "failed to render session text");
-        return false;
-    }
-    agent_history_render_text(w, text, text_len, user_turns);
-    free(text);
+    agent_read_chat_history(w, &w->transcript, user_turns, NULL);
     return true;
 }
 
@@ -6370,7 +6737,21 @@ static bool agent_worker_switch_session(agent_worker *w, const char *prefix,
     agent_kv_session_meta meta = {0};
     bool ok = agent_kv_load_path(w, path, sha, NULL, 0, &loaded, &meta,
                                  err, err_len);
+    agent_chatlog log = {0};
     if (ok) {
+        int restored = chatlog_new(&log) ? chatlog_restore(&log, sha, meta.text_digest) : -1;
+        if (restored == 0) agent_read_chat_history(w, &loaded, 0, &log);
+        if (restored < 0 || !chatlog_finish_line(&log)) {
+            snprintf(err, err_len, "restoring chat log: %s", strerror(errno));
+            if (log.path) unlink(log.path);
+            chatlog_close(&log);
+            ok = false;
+        }
+    }
+    if (ok) {
+        chatlog_close(&w->chatlog);
+        w->chatlog = log;
+        w->chatlog_needs_prompt = !meta.has_chatlog_prompt;
         agent_worker_images_clear(w);
         ds4_tokens_free(&w->transcript);
         w->transcript = loaded;
@@ -6666,13 +7047,6 @@ static int agent_read_default_lines(agent_worker *w) {
 /* Read file text for the model.  Normal mode shows plain line numbers.  Raw
  * mode is reserved for cases where line decoration would corrupt the payload
  * being inspected. */
-static int g_rlc = -1; static unsigned long long g_rlc_cut, g_rlc_chars;
-static int agent_read_line_cap(void) {
-    if (g_rlc < 0) { const char *e = getenv("LLMS_DS4_AGENT_READ_LINE_CAP"); g_rlc = e && *e ? atoi(e) : 0; if (g_rlc < 0) g_rlc = 0;
-        if (g_rlc > 0) { ((void)0);
-                         atexit_b(^{ ((void)0); }); } }
-    return g_rlc;
-}
 static char *agent_read_range_from(agent_worker *w, const char *path, int start_line,
                               int max_lines, bool whole_file, bool bare,
                               bool set_more, off_t offset, bool mid_line) {
@@ -6698,7 +7072,7 @@ static char *agent_read_range_from(agent_worker *w, const char *path, int start_
         if (c == '\n' || c == '\r') line++;
     }
     bool beginning = !mid_line, prefix = true;
-    int last_line = 0; int rlc_col = 0; const int rlc_cap = bare ? 0 : agent_read_line_cap();
+    int last_line = 0;
     while ((whole_file || lines < max_lines) && (c = fgetc(fp)) != EOF) {
         if (body.len >= AGENT_TOOL_MAX_BYTES - 4096 &&
             ((c & 0xc0) != 0x80 || body.len >= AGENT_TOOL_MAX_BYTES - 4096 + 3)) {
@@ -6729,26 +7103,12 @@ static char *agent_read_range_from(agent_worker *w, const char *path, int start_
                 else ch = '\n';
             }
         }
-        if (rlc_cap > 0 && ch && ch != '\n') {
-            if (rlc_col >= rlc_cap && (((unsigned char)ch) & 0xC0) != 0x80) {
-                long skipped = 1; int d;
-                while ((d = fgetc(fp)) != EOF && d != '\n' && d != '\r') skipped++;
-                if (d == '\r') { int n2 = fgetc(fp); if (n2 != '\n' && n2 != EOF) ungetc(n2, fp); }
-                char note[PATH_MAX + 200]; snprintf(note, sizeof note, " ... [%ld more bytes of line %d not shown; the whole line: read with start_line=%d, max_lines=1, raw=true]\n", skipped, line, line);
-                agent_buf_puts(&body, note); g_rlc_cut++; g_rlc_chars += (unsigned long long)skipped; rlc_col = 0;
-                if (line == INT_MAX) { errno = EOVERFLOW; goto failed; }
-                line++; lines++; beginning = prefix = true;
-                if (d == EOF) break;
-                continue;
-            }
-            rlc_col++;
-        }
         if (ch) agent_buf_append(&body, &ch, 1);
         if (c == '\n' || c == '\r') {
             if (line == INT_MAX) { errno = EOVERFLOW; goto failed; }
             line++;
             lines++;
-            beginning = prefix = true; rlc_col = 0;
+            beginning = prefix = true;
         }
     }
     if (ferror(fp)) goto failed;
@@ -6819,77 +7179,6 @@ static char *agent_tool_more(agent_worker *w, const agent_tool_call *call) {
                                  w->more_bare, true, w->more_byte_offset, w->more_mid_line);
 }
 
-static int llms_edit_pycheck_state = -1; static unsigned long long llms_pycheck_runs, llms_pycheck_fails;
-static void llms_pycheck_exit(void) { ((void)0); }
-static int llms_edit_pycheck_on(void) {
-    if (llms_edit_pycheck_state < 0) { const char *e = getenv("LLMS_DS4_AGENT_EDIT_PYCHECK"); llms_edit_pycheck_state = e && *e && *e != '0';
-        if (llms_edit_pycheck_state) { ((void)0); atexit(llms_pycheck_exit); } }
-    return llms_edit_pycheck_state;
-}
-static char *llms_pycheck_append(const char *path, char *result) {
-    if (!result || !path || !llms_edit_pycheck_on()) return result;
-    const size_t pl = strlen(path); if (pl < 3 || strcmp(path + pl - 3, ".py") != 0) return result;
-    static const char prog[] =
-                               "import ast, sys\n"
-                               "try:\n"
-                               "    ast.parse(open(sys.argv[1], 'rb').read(), sys.argv[1])\n"
-                               "except SyntaxError as e:\n"
-                               "    print(f'{e.msg} (line {e.lineno})'); s = (e.text or '').rstrip(chr(10))\n"
-                               "    print(s) if s.strip() else None\n"
-                               "    if s.strip() and len(sys.argv) > 2:\n"
-                               "        print(' ' * max(0, (e.offset or 1) - 1) + '^')\n"
-                               "        c = {b: s.count(b) for b in '[](){}'}\n"
-                               "        d = [f\"opens {c[o]} '{o}' and closes {c[k]} '{k}'\" for o, k in ('[]', '()', '{}') if c[o] != c[k]]\n"
-                               "        print('this line ' + '; '.join(d)) if d else None\n"
-                               "        if sys.argv[2] == 'fix':   # the repair, computed: a bracket scan of the line that skips strings and comments\n"
-                               "            pair = {')': '(', ']': '[', '}': '{'}; close = {v: k for k, v in pair.items()}; stack = []; q = None; i = 0; bad = None\n"
-                               "            while i < len(s):\n"
-                               "                ch = s[i]\n"
-                               "                if q:\n"
-                               "                    if ch == '\\\\': i += 2; continue\n"
-                               "                    if s.startswith(q, i): i += len(q); q = None; continue\n"
-                               "                elif ch == '#': break\n"
-                               "                elif ch in '\\'\"': q = s[i:i + 3] if s[i:i + 3] in ('\"\"\"', \"'''\") else ch; i += len(q); continue\n"
-                               "                elif ch in '([{': stack.append((ch, i))\n"
-                               "                elif ch in ')]}':\n"
-                               "                    if stack and stack[-1][0] == pair[ch]: stack.pop()\n"
-                               "                    elif stack: bad = ('mismatch', i, ch, stack[-1]); break\n"
-                               "                    else: bad = ('extra', i, ch, None); break\n"
-                               "                i += 1\n"
-                               "            L = open(sys.argv[1], encoding='utf-8', errors='replace').read().split(chr(10)); n = (e.lineno or 1) - 1\n"
-                               "            def ok(new):   # the repair is stated only if the WHOLE file parses with it\n"
-                               "                try: ast.parse(chr(10).join(L[:n] + [new] + L[n + 1:])); return True\n"
-                               "                except Exception: return False\n"
-                               "            cand = []\n"
-                               "            if bad and bad[0] == 'extra': cand = [(s[:bad[1]] + s[bad[1] + 1:], f\"delete the '{bad[2]}' at line {e.lineno} column {bad[1] + 1}\")]\n"
-                               "            elif bad:\n"
-                               "                k = close[bad[3][0]]; why = f\"(it closes the '{bad[3][0]}' at column {bad[3][1] + 1})\"\n"
-                               "                cand = [(s[:bad[1]] + k + s[bad[1] + 1:], f\"at line {e.lineno} column {bad[1] + 1} replace '{bad[2]}' with '{k}' {why}\"),\n"
-                               "                        (s[:bad[1]] + k + s[bad[1]:], f\"at line {e.lineno} column {bad[1] + 1} insert '{k}' before the '{bad[2]}' {why}\")]\n"
-                               "            elif stack and 'never closed' in e.msg:\n"
-                               "                k = ''.join(close[o] for o, _ in reversed(stack)); cand = [(s + k, f\"append '{k}' at the end of line {e.lineno}\")]\n"
-                               "            good = [m for new, m in cand if 0 <= n < len(L) and L[n].rstrip(chr(13)) == s and ok(new)]\n"
-                               "            print(f'fix: {good[0]} -- with it the file parses') if good else None\n"
-                               "    sys.exit(1)\n"
-                               "except Exception:\n"
-                               "    sys.exit(0)\n";
-    int fds[2]; if (pipe(fds) != 0) return result;
-    posix_spawn_file_actions_t fa; posix_spawn_file_actions_init(&fa);
-    posix_spawn_file_actions_adddup2(&fa, fds[1], 1); posix_spawn_file_actions_addclose(&fa, fds[0]); posix_spawn_file_actions_addclose(&fa, fds[1]);
-    const char *ev = getenv("LLMS_DS4_AGENT_EDIT_PYCHECK"), *interp = (ev && strchr(ev, '/')) ? ev : "python3";
-    const char *dv = getenv("LLMS_DS4_AGENT_EDIT_PYCHECK_DETAIL"); const int detail = dv && (*dv == '1' || *dv == '2');
-    char *argv[] = {(char *)interp, "-c", (char *)prog, (char *)path, detail ? (char *)(*dv == '2' ? "fix" : "detail") : NULL, NULL};
-    pid_t pid; const int rc = posix_spawnp(&pid, interp, &fa, NULL, argv, environ); posix_spawn_file_actions_destroy(&fa); close(fds[1]);
-    if (rc != 0) { close(fds[0]); return result; }
-    char buf[1024]; size_t n = 0; ssize_t r; while (n < sizeof(buf) - 1 && (r = read(fds[0], buf + n, sizeof(buf) - 1 - n)) > 0) n += (size_t)r;
-    buf[n] = 0; close(fds[0]); int st = 0; waitpid(pid, &st, 0); llms_pycheck_runs++;
-    if (!(WIFEXITED(st) && WEXITSTATUS(st) == 1) || n == 0) return result;
-    llms_pycheck_fails++;
-    agent_buf b = {0}; agent_buf_puts(&b, result); agent_buf_puts(&b, "Syntax check (python3 ast.parse) FAILED: "); agent_buf_puts(&b, buf);
-    if (buf[n - 1] != '\n') agent_buf_puts(&b, "\n");
-    free(result); return agent_buf_take(&b);
-}
-
 static char *agent_tool_write(agent_worker *w, const agent_tool_call *call) {
     (void)w;
     const char *path = agent_tool_arg_value(call, "path");
@@ -6907,7 +7196,7 @@ static char *agent_tool_write(agent_worker *w, const agent_tool_call *call) {
     }
     char msg[PATH_MAX + 160];
     snprintf(msg, sizeof(msg), "Wrote %zu bytes to %s\n", len, path);
-    return llms_pycheck_append(path, xstrdup(msg));
+    return xstrdup(msg);
 }
 
 static char *agent_tool_list(const agent_tool_call *call) {
@@ -7180,31 +7469,6 @@ static const char *agent_memmem_simple(const char *hay, size_t hay_len,
     return NULL;
 }
 
-static int llms_edit_hint_state = -1; static unsigned long long llms_edit_hint_given, llms_edit_hint_none;
-static void llms_edit_hint_report(void) { ((void)0); }
-static void llms_edit_hint(const char *data, size_t len, const char *needle, size_t needle_len, char *err, size_t err_len) {
-    if (llms_edit_hint_state < 0) { const char *e = getenv("LLMS_DS4_AGENT_EDIT_HINT"); llms_edit_hint_state = e && *e && *e != '0'; if (llms_edit_hint_state) atexit(llms_edit_hint_report); }
-    if (!llms_edit_hint_state || !data || !needle || !err || err_len == 0) return;
-    size_t i = 0; while (i < needle_len && (needle[i] == '\n' || needle[i] == '\r' || needle[i] == ' ' || needle[i] == '\t')) i++;
-    size_t j = i; while (j < needle_len && needle[j] != '\n') j++;
-    size_t k = j; while (k > i && (needle[k - 1] == ' ' || needle[k - 1] == '\t' || needle[k - 1] == '\r')) k--;
-    if (k <= i) return;
-    const char *want = needle + i; const size_t wl = k - i;
-    size_t used = strlen(err); int found = 0, line = 1;
-    for (size_t p = 0; p < len && found < 3; line++) {
-        size_t q = p; while (q < len && data[q] != '\n') q++;
-        size_t a = p; while (a < q && (data[a] == ' ' || data[a] == '\t')) a++;
-        size_t b = q; while (b > a && (data[b - 1] == ' ' || data[b - 1] == '\t' || data[b - 1] == '\r')) b--;
-        if (b - a == wl && !memcmp(data + a, want, wl)) {
-            if (!found && used + 80 < err_len) used += (size_t)snprintf(err + used, err_len - used, "; with indentation ignored, the old text's first line is at");
-            if (used + 40 < err_len) used += (size_t)snprintf(err + used, err_len - used, " line %d (%zu leading %s)", line, a - p, (a > p && data[p] == '\t') ? "tabs" : "spaces");
-            found++;
-        }
-        p = q + 1;
-    }
-    if (found) { llms_edit_hint_given++; if (used + 60 < err_len) snprintf(err + used, err_len - used, ": copy the file's exact indentation into old"); } else llms_edit_hint_none++;
-}
-
 static bool agent_find_unique(const char *data, size_t len,
                               const char *needle, size_t needle_len,
                               const char **match, const char *label,
@@ -7216,7 +7480,6 @@ static bool agent_find_unique(const char *data, size_t len,
     const char *first = agent_memmem_simple(data, len, needle, needle_len);
     if (!first) {
         snprintf(err, err_len, "%s anchor not found", label);
-        llms_edit_hint(data, len, needle, needle_len, err, err_len);
         return false;
     }
     size_t after_first = (size_t)(first - data) + 1;
@@ -8170,7 +8433,7 @@ static char *agent_apply_file_splice(const char *path,
     char *result = agent_edit_result(path, start_line, end_line, delta,
                                      out, out_len, kind);
     free(out);
-    return llms_pycheck_append(path, result);
+    return result;
 }
 
 /* Old/new editing is intentionally conservative: exact old text must be unique.
@@ -8634,19 +8897,8 @@ static char *agent_tool_visit_page(agent_worker *w, const agent_tool_call *call)
  * are tail-biased and report the total captured output size.
  */
 
-static int agent_bash_head_lines_v = -1, agent_bash_head_bytes_v = -1;
-static void agent_bash_head_init(void) {
-    if (agent_bash_head_lines_v >= 0) return;
-    agent_bash_head_lines_v = 100; agent_bash_head_bytes_v = 8 * 1024;
-    const char *e = getenv("LLMS_DS4_AGENT_BASH_HEAD");
-    if (e && *e && strchr(e, ':')) { int l = atoi(e), b = atoi(strchr(e, ':') + 1);
-        if (l >= 10 && l <= 5000 && b >= 1024 && b <= 120 * 1024) { agent_bash_head_lines_v = l; agent_bash_head_bytes_v = b;
-            ((void)0); } }
-}
-static int agent_bash_head_lines(void) { agent_bash_head_init(); return agent_bash_head_lines_v; }
-static int agent_bash_head_bytes(void) { agent_bash_head_init(); return agent_bash_head_bytes_v; }
-#define AGENT_BASH_HEAD_BYTES (agent_bash_head_bytes())
-#define AGENT_BASH_HEAD_LINES (agent_bash_head_lines())
+#define AGENT_BASH_HEAD_BYTES (8*1024)
+#define AGENT_BASH_HEAD_LINES 100
 #define AGENT_BASH_TAIL_BYTES (32*1024)
 #define AGENT_BASH_PROGRESS_TAIL_LINES 4
 #define AGENT_BASH_FINAL_TAIL_LINES 20
@@ -8654,8 +8906,6 @@ static int agent_bash_head_bytes(void) { agent_bash_head_init(); return agent_ba
 struct agent_bash_job {
     pthread_t thread;
     pthread_mutex_t mu;
-    int kq;
-    int done;
     bool thread_started;
     int id;
     pid_t pid;
@@ -8706,9 +8956,6 @@ static void agent_bash_signal(agent_bash_job *job, int sig) {
         if (sig == SIGKILL && !job->stop_deadline) job->stop_deadline = now_sec() + 1;
         kill(-job->pid, sig);
         if (!job->reaped) kill(job->pid, sig);
-#ifdef __APPLE__
-        if (job->kq >= 0) { struct kevent t; EV_SET(&t, 1, EVFILT_USER, 0, NOTE_TRIGGER, 0, NULL); kevent(job->kq, &t, 1, NULL, 0, NULL); }
-#endif
     }
     pthread_mutex_unlock(&job->mu);
 }
@@ -8863,65 +9110,8 @@ static void agent_bash_poll(agent_bash_job *job) {
     }
 }
 
-
-static int llms_bash_poll_ms(void) { static int v = -1; if (v < 0) { const char *e = getenv("LLMS_DS4_BASH_POLL"); v = e && *e ? atoi(e) : 0; if (v < 0 || v > 50) v = 0; } return v; }
-static int llms_bash_kq_on(void) {
-    static int v = -1;
-    if (v < 0) { const char *e = getenv("LLMS_DS4_BASH_KQ"); v = e && *e && *e != '0';
-                 if (v) ((void)0); }
-    return v;
-}
-#ifdef __APPLE__
-static void *agent_bash_monitor_kq(agent_bash_job *job) {
-    const int kq = kqueue();
-    if (kq < 0) return NULL;
-    struct kevent ch[3]; int nch = 0;
-    pthread_mutex_lock(&job->mu);
-    job->kq = kq;
-    EV_SET(&ch[nch], (uintptr_t)job->pid, EVFILT_PROC, EV_ADD | EV_ONESHOT, NOTE_EXIT, 0, NULL); nch++;
-    if (job->pipe_fd >= 0) { EV_SET(&ch[nch], (uintptr_t)job->pipe_fd, EVFILT_READ, EV_ADD, 0, 0, NULL); nch++; }
-    EV_SET(&ch[nch], 1, EVFILT_USER, EV_ADD | EV_CLEAR, 0, 0, NULL); nch++;
-    pthread_mutex_unlock(&job->mu);
-    for (int i = 0; i < nch; i++) (void)kevent(kq, &ch[i], 1, NULL, 0, NULL);
-    int read_fd = nch == 3 ? (int)ch[1].ident : -1;
-    for (;;) {
-        pthread_mutex_lock(&job->mu);
-        agent_bash_poll(job);
-        const bool running = job->running, eof = job->pipe_eof;
-        double dl = (!job->timed_out && !job->output_error) ? job->start_time + job->timeout_sec : job->start_time + job->timeout_sec + 1.001;
-        if (job->stop_deadline && job->stop_deadline < dl) dl = job->stop_deadline;
-        pthread_mutex_unlock(&job->mu);
-        if (!running) break;
-        if (read_fd >= 0 && eof) { struct kevent d; EV_SET(&d, (uintptr_t)read_fd, EVFILT_READ, EV_DELETE, 0, 0, NULL); (void)kevent(kq, &d, 1, NULL, 0, NULL); read_fd = -1; }
-        double rel = dl - now_sec(); if (rel < 0) rel = 0;
-        const struct timespec ts = { (time_t)rel, (long)((rel - (double)(time_t)rel) * 1e9) };
-        struct kevent ev[4];
-        if (kevent(kq, NULL, 0, ev, 4, &ts) < 0 && errno != EINTR) usleep(50000);
-    }
-    pthread_mutex_lock(&job->mu); job->kq = -1; pthread_mutex_unlock(&job->mu);
-    close(kq);
-    __atomic_store_n(&job->done, 1, __ATOMIC_RELEASE);
-    if (job->worker) { pthread_mutex_lock(&job->worker->mu); pthread_cond_broadcast(&job->worker->bash_cv); pthread_mutex_unlock(&job->worker->mu); }
-    return NULL;
-}
-static void agent_bash_wait_until(agent_worker *w, agent_bash_job *job, double deadline, bool honor_interrupt) {
-    pthread_mutex_lock(&w->mu);
-    for (;;) {
-        if (__atomic_load_n(&job->done, __ATOMIC_ACQUIRE)) break;
-        if (honor_interrupt && (w->interrupt || w->stop)) break;
-        double rel = deadline - now_sec();
-        if (rel <= 0) break;
-        const struct timespec ts = { (time_t)rel, (long)((rel - (double)(time_t)rel) * 1e9) };
-        pthread_cond_timedwait_relative_np(&w->bash_cv, &w->mu, &ts);
-    }
-    pthread_mutex_unlock(&w->mu);
-}
-#endif
 static void *agent_bash_monitor(void *arg) {
     agent_bash_job *job = arg;
-#ifdef __APPLE__
-    if (llms_bash_kq_on()) return agent_bash_monitor_kq(job);
-#endif
     for (;;) {
         pthread_mutex_lock(&job->mu);
         agent_bash_poll(job);
@@ -8930,17 +9120,17 @@ static void *agent_bash_monitor(void *arg) {
         pthread_mutex_unlock(&job->mu);
         if (!running) break;
         struct pollfd pfd = {.fd = fd, .events = POLLIN};
-        int rc = poll(&pfd, 1, llms_bash_poll_ms() ? llms_bash_poll_ms() : 50);
+        int rc = poll(&pfd, 1, 50);
         /* A closed stdout must not turn the deadline monitor into a busy loop. */
         if (rc > 0 && (pfd.revents & POLLHUP) && !(pfd.revents & POLLIN))
-            usleep(llms_bash_poll_ms() ? (useconds_t)llms_bash_poll_ms() * 1000u : 50000u);
+            usleep(50000);
     }
     return NULL;
 }
 
 /* Do not fork the inference process: copying its wired, private model mappings
  * can exhaust memory before the child gets to exec, even with copy-on-write. */
-static int agent_bash_spawn(pid_t *pid, int tmpfd, const int pipefd[2],
+static int agent_bash_spawn(pid_t *pid, int tmpfd, const int pipefd[2], const char *log_path,
                             const char *cmd) {
     posix_spawnattr_t attr;
     posix_spawn_file_actions_t actions;
@@ -8962,7 +9152,22 @@ static int agent_bash_spawn(pid_t *pid, int tmpfd, const int pipefd[2],
     if (!rc) rc = posix_spawn_file_actions_addopen(&actions, STDIN_FILENO,
                                                  "/dev/null", O_RDONLY, 0);
     char *argv[] = {"sh", "-c", (char *)(cmd ? cmd : ""), NULL};
-    if (!rc) rc = posix_spawn(pid, "/bin/sh", &actions, &attr, argv, environ);
+    size_t nenv = 0;
+    while (environ[nenv]) nenv++;
+    char **env = xmalloc((nenv + 2) * sizeof(*env));
+    size_t n = 0;
+    for (size_t i = 0; i < nenv; i++)
+        if (strncmp(environ[i], "DS4_CHAT_LOG=", 13)) env[n++] = environ[i];
+    agent_buf binding = {0};
+    if (log_path) {
+        agent_buf_puts(&binding, "DS4_CHAT_LOG=");
+        agent_buf_puts(&binding, log_path);
+        env[n++] = binding.ptr;
+    }
+    env[n] = NULL;
+    if (!rc) rc = posix_spawn(pid, "/bin/sh", &actions, &attr, argv, env);
+    free(binding.ptr);
+    free(env);
     posix_spawn_file_actions_destroy(&actions);
     posix_spawnattr_destroy(&attr);
     return rc;
@@ -8972,15 +9177,8 @@ static int agent_bash_spawn(pid_t *pid, int tmpfd, const int pipefd[2],
  * kill grandchildren created by the shell, not just the /bin/sh wrapper. */
 static agent_bash_job *agent_bash_start(agent_worker *w, const char *cmd,
                                         int timeout_sec, char *err, size_t err_len) {
-    char tmp_path[PATH_MAX] = "/tmp/ds4_agent_output_XXXXXX";
-    int tmpfd;
-    {
-        static int ts2 = -1; static unsigned stable_n; static const char *sdir;
-        if (ts2 < 0) { const char *e = getenv("LLMS_DS4_TOOL_STABLE"); sdir = getenv("LLMS_DS4_TOOL_STABLE_DIR"); ts2 = e && *e && *e != '0' && sdir && *sdir;
-                       if (ts2) { mkdir(sdir, 0700); ((void)0); } }
-        if (ts2) { snprintf(tmp_path, sizeof tmp_path, "%s/ds4_agent_output_stable_%u", sdir, ++stable_n); tmpfd = open(tmp_path, O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0600); }
-        else tmpfd = mkstemp(tmp_path);
-    }
+    char tmp_path[] = "/tmp/ds4_agent_output_XXXXXX";
+    int tmpfd = mkstemp(tmp_path);
     if (tmpfd < 0) {
         snprintf(err, err_len, "failed to create temporary output file: %s", strerror(errno));
         return NULL;
@@ -9005,7 +9203,7 @@ static agent_bash_job *agent_bash_start(agent_worker *w, const char *cmd,
                 fcntl(pipefd[0], F_SETFD, FD_CLOEXEC) < 0 ||
                 fcntl(pipefd[1], F_SETFD, FD_CLOEXEC) < 0)) rc = errno;
     pid_t pid;
-    if (!rc) rc = agent_bash_spawn(&pid, tmpfd, pipefd, cmd);
+    if (!rc) rc = agent_bash_spawn(&pid, tmpfd, pipefd, w->chatlog.path, cmd);
     if (rc) {
         snprintf(err, err_len, "failed to spawn shell: %s", strerror(rc));
         close(pipefd[0]);
@@ -9021,7 +9219,6 @@ static agent_bash_job *agent_bash_start(agent_worker *w, const char *cmd,
     agent_bash_job *job = xmalloc(sizeof(*job));
     memset(job, 0, sizeof(*job));
     pthread_mutex_init(&job->mu, NULL);
-    job->kq = -1;
     if (w->next_bash_job_id <= 0) w->next_bash_job_id = 1;
     job->id = w->next_bash_job_id++;
     job->pid = pid;
@@ -9148,23 +9345,17 @@ static char *agent_bash_observation(agent_bash_job *job, bool mark_observed, boo
     bool first_observation = !job->observed_once;
     int display_lines = agent_bash_display_lines(job);
     double elapsed = (job->running ? now_sec() : job->end_time) - job->start_time;
-    long shown_pid = (long)job->pid;
-    {
-        static int ts = -1; if (ts < 0) { const char *e = getenv("LLMS_DS4_TOOL_STABLE"); ts = e && *e && *e != '0';
-            if (ts) ((void)0); }
-        if (ts) { shown_pid = 1000L + (long)job->id; elapsed = (double)(long)elapsed; }
-    }
 
     agent_buf out = {0};
     char line[PATH_MAX + 256];
     if (job->running) {
         snprintf(line, sizeof(line),
             "bash job=%d pid=%ld status=running elapsed_sec=%.1f timeout_sec=%.0f\n",
-            job->id, shown_pid, elapsed, job->timeout_sec);
+            job->id, (long)job->pid, elapsed, job->timeout_sec);
     } else {
         snprintf(line, sizeof(line),
             "bash job=%d pid=%ld status=done elapsed_sec=%.1f timed_out=%d\n",
-            job->id, shown_pid, elapsed, job->timed_out ? 1 : 0);
+            job->id, (long)job->pid, elapsed, job->timed_out ? 1 : 0);
     }
     agent_buf_puts(&out, line);
     if (!job->running) {
@@ -9336,12 +9527,9 @@ static void agent_bash_publish_observation(agent_worker *w, const char *obs) {
 static void agent_bash_refresh_for(agent_worker *w, agent_bash_job *job,
                                    int refresh_sec) {
     double start = now_sec();
-#ifdef __APPLE__
-    if (llms_bash_kq_on()) { agent_bash_wait_until(w, job, start + refresh_sec, true); return; }
-#endif
     while (agent_bash_is_running(job) && now_sec() - start < refresh_sec) {
         if (worker_should_interrupt(w)) break;
-        usleep(llms_bash_poll_ms() ? (useconds_t)llms_bash_poll_ms() * 1000u : 20000u);
+        usleep(20000);
     }
 }
 
@@ -9352,9 +9540,6 @@ static char *agent_bash_job_tool_result(agent_worker *w, agent_bash_job *job,
     if (stop && agent_bash_is_running(job)) {
         agent_bash_signal(job, SIGTERM);
         double start = now_sec();
-#ifdef __APPLE__
-        if (llms_bash_kq_on()) agent_bash_wait_until(w, job, start + 1.0, false); else
-#endif
         while (agent_bash_is_running(job) && now_sec() - start < 1.0) {
             usleep(20000);
         }
@@ -9469,177 +9654,18 @@ static void agent_tool_view_image(agent_worker *w,
     agent_tool_observation_puts(obs, meta);
 }
 
-
-static const char *const g_gfn_tools[] = {"bash", "bash_status", "bash_stop", "read", "more", "write", "edit", "search", "list", "google_search", "visit_page", "view_image"};
-static const char *const g_gfn_params[] = {"command", "content", "glob", "mode", "new", "old", "path", "query", "url", "case_sensitive", "context", "count", "job",
-                                           "max_lines", "max_results", "pid", "raw", "refresh_sec", "start_line", "timeout_sec", "whole"};
-static uint64_t g_gfn_checks, g_gfn_fixed, g_gfn_fallback;
-static const char *const g_pu2_schema[][9] = { {"bash", "command", "timeout_sec", "refresh_sec", NULL}, {"bash_status", "job", "pid", "refresh_sec", NULL}, {"bash_stop", "job", "pid", "refresh_sec", NULL},
-    {"read", "path", "start_line", "max_lines", "whole", "raw", NULL}, {"more", "count", NULL}, {"write", "path", "content", NULL}, {"edit", "path", "old", "new", NULL},
-    {"search", "query", "path", "mode", "glob", "context", "max_results", "case_sensitive", NULL}, {"list", "path", NULL}, {"google_search", "query", NULL}, {"visit_page", "url", NULL} };
-static const char *g_pu_allow[9]; static int g_pu_allow_n = -1; static uint64_t g_pu_name_rows, g_pu_name_empty;
-static void agent_pu_set_allow(const char *raw, size_t rl) {
-    static int on = -1;
-    if (on < 0) { const char *e = getenv("LLMS_DS4_AGENT_PARAM_UNIQ"); on = e && *e && *e != '0';
-                  if (on) atexit_b(^{ ((void)0); }); }
-    g_pu_allow_n = -1;
-    if (!on || !raw) return;
-    static const char IV[] = "<\xef\xbd\x9c" "DSML\xef\xbd\x9c invoke name=\"", PN[] = "<\xef\xbd\x9c" "DSML\xef\xbd\x9c parameter name=\"", PC[] = "</\xef\xbd\x9c" "DSML\xef\xbd\x9c parameter>";
-    const size_t ivl = sizeof IV - 1, pnl = sizeof PN - 1, pcl = sizeof PC - 1; size_t iv = (size_t)-1, last_pc = 0;
-    for (size_t i = 0; i + ivl <= rl; i++) if (raw[i] == '<' && !memcmp(raw + i, IV, ivl)) iv = i;
-    if (iv == (size_t)-1) return;
-    const char *tn = raw + iv + ivl; size_t tl = 0; while (iv + ivl + tl < rl && tn[tl] != '"' && tl < 40) tl++;
-    int t = -1; for (size_t k = 0; k < sizeof g_pu2_schema / sizeof g_pu2_schema[0]; k++) if (strlen(g_pu2_schema[k][0]) == tl && !memcmp(g_pu2_schema[k][0], tn, tl)) t = (int)k;
-    if (t < 0) return;
-    for (size_t i = iv + ivl; i + pcl <= rl; i++) if (raw[i] == '<' && !memcmp(raw + i, PC, pcl)) last_pc = i;
-    int n = 0;
-    for (int k = 1; g_pu2_schema[t][k]; k++) {
-        const size_t kl = strlen(g_pu2_schema[t][k]); int used = 0;
-        for (size_t i = iv + ivl; i + pnl + kl < rl && i < last_pc; i++) if (raw[i] == '<' && !memcmp(raw + i, PN, pnl) && !memcmp(raw + i + pnl, g_pu2_schema[t][k], kl) && raw[i + pnl + kl] == '"') used = 1;
-        if (!used) g_pu_allow[n++] = g_pu2_schema[t][k];
-    }
-    g_pu_allow_n = n;
-}
-static int agent_gfn_on(void) {
-    static int on = -1;
-    if (on < 0) { const char *e = getenv("LLMS_DS4_GFORCE_NAME"); on = e && *e && *e != '0';
-                  if (on) { ((void)0);
-                            atexit_b(^{ ((void)0); }); } }
-    return on;
-}
-static int agent_gfn_judge(const char *s, size_t n, const char **v, size_t *vl, int *closed) {
-    static const char inv[] = "<\xef\xbd\x9c" "DSML\xef\xbd\x9c invoke name=\"", par[] = "<\xef\xbd\x9c" "DSML\xef\xbd\x9c parameter name=\"";
-    int kind = 0; size_t fl = 0;
-    if (n >= sizeof inv - 1 && !memcmp(s, inv, sizeof inv - 1)) { kind = 1; fl = sizeof inv - 1; }
-    else if (n >= sizeof par - 1 && !memcmp(s, par, sizeof par - 1)) { kind = 2; fl = sizeof par - 1; }
-    if (!kind) return 0;
-    const char *q = memchr(s + fl, '"', n - fl);
-    *v = s + fl; *vl = q ? (size_t)(q - (s + fl)) : n - fl; *closed = q != NULL;
-    return kind;
-}
-static int agent_gfn_ok(int kind, const char *v, size_t vl, int closed) {
-    if (kind == 2 && g_pu_allow_n >= 0) {
-        g_pu_name_rows++; if (!g_pu_allow_n) g_pu_name_empty++;
-        for (int i = 0; i < g_pu_allow_n; i++) { const size_t l = strlen(g_pu_allow[i]); if (closed ? (l == vl && !memcmp(g_pu_allow[i], v, vl)) : (vl <= l && !memcmp(g_pu_allow[i], v, vl))) return 1; }
-        return 0;
-    }
-    const char *const *nm = kind == 1 ? g_gfn_tools : g_gfn_params; const size_t nn = kind == 1 ? sizeof g_gfn_tools / sizeof g_gfn_tools[0] : sizeof g_gfn_params / sizeof g_gfn_params[0];
-    for (size_t i = 0; i < nn; i++) { const size_t l = strlen(nm[i]); if (closed ? (l == vl && !memcmp(nm[i], v, vl)) : (vl <= l && !memcmp(nm[i], v, vl))) return 1; }
-    return 0;
-}
-static int agent_gfn_token_fits(const char *tail, size_t tl, const char *tok, size_t tk) {
-    char comb[320]; if (tl + tk >= sizeof comb) return 1;
-    const char *v; size_t vl; int closed;
-    if (agent_gfn_judge(tail, tl, &v, &vl, &closed) && closed) return 1;
-    memcpy(comb, tail, tl); memcpy(comb + tl, tok, tk);
-    const int kind = agent_gfn_judge(comb, tl + tk, &v, &vl, &closed);
-    return !kind || agent_gfn_ok(kind, v, vl, closed);
-}
-static size_t agent_gfn_tail(const agent_stream_renderer *sr, char *out, size_t cap) {
-    if (!sr || !sr->parser || sr->parser->syntax != AGENT_TOOL_SYNTAX_DSML41 || !sr->dsml_active || sr->parser->state != AGENT_DSML_STRUCTURAL) return 0;
-    const char *raw = sr->parser->raw ? sr->parser->raw : ""; size_t rl = sr->parser->raw_len, k = rl;
-    while (k > 0 && raw[k - 1] != '>' && raw[k - 1] != '\n') k--;
-    if (rl - k == 0 || rl - k >= cap) return 0;
-    memcpy(out, raw + k, rl - k); out[rl - k] = 0; return rl - k;
-}
 /* Execute one parsed DSML tool call and return the text that will be appended as
  * the tool-role result.  UI visualization already happened while streaming; this
  * function is only about side effects and the model-visible observation. */
-static int g_agent_escalated; static uint64_t g_agent_esc_lb, g_agent_esc_tool;
-static int g_think_esc; static float g_think_bonus = -1.0f; static uint64_t g_think_esc_rounds, g_think_esc_tokens;
-static void think_esc_off(ds4_session *s) { extern void ds4_gpu_llms_think_bonus(int, float); if (g_think_esc == 2) ds4_gpu_llms_think_bonus(0, 0.0f); else if (g_think_esc == 1 && !g_agent_escalated) ds4_session_escalate(s, 0); g_think_esc = 0; }
-static int agent_escalate_on(void) {
-    static int v = -1;
-    if (v < 0) { const char *e = getenv("LLMS_DS4_ESCALATE"); v = e && *e && *e != '0';
-                 if (v) { ((void)0);
-                          atexit_b(^{ ((void)0); }); } }
-    return v;
-}
-static int g_en_on = -1, g_en_fired, g_en_edited; static double g_en_t, g_en_t0; static unsigned long long g_en_notes;
-static long g_en_hyp_n = -1, g_en_tok, g_en_hyp_tok = -1; static char g_en_win[97]; static size_t g_en_wl; static unsigned long long g_en_notes_hyp, g_en_hyps;
-static int agent_en_hyp_on(void) {
-    if (g_en_hyp_n < 0) { const char *e = getenv("LLMS_DS4_AGENT_EDIT_NUDGE_HYP"); g_en_hyp_n = e && *e ? atol(e) : 0; if (g_en_hyp_n < 0) g_en_hyp_n = 0;
-        if (g_en_hyp_n > 0) { ((void)0);
-            atexit_b(^{ ((void)0); }); } }
-    return g_en_hyp_n > 0;
-}
-static void agent_en_feed(agent_worker *w, int token) {
-    if (!agent_en_hyp_on()) return;
-    g_en_tok++;
-    if (g_en_hyp_tok >= 0) return;
-    size_t tl = 0; char *tt = ds4_token_text(w->engine, token, &tl); if (!tt) return;
-    for (size_t q = 0; q < tl; q++) { char ch = tt[q]; if (ch >= 'A' && ch <= 'Z') ch = (char)(ch - 'A' + 'a');
-        if (g_en_wl == 96) { memmove(g_en_win, g_en_win + 48, 48); g_en_wl = 48; } g_en_win[g_en_wl++] = ch; }
-    g_en_win[g_en_wl] = 0; free(tt);
-    static const char *pat[] = { "should be `", "the bug is", "bug is that", "maybe bug", "maybe the bug", "that's the bug", "thats the bug", "seems bug", "seems a bug", "seems the bug", "this is the bug", "fix is to", "fix would be", NULL };
-    for (int i = 0; pat[i]; i++) if (strstr(g_en_win, pat[i])) { g_en_hyp_tok = g_en_tok; g_en_hyps++; ((void)0); break; }
-}
-static int agent_en_on(void) {
-    if (g_en_on >= 0) return g_en_on;
-    const char *e = getenv("LLMS_DS4_AGENT_EDIT_NUDGE"); g_en_t = e && *e ? atof(e) : 0.0; g_en_on = g_en_t > 0.0;
-    if (g_en_on) { ((void)0);
-                   atexit_b(^{ ((void)0); }); }
-    return g_en_on;
-}
-enum { EN_MAXF = 256 }; static char g_en_fn[EN_MAXF][128]; static off_t g_en_fsz[EN_MAXF]; static long long g_en_fmt[EN_MAXF]; static int g_en_nf = -1;
-static long long en_mtime_ns(const struct stat *st) { return (long long)st->st_mtimespec.tv_sec * 1000000000LL + st->st_mtimespec.tv_nsec; }
-static void agent_en_snapshot(void) {
-    g_en_nf = 0; DIR *d = opendir("."); if (!d) return; struct dirent *e; struct stat st;
-    while ((e = readdir(d)) && g_en_nf < EN_MAXF) {
-        if (strlen(e->d_name) >= sizeof g_en_fn[0] || stat(e->d_name, &st) != 0 || !S_ISREG(st.st_mode)) continue;
-        strcpy(g_en_fn[g_en_nf], e->d_name); g_en_fsz[g_en_nf] = st.st_size; g_en_fmt[g_en_nf] = en_mtime_ns(&st); g_en_nf++; }
-    closedir(d);
-}
-static int agent_en_changed(void) {
-    if (g_en_nf < 0) agent_en_snapshot();
-    struct stat st;
-    for (int i = 0; i < g_en_nf; i++) if (stat(g_en_fn[i], &st) != 0 || st.st_size != g_en_fsz[i] || en_mtime_ns(&st) != g_en_fmt[i]) return 1;
-    return 0;
-}
-static int g_rnc_on = -1; static unsigned long long g_rnc_kept, g_rnc_dropped;
-static int agent_rnc_on(void) {
-    if (g_rnc_on < 0) { const char *e = getenv("LLMS_DS4_AGENT_RESTART_NOTE_IF_CHANGED"); g_rnc_on = e && *e && *e != '0';
-        if (g_rnc_on) { ((void)0);
-                        atexit_b(^{ ((void)0); }); } }
-    return g_rnc_on;
-}
-static char *agent_execute_tool_call_inner(agent_worker *w, const agent_tool_call *call);
 static char *agent_execute_tool_call(agent_worker *w, const agent_tool_call *call) {
-    char *res = agent_execute_tool_call_inner(w, call);
-    if (!(agent_en_on() || agent_en_hyp_on()) || !call || !call->name) return res;
-    if (g_en_t0 <= 0.0) g_en_t0 = now_sec();
-    if (!g_en_edited && agent_en_changed()) g_en_edited = 1;
-    const double age = now_sec() - g_en_t0;
-    const int by_time = g_en_t > 0.0 && age >= g_en_t, by_hyp = agent_en_hyp_on() && g_en_hyp_tok >= 0 && g_en_tok - g_en_hyp_tok >= g_en_hyp_n;
-    if (g_en_fired || g_en_edited || !(by_time || by_hyp) || !res) return res;
-    g_en_fired = 1; if (by_hyp) g_en_notes_hyp++; else g_en_notes++;
-    char note[320]; if (by_hyp) snprintf(note, sizeof note, "\n[note: you named a candidate fix %ld tokens ago and no file has been edited. Apply it now with the edit tool, then run the tests; if they fail, undo it.]\n", g_en_tok - g_en_hyp_tok);
-    else snprintf(note, sizeof note, "\n[note: %.0f s into this attempt no file has been edited. If you have a candidate fix, apply it now with the edit tool, then run the tests.]\n", age);
-    size_t a = strlen(res), b = strlen(note); char *out = xmalloc(a + b + 1); memcpy(out, res, a); memcpy(out + a, note, b + 1); free(res);
-    return out;
-}
-static char g_at_cmd[2048]; static int g_at_on_v = -1; static uint64_t g_at_runs, g_at_seen;
-static int agent_at_on(void) {
-    if (g_at_on_v < 0) { const char *e = getenv("LLMS_DS4_AGENT_AUTO_TEST"); g_at_on_v = e && *e && *e != '0';
-        if (g_at_on_v) { ((void)0);
-            atexit_b(^{ ((void)0); }); } }
-    return g_at_on_v;
-}
-static char *agent_execute_tool_call_inner(agent_worker *w, const agent_tool_call *call) {
     agent_buf result = {0};
     if (!call->name) return xstrdup("Tool error: missing tool name\n");
 
     if (!strcmp(call->name, "read")) return agent_tool_read(w, call);
     if (!strcmp(call->name, "more")) return agent_tool_more(w, call);
-    if (!strcmp(call->name, "write")) { llms_rs_edited = 1; return agent_tool_write(w, call); }
+    if (!strcmp(call->name, "write")) return agent_tool_write(w, call);
     if (!strcmp(call->name, "list")) return agent_tool_list(call);
-    if (!strcmp(call->name, "edit")) { llms_rs_edited = 1; char *r_ = agent_tool_edit(w, call);
-        if (agent_at_on() && g_at_cmd[0] && r_ && strncmp(r_, "Tool error", 10)) {
-            char err_[160] = {0}; agent_bash_job *j_ = agent_bash_start(w, g_at_cmd, 120, err_, sizeof err_);
-            if (j_) { char *o_ = agent_bash_job_tool_result(w, j_, true, 30, false, true); agent_buf b_ = {0};
-                      agent_buf_puts(&b_, r_); agent_buf_puts(&b_, "\n[auto-run after the edit: "); agent_buf_puts(&b_, g_at_cmd); agent_buf_puts(&b_, "]\n");
-                      if (o_) agent_buf_puts(&b_, o_); free(o_); free(r_); r_ = agent_buf_take(&b_); g_at_runs++; } }
-        return r_; }
+    if (!strcmp(call->name, "edit")) return agent_tool_edit(w, call);
     if (!strcmp(call->name, "search")) return agent_tool_search(w, call);
     if (!strcmp(call->name, "google_search")) return agent_tool_google_search(w, call);
     if (!strcmp(call->name, "visit_page")) return agent_tool_visit_page(w, call);
@@ -9647,7 +9673,6 @@ static char *agent_execute_tool_call_inner(agent_worker *w, const agent_tool_cal
     if (!strcmp(call->name, "bash")) {
         const char *cmd = agent_tool_arg_value(call, "command");
         if (!cmd || !cmd[0]) return xstrdup("Tool error: bash requires command\n");
-        if (agent_at_on() && strstr(cmd, "python") && strstr(cmd, "test") && strlen(cmd) < sizeof g_at_cmd) { snprintf(g_at_cmd, sizeof g_at_cmd, "%s", cmd); g_at_seen++; }
         int timeout = agent_parse_timeout(agent_tool_arg_value(call, "timeout_sec"));
         int refresh = agent_parse_int_default(agent_tool_arg_value(call, "refresh_sec"),
                                               60, 1, 3600);
@@ -9686,79 +9711,38 @@ static char *agent_execute_tool_call_inner(agent_worker *w, const agent_tool_cal
         char header[256];
         snprintf(header, sizeof(header), "\n[tool:%s] unknown tool\n", call->name);
         agent_publish(w, header, strlen(header));
-        if (agent_escalate_on() && !g_agent_escalated) { g_agent_escalated = 1; g_agent_esc_tool++; ds4_session_escalate(w->session, 1); agent_trace(w, "escalate: exact decode routing for the rest of the task (unknown tool %s)", call->name); }
         agent_buf_puts(&result, "Tool error: unknown tool: ");
         agent_buf_puts(&result, call->name);
         agent_buf_puts(&result, "\n");
-        if (agent_gfn_on()) agent_buf_puts(&result, "The tool names are: bash, bash_status, bash_stop, read, more, write, edit, search, list, google_search, visit_page, view_image. Write the tool's own name in invoke name=\"...\" (and the parameter's own name in parameter name=\"...\"); $TOOL_NAME and $PARAMETER_NAME are placeholders in the format description.\n");
         return agent_buf_take(&result);
     }
 }
 
-static unsigned long long g_llms_tool_seq, g_llms_tool_replayed, g_llms_tool_live;
-static char **g_llms_tool_rec; static unsigned long long *g_llms_tool_rec_hash; static size_t g_llms_tool_rec_n; static int g_llms_tool_loaded;
-static void llms_tool_replay_summary(void) {
-}
-static void llms_tool_replay_load(void) {
-    g_llms_tool_loaded = 1;
-    const char *p = getenv("LLMS_DS4_TOOL_REPLAY"); if (!p || !*p) return;
-    FILE *f = fopen(p, "rb"); if (!f) { ((void)0); return; }
-    atexit(llms_tool_replay_summary);
-    for (;;) {
-        unsigned long long seq, hash, len;
-        if (fscanf(f, "R %llu %llx %llu\n", &seq, &hash, &len) != 3) break;
-        char *buf = xmalloc((size_t)len + 1);
-        if (fread(buf, 1, (size_t)len, f) != (size_t)len || seq != (unsigned long long)g_llms_tool_rec_n) { free(buf); break; }
-        buf[len] = 0; (void)fgetc(f);
-        g_llms_tool_rec = realloc(g_llms_tool_rec, (g_llms_tool_rec_n + 1) * sizeof(*g_llms_tool_rec));
-        g_llms_tool_rec_hash = realloc(g_llms_tool_rec_hash, (g_llms_tool_rec_n + 1) * sizeof(*g_llms_tool_rec_hash));
-        if (!g_llms_tool_rec || !g_llms_tool_rec_hash) { ((void)0); exit(1); }
-        g_llms_tool_rec[g_llms_tool_rec_n] = buf; g_llms_tool_rec_hash[g_llms_tool_rec_n] = hash; g_llms_tool_rec_n++;
+/* Record the outcome, never the command output (which may itself be log text). */
+static void chatlog_tool(agent_chatlog *log, const agent_tool_call *call, const char *result) {
+    if (!log->fp) return;
+    const char *name = call->name ? call->name : "unknown";
+    const char *path = agent_tool_arg_value(call, "path");
+    const char *status = !strncmp(result, "Tool error:", 11) ? "error" : "ok";
+    char exit_status[48];
+    if (!strncmp(result, "bash job=", 9)) {
+        const char *line = strchr(result, '\n');
+        int code;
+        if (line && sscanf(line + 1, "exit_status=%d", &code) == 1) {
+            snprintf(exit_status, sizeof(exit_status), "exit %d", code);
+            status = exit_status;
+        } else status = "job started";
     }
-    fclose(f); ((void)0);
-}
-
-static int g_h1_on = -1, g_h1_done; static char g_h1_cmd[480]; static int g_h1_soft;
-
-static int h1_ws(char c) { return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\v' || c == '\f'; }
-static int h1_tok_has_test(const char *a, size_t n, size_t i) {
-    size_t e = i; while (e < n && !h1_ws(a[e])) e++;
-    for (size_t k = i; k + 4 <= e; k++) if (!memcmp(a + k, "test", 4)) return 1;
-    return 0;
-}
-static int h1_stage_is_test(const char *a, size_t n) {
-    if (n >= 6 && !memcmp(a, "python", 6)) {
-        size_t i = 6; if (i < n && a[i] == '3') i++;
-        if (i < n && h1_ws(a[i])) {
-            while (i < n && h1_ws(a[i])) i++;
-            if (i + 2 < n && a[i] == '-' && a[i + 1] == 'm' && h1_ws(a[i + 2])) {
-                size_t j = i + 2; while (j < n && h1_ws(a[j])) j++;
-                size_t m = 0; if (n - j >= 6 && !memcmp(a + j, "pytest", 6)) m = 6; else if (n - j >= 8 && !memcmp(a + j, "unittest", 8)) m = 8;
-                if (m && j + m < n && h1_ws(a[j + m])) { size_t k = j + m; while (k < n && h1_ws(a[k])) k++; if (h1_tok_has_test(a, n, k)) return 1; }
-            }
-            return h1_tok_has_test(a, n, i);
-        }
-        return 0;
+    agent_buf msg = {0};
+    agent_buf_append(&msg, name, strcspn(name, "\r\n"));
+    if (path && *path) {
+        agent_buf_puts(&msg, " ");
+        agent_buf_append(&msg, path, strcspn(path, "\r\n"));
     }
-    if (n >= 6 && !memcmp(a, "pytest", 6)) return n == 6 || !((a[6] >= '0' && a[6] <= '9') || (a[6] >= 'A' && a[6] <= 'Z') || (a[6] >= 'a' && a[6] <= 'z') || a[6] == '_');
-    if (n >= 2 && a[0] == '.' && a[1] == '/') return h1_tok_has_test(a, n, 2);
-    return 0;
-}
-static void h1_remember(const char *c, char *dst, size_t cap) {
-    size_t n = strlen(c); if (n >= 480) return;
-    const char *best = NULL; size_t best_n = 0, s = 0;
-    while (s <= n) {
-        size_t e = s; while (e < n && c[e] != ';' && c[e] != '|' && c[e] != '\n' && !(c[e] == '&' && e + 1 < n && c[e + 1] == '&')) e++;
-        size_t a = s, b = e; while (a < b && h1_ws(c[a])) a++; while (b > a && h1_ws(c[b - 1])) b--;
-        if (b > a && c[b - 1] != '&' && h1_stage_is_test(c + a, b - a)) { best = c + a; best_n = b - a; }
-        s = e + 1; if (e < n && c[e] == '&') s++;
-    }
-    if (best && best_n < cap) { memcpy(dst, best, best_n); dst[best_n] = 0; }
-}
-static int h1_enabled(void) {
-    if (g_h1_on < 0) { const char *e = getenv("LLMS_DS4_AGENT_H1"); g_h1_on = e && *e && *e != '0'; g_h1_soft = e && *e == '2';
-        if (g_h1_on) ((void)0); }
-    return g_h1_on;
+    agent_buf_puts(&msg, " — ");
+    agent_buf_puts(&msg, status);
+    chatlog_record(log, "tool", msg.ptr, msg.len);
+    free(msg.ptr);
 }
 
 static agent_tool_observation agent_execute_tool_observation(
@@ -9771,65 +9755,13 @@ static agent_tool_observation agent_execute_tool_observation(
                  calls->v[i].name ? calls->v[i].name : "unknown");
         agent_tool_observation_puts(&obs, hdr);
         if (calls->v[i].name && !strcmp(calls->v[i].name, "view_image")) {
+            size_t before = obs.image_count;
             agent_tool_view_image(w, &calls->v[i], &obs);
+            chatlog_tool(&w->chatlog, &calls->v[i], obs.image_count > before ? "ok" : "Tool error:");
             continue;
         }
-        char *res = ({
-            char *inl_ret_llms_tool_replay;
-            const double llms_tt0 = now_sec();
-            char *res = agent_execute_tool_call(w, &calls->v[i]); const agent_tool_call *call = &calls->v[i];
-            { static int tt = -1; if (tt < 0) { const char *e = getenv("LLMS_DS4_TOOL_TIMING"); tt = e && *e && *e != '0'; }
-              if (tt) agent_trace(w, "llms tool timing: %s %.3f ms", call->name ? call->name : "?", (now_sec() - llms_tt0) * 1e3); }
-            if (!g_llms_tool_loaded) llms_tool_replay_load();
-            const unsigned long long seq = g_llms_tool_seq++, h = ({
-                const agent_tool_call *c = call;
-                unsigned long long h = 1469598103934665603ULL;
-                const char *n = c->name ? c->name : "";
-                for (const unsigned char *p = (const unsigned char *)n; *p; p++) { h ^= *p; h *= 1099511628211ULL; }
-                for (int i = 0; i < c->argc; i++) {
-                    const char *a = c->args[i].name ? c->args[i].name : "", *v = c->args[i].value ? c->args[i].value : "";
-                    h ^= 0xffu; h *= 1099511628211ULL;
-                    for (const unsigned char *p = (const unsigned char *)a; *p; p++) { h ^= *p; h *= 1099511628211ULL; }
-                    h ^= 0xfeu; h *= 1099511628211ULL;
-                    for (const unsigned char *p = (const unsigned char *)v; *p; p++) { h ^= *p; h *= 1099511628211ULL; }
-                }
-                (unsigned long long)(h);
-            });
-            const char *rec = getenv("LLMS_DS4_TOOL_RECORD");
-            if (rec && *rec) {
-                FILE *f = fopen(rec, "ab");
-                if (f) { const size_t n = strlen(res); fprintf(f, "R %llu %llx %zu\n", seq, h, n); fwrite(res, 1, n, f); fputc('\n', f); fclose(f); }
-                else ((void)0);
-            }
-            if (g_llms_tool_rec_n == 0) { inl_ret_llms_tool_replay = (char *)(res); goto inl_end_llms_tool_replay; }
-            if (seq < (unsigned long long)g_llms_tool_rec_n && g_llms_tool_rec_hash[seq] == h) {
-                const size_t n = strlen(g_llms_tool_rec[seq]); char *d = xmalloc(n + 1); memcpy(d, g_llms_tool_rec[seq], n + 1);
-                free(res); g_llms_tool_replayed++; { inl_ret_llms_tool_replay = (char *)(d); goto inl_end_llms_tool_replay; }
-            }
-            g_llms_tool_live++;
-            inl_ret_llms_tool_replay = (char *)(res);
-            inl_end_llms_tool_replay:;
-            inl_ret_llms_tool_replay;
-        });
-        if (h1_enabled() && calls->v[i].name) {
-            const char *h1nm = calls->v[i].name;
-            if (!strcmp(h1nm, "bash")) {
-                const char *h1c = agent_tool_arg_value(&calls->v[i], "command");
-                if (h1c) h1_remember(h1c, g_h1_cmd, sizeof(g_h1_cmd));
-            } else if (!strcmp(h1nm, "edit") && i == calls->len - 1 && g_h1_cmd[0] && !strncmp(res, "Edited ", 7)) {
-                agent_tool_arg h1a[2] = {{(char *)"command", g_h1_cmd, true}, {(char *)"timeout_sec", (char *)"60", false}};
-                agent_tool_call h1call = {(char *)"bash", h1a, 2, 2};
-                char *h1r = agent_execute_tool_call(w, &h1call);
-                agent_tool_observation_puts(&obs, res);
-                if (res[0] && res[strlen(res) - 1] != '\n') agent_tool_observation_puts(&obs, "\n");
-                agent_tool_observation_puts(&obs, "Harness test run after the edit (LLMS_DS4_AGENT_H1):\n");
-                agent_tool_observation_puts(&obs, h1r);
-                if (h1r[0] && h1r[strlen(h1r) - 1] != '\n') agent_tool_observation_puts(&obs, "\n");
-                if (strstr(h1r, "exit_status=0") && !g_h1_soft) g_h1_done = 1;
-                free(h1r); free(res);
-                continue;
-            }
-        }
+        char *res = agent_execute_tool_call(w, &calls->v[i]);
+        chatlog_tool(&w->chatlog, &calls->v[i], res);
         agent_tool_observation_puts(&obs, res);
         if (res[0] && res[strlen(res) - 1] != '\n')
             agent_tool_observation_puts(&obs, "\n");
@@ -9987,25 +9919,6 @@ static char *agent_bash_jobs_compaction_observation(agent_worker *w) {
 /* Decide when to compact before an ordinary turn or before appending a large
  * tool result.  The fixed free-token threshold is capped proportionally for
  * smaller contexts so tests with tiny contexts still compact rather than fail. */
-
-static uint64_t llms_compact_spec_steps, llms_compact_spec_tokens;
-static int llms_compact_spec_on(void) {
-    static int v = -1;
-    if (v < 0) { const char *e = getenv("LLMS_DS4_AGENT_COMPACT_SPEC"); v = e && *e && *e != '0';
-                 if (v) { ((void)0);
-                          atexit_b(^{ ((void)0); }); } }
-    return v;
-}
-static int llms_compact_eval(agent_worker *w, int token, int cap, int *q, int *nq, int *iq, char *err, size_t errlen) {
-    *nq = 0; *iq = 0;
-    if (!llms_compact_spec_on()) return ds4_session_eval(w->session, token, err, errlen);
-    int acc[16]; if (cap > 16) cap = 16; if (cap < 1) cap = 1;
-    const int n = ds4_session_eval_speculative_argmax(w->session, token, cap, ds4_token_eos(w->engine), acc, cap, err, errlen);
-    if (n < 1 || acc[0] != token) { if (err && errlen && !err[0]) snprintf(err, errlen, "compaction speculative step committed %d tokens", n); return -1; }
-    llms_compact_spec_steps++; llms_compact_spec_tokens += (uint64_t)n;
-    for (int k = 1; k < n; k++) q[(*nq)++] = acc[k];
-    return 0;
-}
 static bool agent_worker_should_compact(agent_worker *w) {
     int ctx = agent_worker_effective_ctx_size(w);
     int used = w->transcript.len;
@@ -10028,30 +9941,54 @@ static int agent_special_token_id(ds4_engine *engine, const char *rendered) {
 }
 
 static int agent_compact_tail_boundary(const ds4_tokens *tokens, int bottom,
-                                       int sys_len, int tail_budget, int user_id) {
+                                       int sys_len, int tail_budget, const ds4_tokens *user) {
     int target = bottom - tail_budget;
     if (target < sys_len) target = sys_len;
-    if (user_id < 0) return target;
 
     /* A slightly longer complete turn is preferable to losing the user's
      * constraints and keeping only a fragment of our answer. */
     int earliest = bottom - 2 * tail_budget;
     if (earliest < sys_len) earliest = sys_len;
     for (int i = bottom - 1; i >= earliest; i--) {
-        if (tokens->v[i] == user_id) return i;
+        if (agent_header_matches(user, tokens->v + i, bottom - i)) return i;
     }
     return target;
 }
 
+static int agent_compact_call_boundary(const ds4_tokens *tokens, int bottom, int sys_len,
+                                       int summary_bottom, int budget, int target,
+                                       const ds4_tokens *assistant) {
+    int first = bottom - 2 * budget;
+    if (first < sys_len) first = sys_len;
+    int closest = target, distance = INT_MAX;
+    for (int i = first; i <= summary_bottom && i < bottom; i++) {
+        if (abs(i - target) < distance &&
+            agent_header_matches(assistant, tokens->v + i, bottom - i)) {
+            closest = i;
+            distance = abs(i - target);
+        }
+    }
+    return closest;
+}
+
 /* Prefer a complete recent user turn, with a bounded fragment as fallback. */
-static int agent_compact_tail_start(agent_worker *w, int bottom, int sys_len) {
+static int agent_compact_tail_start(agent_worker *w, int bottom, int sys_len,
+                                    int summary_bottom, const agent_chat_headers *h) {
     int tail_budget = agent_worker_effective_ctx_size(w) / AGENT_COMPACT_TAIL_DIVISOR;
     if (tail_budget > AGENT_COMPACT_TAIL_CAP_TOKENS)
         tail_budget = AGENT_COMPACT_TAIL_CAP_TOKENS;
     if (tail_budget < 1) tail_budget = 1;
-    int user_id = agent_special_token_id(w->engine,
-        ds4_engine_is_glm_dsa(w->engine) ? "<|user|>" : "<｜User｜>");
-    return agent_compact_tail_boundary(&w->transcript, bottom, sys_len, tail_budget, user_id);
+    int start = agent_compact_tail_boundary(&w->transcript, bottom, sys_len, tail_budget,
+                                            &h->header[AGENT_ROLE_USER]);
+    if (start > summary_bottom) start = summary_bottom;
+    if (!ds4_engine_is_qwen4(w->engine) || start == bottom ||
+        agent_header_matches(&h->header[AGENT_ROLE_USER], w->transcript.v + start, bottom - start))
+        return start;
+
+    /* After many tool calls the human turn can be outside the window. Keep
+     * the nearest complete call and its result instead of splitting either. */
+    return agent_compact_call_boundary(&w->transcript, bottom, sys_len, summary_bottom,
+                                       tail_budget, start, &h->header[AGENT_ROLE_ASSISTANT]);
 }
 
 static void agent_tokens_append_range(ds4_tokens *dst, const ds4_tokens *src,
@@ -10121,75 +10058,64 @@ static int agent_compact_image_boundary(const ds4_vision_span *images, size_t co
     return pos;
 }
 
-#define CG_MAXT 8192
-#define CG_TAB (1u << 15)
-static uint64_t cg_tab[CG_TAB]; static uint8_t cg_seen[CG_MAXT]; static size_t cg_off[CG_MAXT]; static int cg_ids[CG_MAXT];
-static uint32_t cg_n, cg_cnt; static int cg_win = -1, cg_need, cg_exact, cg_test, cg_test_exact, cg_stop; static char cg_test_arm = 'S'; static const char *cg_test_case = "", *cg_test_out = ".";
-static uint64_t cg_calls, cg_fires, cg_cut_chars, cg_close_rows, cg_retries, cg_retry_kept_first;
-static int cg_retry = -1;
-static int cg_retry_on(void) { if (cg_retry < 0) { const char *e = getenv("LLMS_DS4_AGENT_COMPACT_RETRY"); cg_retry = e && *e && *e != '0'; if (cg_retry) { ((void)0); atexit_b(^{ ((void)0); }); } } return cg_retry; }
-static void cg_reset(void) { memset(cg_tab, 0, sizeof cg_tab); cg_n = cg_cnt = 0u; cg_stop = 0; }
-static int cg_feed(int tok, size_t off) {
-    if (cg_n >= CG_MAXT) return 0;
-    const uint32_t i = cg_n++; cg_ids[i] = tok; cg_off[i] = off; cg_seen[i] = 0;
-    if (i < 7u) return 0;
-    uint64_t h = 1469598103934665603ull;
-    for (uint32_t k = i - 7u; k <= i; k++) { h ^= (uint64_t)(uint32_t)cg_ids[k] + 1ull; h *= 1099511628211ull; }
-    h |= 1ull;
-    uint32_t p = (uint32_t)(h >> 20) & (CG_TAB - 1u); int seen = 0;
-    for (uint32_t pr = 0; pr < 64u; pr++, p = (p + 1u) & (CG_TAB - 1u)) { if (cg_tab[p] == h) { seen = 1; break; } if (!cg_tab[p]) { cg_tab[p] = h; break; } }
-    cg_seen[i] = (uint8_t)seen; cg_cnt += (uint32_t)seen;
-    if (cg_win <= 0) return 0;
-    if (i >= 7u + (uint32_t)cg_win) cg_cnt -= cg_seen[i - (uint32_t)cg_win];
-    return i >= 6u + (uint32_t)cg_win && cg_cnt >= (uint32_t)cg_need;
-}
-static size_t cg_cut(const char *t, size_t len) {
-    if (cg_n == 0u) return 0;
-    uint32_t j0 = cg_n - 1u, gap = 0u;
-    for (int32_t j = (int32_t)cg_n - 1; j >= 7; j--) { if (cg_seen[j]) { j0 = (uint32_t)j; gap = 0u; } else if (++gap >= 16u) break; }
-    size_t at = cg_off[j0 >= 7u ? j0 - 7u : 0u]; if (at > len) at = len;
-    const size_t lo = at > 400u ? at - 400u : 0u; size_t k = at;
-    while (k > lo && t[k - 1] != '\n' && !(t[k - 1] == ' ' && k >= 2u && t[k - 2] == '.')) k--;
-    return k > lo ? k : at;
-}
-static void cg_selftest(void) {
-    uint64_t x = 88172645463325252ull; int fr = 0, fl = -1, fm = 0; char t[1]; (void)t;
-    const int w0 = cg_win, n0 = cg_need; cg_win = 128; cg_need = 96;
-    cg_reset(); for (int i = 0; i < 4000; i++) { x ^= x << 13; x ^= x >> 7; x ^= x << 17; if (cg_feed((int)(x % 100000ull), (size_t)i)) fr++; }
-    cg_reset(); for (int i = 0; i < 300; i++) { x ^= x << 13; x ^= x >> 7; x ^= x << 17; (void)cg_feed((int)(x % 100000ull), (size_t)i); }
-    for (int i = 0; i < 2000 && fl < 0; i++) if (cg_feed(1000 + (i % 37), (size_t)(300 + i))) fl = i;
-    const size_t cut = cg_n ? cg_off[0] : 0; (void)cut;
-    uint32_t j0 = cg_n - 1u, gap = 0u; for (int32_t j = (int32_t)cg_n - 1; j >= 7; j--) { if (cg_seen[j]) { j0 = (uint32_t)j; gap = 0u; } else if (++gap >= 16u) break; }
-    const size_t at = cg_off[j0 - 7u];
-    cg_reset(); for (int i = 0; i < 4000; i++) { x ^= x << 13; x ^= x >> 7; x ^= x << 17; if (cg_feed((i % 10 < 3) ? 5000 + (i % 41) : (int)(x % 100000ull), (size_t)i)) fm++; }
-    cg_win = w0; cg_need = n0; cg_reset();
-}
-static void cg_init(void) {
-    if (cg_win >= 0) return;
-    cg_win = 0;
-    const char *e = getenv("LLMS_DS4_AGENT_COMPACT_LB");
-    if (e && !strcmp(e, "selftest")) cg_selftest();
-    else if (e && *e && *e != '0') { int wi = 0; float sh = 0.0f;
-        if (sscanf(e, "%d,%f", &wi, &sh) == 2 && wi >= 16 && wi <= 1024 && sh > 0.05f && sh <= 1.0f) { cg_win = wi; cg_need = (int)(sh * (float)wi + 0.5f); }
-        else ((void)0); }
-    const char *x = getenv("LLMS_DS4_AGENT_COMPACT_EXACT"); if (x && *x) { cg_exact = atoi(x); if (cg_exact < 0 || cg_exact > 2) cg_exact = 0; }
-    if (cg_win > 0 || cg_exact) { ((void)0);
-        atexit_b(^{ ((void)0); }); }
-}
-static void cg_x_off(agent_worker *w, int x) { if (x > 0 && !g_agent_escalated && g_think_esc != 1) ds4_session_escalate(w->session, 0); }
-static void cg_test_report(agent_worker *w, const char *text, size_t len, double seconds, const ds4_token_score *top, int ntop) {
-    char path[PATH_MAX]; FILE *f;
-    snprintf(path, sizeof path, "%s/%s.%c.txt", cg_test_out, cg_test_case, cg_test_arm); f = fopen(path, "w"); if (f) { fwrite(text, 1, len, f); fclose(f); }
-    snprintf(path, sizeof path, "%s/%s.%c.ids", cg_test_out, cg_test_case, cg_test_arm); f = fopen(path, "w"); if (f) { for (uint32_t i = 0; i < cg_n; i++) fprintf(f, "%d %zu %u\n", cg_ids[i], cg_off[i], (unsigned)cg_seen[i]); fclose(f); }
-    uint32_t rep = 0u; for (uint32_t i = 0; i < cg_n; i++) rep += cg_seen[i];
-    for (int k = 0; k < ntop; k++) { size_t tl = 0; char *tt = ds4_token_text(w->engine, top[k].id, &tl); ((void)0); for (size_t q = 0; tt && q < tl; q++) fputc((unsigned char)tt[q] < 32u ? '~' : tt[q], stderr); fputc('\'', stderr); free(tt); }
-    fputc('\n', stderr); fflush(stderr);
-}
-
 /* Perform the full compaction exchange and rebuild the live DS4 session from
  * the compacted transcript.  Any failure invalidates live KV because the model
  * may have just seen private compaction instructions that are not part of the
  * real conversation. */
+/* Restore a valid message frame when a bounded tail or the unsummarized
+ * suffix starts within a single very long, already finished message. */
+static int agent_compact_chatml_fragment(agent_worker *w, const agent_chat_headers *headers,
+                                         ds4_tokens *compacted, int tail_start, int bottom) {
+    const int *v = w->transcript.v;
+    agent_role at = agent_role_at(headers, v + tail_start, bottom - tail_start);
+    if (at == AGENT_ROLE_END) {
+        tail_start += headers->header[AGENT_ROLE_END].len;
+    } else if (at == AGENT_ROLE_OTHER) {
+        for (int i = tail_start - 1; i >= 0; i--) {
+            agent_role role = agent_role_at(headers, v + i, bottom - i);
+            if (role == AGENT_ROLE_OTHER) continue;
+            if (role == AGENT_ROLE_END) break; /* inter-message whitespace */
+            int n = headers->header[role].len;
+            if (i + n > tail_start) {
+                tail_start = i;
+            } else if (role == AGENT_ROLE_ASSISTANT) {
+                /* A huge closed answer may be cut inside reasoning or an
+                 * XML tool call. Quote the fragment as ordinary text: an
+                 * incomplete call cannot be replayed as an assistant turn. */
+                int end = tail_start;
+                while (end < bottom &&
+                       agent_role_at(headers, v + end, bottom - end) == AGENT_ROLE_OTHER) end++;
+                ds4_tokens span = {.v = w->transcript.v + tail_start, .len = end - tail_start};
+                char *fragment = ds4_kvstore_render_tokens_text(w->engine, &span, NULL);
+                ds4_chat_append_assistant_prefix(w->engine, compacted, DS4_THINK_NONE);
+                ds4_tokenize_text(w->engine, "[Excerpt from an earlier assistant message]\n", compacted);
+                ds4_tokenize_text(w->engine, fragment, compacted);
+                ds4_tokenize_rendered_chat(w->engine, "<|im_end|>\n", compacted);
+                free(fragment);
+                tail_start = end;
+                if (end < bottom && agent_role_at(headers, v + end, bottom - end) == AGENT_ROLE_END)
+                    tail_start += headers->header[AGENT_ROLE_END].len;
+            } else {
+                agent_tokens_append_range(compacted, &w->transcript, i, i + n);
+                if (role == AGENT_ROLE_USER) {
+                    ds4_tokens wrapper = {0};
+                    ds4_tokenize_text(w->engine, "<tool_response>\n", &wrapper);
+                    if (agent_header_matches(&wrapper, v + i + n, bottom - i - n)) {
+                        if (tail_start < i + n + wrapper.len) tail_start = i + n;
+                        else agent_tokens_append_range(compacted, &wrapper, 0, wrapper.len);
+                    }
+                    ds4_tokens_free(&wrapper);
+                }
+            }
+            break;
+        }
+    }
+    if (tail_start > 0 && tail_start < bottom && v[tail_start-1] == ds4_token_eos(w->engine) &&
+        v[tail_start] == agent_special_token_id(w->engine, "\n"))
+        tail_start++;
+    return tail_start;
+}
+
 static bool agent_worker_compact_transcript(agent_worker *w, const char *reason,
                                   int *open_assistant,
                                   char *err, size_t err_len) {
@@ -10262,14 +10188,6 @@ static bool agent_worker_compact_transcript(agent_worker *w, const char *reason,
         return false;
     }
     int summary_max = summary_room < summary_budget ? summary_room : summary_budget;
-    cg_init(); cg_calls++;
-    int cg_x = cg_test ? cg_test_exact : cg_exact; int cg_close = -1;
-    const int cg_live = !cg_test || cg_test_arm == 'R';
-    int cg_attempt = 0; char *cg_first = NULL; size_t cg_first_len = 0; static ds4_session_snapshot cg_snap; static int cg_have_snap; if (cg_have_snap) { ds4_session_snapshot_free(&cg_snap); cg_have_snap = 0; }
-    if (cg_live && cg_retry_on()) { char se[160] = {0}; if (ds4_session_save_snapshot(w->session, &cg_snap, se, sizeof se) == 0) cg_have_snap = 1; else ((void)0); }
-cg_again:;
-    cg_close = -1;
-    if (cg_x > 0 && prompt.len > summary_bottom) { cg_close = prompt.v[prompt.len - 1]; prompt.len--; }
 
     ds4_session_set_progress(w->session, worker_progress_cb, w);
     ds4_session_set_display_progress(w->session, worker_progress_cb, w);
@@ -10304,15 +10222,6 @@ cg_again:;
         return false;
     }
 
-    if (cg_close >= 0) {
-        ds4_session_escalate(w->session, 1); cg_close_rows++;
-        char cg_e[160] = {0}; const int cg_rc = ds4_session_eval(w->session, cg_close, cg_e, sizeof cg_e);
-        prompt.len++;
-        if (cg_x == 1 || cg_rc != 0) cg_x_off(w, cg_x);
-        if (cg_rc != 0) { snprintf(err, err_len, "%s", cg_e); ds4_session_invalidate(w->session); ds4_tokens_free(&prompt); ds4_tokens_free(&sys); agent_publish(w, "\x1b[0m\n", 5); return false; }
-    }
-    ds4_token_score cg_top[6]; int cg_ntop = 0; if (cg_test) cg_ntop = ds4_session_top_logprobs(w->session, cg_top, 6);
-    cg_reset();
     /* From here until the final rebuild, the live KV contains the internal
      * compaction prompt/summary, while w->transcript still contains the real
      * conversation.  If anything fails, invalidate live KV so the next turn
@@ -10321,10 +10230,8 @@ cg_again:;
     char eval_err[160] = {0};
     int dsml_id = agent_special_token_id(w->engine, "｜DSML｜");
     double t0 = now_sec();
-    int llms_cq[16], llms_cnq = 0, llms_ciq = 0;
     for (int i = 0; i < summary_max; i++) {
         if (worker_should_interrupt(w)) {
-            if (cg_x == 2) cg_x_off(w, cg_x);
             snprintf(err, err_len, "interrupted");
             ds4_session_invalidate(w->session);
             ds4_tokens_free(&prompt);
@@ -10336,8 +10243,7 @@ cg_again:;
             worker_clear_interrupt(w);
             return false;
         }
-        const int llms_cfromq = llms_ciq < llms_cnq;
-        int token = llms_cfromq ? llms_cq[llms_ciq++] : ds4_session_argmax(w->session);
+        int token = ds4_session_argmax(w->session);
         if (ds4_token_is_stop_for_think_mode(w->engine,
                                              token,
                                              DS4_THINK_NONE) ||
@@ -10346,11 +10252,9 @@ cg_again:;
                 summary.ptr[--summary.len] = '\0';
             }
             agent_trace(w, "compaction summary stopped before control token id=%d", token);
-            cg_stop = token == dsml_id ? 2 : 1;
             break;
         }
-        if (!llms_cfromq && llms_compact_eval(w, token, summary_max - i, llms_cq, &llms_cnq, &llms_ciq, eval_err, sizeof(eval_err)) != 0) {
-            if (cg_x == 2) cg_x_off(w, cg_x);
+        if (ds4_session_eval(w->session, token, eval_err, sizeof(eval_err)) != 0) {
             snprintf(err, err_len, "%s", eval_err);
             ds4_session_invalidate(w->session);
             ds4_tokens_free(&prompt);
@@ -10362,18 +10266,9 @@ cg_again:;
 
         size_t text_len = 0;
         char *text = ds4_token_text(w->engine, token, &text_len);
-        const size_t cg_before = summary.len;
         agent_buf_append(&summary, text, text_len);
         agent_publish(w, text, text_len);
         free(text);
-        if (cg_feed(token, cg_before) && cg_live) {
-            const size_t cg_k = summary.ptr ? cg_cut(summary.ptr, summary.len) : 0; cg_cut_chars += summary.len - cg_k; cg_fires++;
-            fprintf(stderr, "ds4-agent: compaction summary loop -- stopped at %u tokens, %zu of %zu characters kept\n", cg_n, cg_k, summary.len);
-            agent_trace(w, "compaction summary loop stop tokens=%u kept=%zu of=%zu", cg_n, cg_k, summary.len);
-            if (summary.ptr) { summary.len = cg_k; summary.ptr[cg_k] = '\0'; }
-            cg_stop = 3;
-            break;
-        }
 
         double dt = now_sec() - t0;
         pthread_mutex_lock(&w->mu);
@@ -10384,25 +10279,8 @@ cg_again:;
         pthread_mutex_unlock(&w->mu);
     }
     agent_publish(w, "\x1b[0m\n", 5);
-    if (cg_x == 2) cg_x_off(w, cg_x);
-    if (cg_have_snap && cg_attempt == 0 && (cg_stop == 3 || summary.len < 200)) {
-        char le[160] = {0};
-        if (ds4_session_load_snapshot(w->session, &cg_snap, le, sizeof le) == 0) {
-            cg_attempt = 1; cg_retries++; cg_x = 2;
-            cg_first_len = summary.len; cg_first = cg_first_len ? xstrndup(summary.ptr, cg_first_len) : NULL;
-            free(summary.ptr); summary.ptr = NULL; summary.len = 0;
-            fprintf(stderr, "ds4-agent: compaction summary failed (%zu characters, stop %d) -- once more on exact routing\n", cg_first_len, cg_stop);
-            agent_trace(w, "compaction summary retry first=%zu stop=%d", cg_first_len, cg_stop);
-            agent_publish_system_status(w, "Compaction summary failed; retrying on exact routing.");
-            goto cg_again;
-        }
-    }
-    if (cg_first && cg_first_len > summary.len) { summary.len = 0; if (summary.ptr) summary.ptr[0] = '\0'; agent_buf_append(&summary, cg_first, cg_first_len); cg_retry_kept_first++; }
-    free(cg_first); cg_first = NULL;
-    if (cg_have_snap) { ds4_session_snapshot_free(&cg_snap); cg_have_snap = 0; }
     ds4_tokens_free(&prompt);
 
-    if (cg_win > 0 && !cg_test && (!summary.ptr || !summary.ptr[0])) agent_buf_puts(&summary, "[The compaction summary failed: the model only repeated itself. The recent conversation below is intact; re-read files as needed.]\n");
     if (!summary.ptr || !summary.ptr[0]) {
         snprintf(err, err_len, "compaction summary was empty");
         ds4_session_invalidate(w->session);
@@ -10412,9 +10290,8 @@ cg_again:;
     }
 
     agent_trace_text(w, "compaction-summary", summary.ptr, summary.len);
-    if (cg_test) { cg_test_report(w, summary.ptr, summary.len, now_sec() - t0, cg_top, cg_ntop); ds4_tokens_free(&sys); free(summary.ptr); return true; }
-    int tail_start = agent_compact_tail_start(w, bottom, sys.len);
-    if (tail_start > summary_bottom) tail_start = summary_bottom;
+    agent_chat_headers headers = agent_get_chat_headers(w->engine);
+    int tail_start = agent_compact_tail_start(w, bottom, sys.len, summary_bottom, &headers);
     tail_start = agent_compact_image_boundary(w->images, w->image_count,
                     ds4_engine_is_glm_dsa(w->engine), tail_start);
     ds4_tokens compacted = {0};
@@ -10446,12 +10323,15 @@ cg_again:;
         resumed_start = compacted.len;
         ds4_chat_append_assistant_prefix(w->engine, &compacted,
             in_think ? DS4_THINK_HIGH : DS4_THINK_NONE);
+    } else if (tail_start < bottom && ds4_engine_is_qwen4(w->engine)) {
+        tail_start = agent_compact_chatml_fragment(w, &headers, &compacted, tail_start, bottom);
     } else if (tail_start < bottom &&
-        w->transcript.v[tail_start] != ds4_token_user(w->engine) &&
-        w->transcript.v[tail_start] != ds4_token_assistant(w->engine)) {
+               w->transcript.v[tail_start] != ds4_token_user(w->engine) &&
+               w->transcript.v[tail_start] != ds4_token_assistant(w->engine)) {
         ds4_chat_append_message(w->engine, &compacted, "user",
             "[Verbatim tail of the previous conversation; it may begin mid-message.]\n");
     }
+    agent_free_chat_headers(&headers);
     const int tail_dst_start = compacted.len;
     if (open_assistant && resumed_start < 0)
         resumed_start = tail_dst_start + *open_assistant - tail_start;
@@ -10575,7 +10455,18 @@ static bool agent_worker_append_user(agent_worker *w, const char *text,
             ok = false;
         }
     }
-    if (ok) agent_tokens_append_range(&w->transcript, &message, 0, message.len);
+    if (ok && !w->chatlog.fp && !chatlog_new(&w->chatlog)) {
+        snprintf(err, err_len, "opening chat log: %s", strerror(errno));
+        ok = false;
+    }
+    if (ok) {
+        w->chatlog.turn++;
+        chatlog_record(&w->chatlog, "user", text, strlen(text));
+        if (ferror(w->chatlog.fp)) {
+            snprintf(err, err_len, "writing chat log: %s", strerror(errno));
+            ok = false;
+        } else agent_tokens_append_range(&w->transcript, &message, 0, message.len);
+    }
     ds4_tokens_free(&message);
     return ok;
 }
@@ -10601,6 +10492,7 @@ static int worker_finish_generated_token(agent_worker *w,
                                          bool evaluate,
                                          char *err,
                                          size_t err_len) {
+    ds4_session_note_output(w->session, token);
     ds4_tokens_push(&w->transcript, token);
 
     size_t text_len = 0;
@@ -10677,404 +10569,8 @@ static int worker_force_generated_text(agent_worker *w,
  * This helper is intentionally derived only from the current streaming parser
  * state.  The state object is local to one assistant round, so malformed output,
  * EOS, Ctrl+C, or the next turn cannot accidentally leave sampling greedy. */
-static uint64_t g_gfstr_fixed;
-static const char *agent_dsml41_fixed_next(const char *tail, bool in_invoke, bool param_close) {
-    if (param_close) {
-        static const char close[] = "</｜DSML｜ parameter>\n";
-        const size_t n = strlen(tail);
-        return n < sizeof close - 1 && !strncmp(close, tail, n) ? close + n : NULL;
-    }
-    if (!strcmp(tail, "<") || !strcmp(tail, "</")) return "｜DSML｜";
-    if (!strcmp(tail, "<｜DSML｜")) return in_invoke ? " parameter name=\"" : " invoke name=\"";
-    if (!strcmp(tail, "</｜DSML｜")) return in_invoke ? " invoke>\n" : " calls>";
-    if (!strcmp(tail, "</｜DSML｜ invoke")) return ">\n";
-    if (!strcmp(tail, "</｜DSML｜ calls")) return ">";
-    if (!strcmp(tail, "<｜DSML｜ parameter") || !strcmp(tail, "<｜DSML｜ invoke")) return " name=\"";
-    {
-        const char *q = strstr(tail, " name=\"");
-        if (q && !strncmp(tail, "<｜DSML｜ parameter", strlen("<｜DSML｜ parameter"))) {
-            const char *v = q + 7, *e = strchr(v, '"');
-            if (e && e[1] == 0) return " string=\"";
-            const char *s = e ? strstr(e, " string=\"") : NULL;
-            if (s && s[9] == 0 && ({
-                static int m = -1; if (m < 0) { const char *e = getenv("LLMS_DS4_GFORCE_STR"); m = e && *e && *e != '0';
-                if (m) { ((void)0);
-                         atexit_b(^{ ((void)0); }); } }
-                (int)(m);
-            })) {
-                const int k = ({
-                    int inl_ret_agent_dsml41_param_kind;
-                    const char *name = v; size_t n = (size_t)(e - v);
-                    static const char *str[] = {"command", "content", "glob", "mode", "new", "old", "path", "query", "url"};
-                    static const char *non[] = {"case_sensitive", "context", "count", "job", "max_lines", "max_results", "pid", "raw", "refresh_sec", "start_line", "timeout_sec", "whole"};
-                    for (size_t i = 0; i < sizeof str / sizeof str[0]; i++) if (strlen(str[i]) == n && !memcmp(str[i], name, n)) { inl_ret_agent_dsml41_param_kind = (int)(1); goto inl_end_agent_dsml41_param_kind; }
-                    for (size_t i = 0; i < sizeof non / sizeof non[0]; i++) if (strlen(non[i]) == n && !memcmp(non[i], name, n)) { inl_ret_agent_dsml41_param_kind = (int)(0); goto inl_end_agent_dsml41_param_kind; }
-                    inl_ret_agent_dsml41_param_kind = (int)(-1);
-                    inl_end_agent_dsml41_param_kind:;
-                    inl_ret_agent_dsml41_param_kind;
-                });
-                if (k >= 0) { g_gfstr_fixed++; return k ? "true\">" : "false\">"; } }
-            if (s && (!strcmp(s + 9, "true") || !strcmp(s + 9, "false"))) return "\">";
-        }
-        if (q && !strncmp(tail, "<｜DSML｜ invoke", strlen("<｜DSML｜ invoke"))) { const char *v = q + 7, *e = strchr(v, '"'); if (e && e[1] == 0) return ">\n"; }
-    }
-    return NULL;
-}
-
-static int agent_gchain_mode(void) {
-    static int m = -1;
-    if (m < 0) { const char *e = getenv("LLMS_DS4_GRAMMAR_CHAIN"); m = !e || !*e || *e == '0' ? 0 : !strcmp(e, "log") ? 2 : 1;
-                 if (m) ((void)0); }
-    return m;
-}
-static const char *agent_dsml41_chain(const char *tail, bool in_invoke) {
-    static char full[320];
-    static const char dsml_parameter_prefix[] = "<｜DSML｜ parameter name=\"", dsml_invoke_prefix[] = "<｜DSML｜ invoke name=\"", dsml_calls_prefix[] = "<｜DSML｜ calls>\n";
-    const size_t n = strlen(tail); full[0] = 0;
-    if (n == 0 || tail[0] != '<') return NULL;
-    if (n >= 2 && tail[1] == '/') snprintf(full, sizeof full, "%s", in_invoke ? "</｜DSML｜ invoke>\n" : "</｜DSML｜ calls>");
-    else if (n == sizeof dsml_calls_prefix - 1 && !memcmp(tail, dsml_calls_prefix, n)) snprintf(full, sizeof full, "%s%s", dsml_calls_prefix, dsml_invoke_prefix);
-    else {
-        const bool is_p = n >= sizeof dsml_parameter_prefix - 1 ? !memcmp(tail, dsml_parameter_prefix, sizeof dsml_parameter_prefix - 1) : (in_invoke && !memcmp(dsml_parameter_prefix, tail, n));
-        const bool is_i = !is_p && (n >= sizeof dsml_invoke_prefix - 1 ? !memcmp(tail, dsml_invoke_prefix, sizeof dsml_invoke_prefix - 1) : (!in_invoke && !memcmp(dsml_invoke_prefix, tail, n)));
-        const char *op = is_p ? dsml_parameter_prefix : is_i ? dsml_invoke_prefix : NULL; if (!op) return NULL;
-        const size_t ol = strlen(op);
-        if (n < ol) snprintf(full, sizeof full, "%s", op);
-        else {
-            const char *q = memchr(tail + ol, '"', n - ol);
-            if (!q) return NULL;
-            const int nl = (int)(q - (tail + ol));
-            if (is_p) snprintf(full, sizeof full, "%.*s\" string=\"%s\">", (int)ol + nl, tail, ({
-                bool inl_ret_agent_dsml41_param_is_string;
-                const char *name = tail + ol; size_t n = (size_t)nl;
-                static const char *s[] = {"query", "url", "command", "path", "content", "old", "new", "mode", "glob"};
-                for (size_t i = 0; i < sizeof s / sizeof s[0]; i++) if (strlen(s[i]) == n && !memcmp(s[i], name, n)) { inl_ret_agent_dsml41_param_is_string = (bool)(true); goto inl_end_agent_dsml41_param_is_string; }
-                inl_ret_agent_dsml41_param_is_string = (bool)(false);
-                inl_end_agent_dsml41_param_is_string:;
-                inl_ret_agent_dsml41_param_is_string;
-            }) ? "true" : "false");
-            else snprintf(full, sizeof full, "%.*s\">\n%s", (int)ol + nl, tail, dsml_parameter_prefix);
-        }
-    }
-    const size_t fl = strlen(full);
-    return fl > n && !strncmp(full, tail, n) ? full + n : NULL;
-}
-static int g_agent_hint_seq[8], g_agent_hint_seq_n;
-static uint64_t g_agent_hint_set, g_agent_hint_none; static int g_agent_hint_log, g_agent_hint_pend = -1; static char g_agent_hint_tail[192], g_agent_hint_fx[48];
-
-static int agent_dsml_hint_token(ds4_engine *engine, const agent_stream_renderer *sr, int token) {
-    static int on = -1; if (on < 0) { const char *e = getenv("LLMS_DS4_DSML_HINT"); on = e && *e && *e != '0'; g_agent_hint_log = e && !strcmp(e, "log");
-                                       if (on) { ((void)0);
-                                                 atexit_b(^{ ((void)0); }); } }
-    if (!on || !sr || !sr->parser || sr->parser->syntax != AGENT_TOOL_SYNTAX_DSML41 || !sr->dsml_active) return -1;
-    const agent_dsml_parser *p = sr->parser;
-    if (p->state != AGENT_DSML_STRUCTURAL && p->state != AGENT_DSML_PARAM_VALUE) return -1;
-    size_t tl = 0; char *tt = ds4_token_text(engine, token, &tl);
-    if (!tt) return -1;
-    char tail[192]; size_t n = 0;
-    {
-        const char *raw = p->raw ? p->raw : ""; size_t rl = p->raw_len, k = rl;
-        if (p->state == AGENT_DSML_PARAM_VALUE) { while (k > p->param_value_start && raw[k - 1] != '<') k--; if (k > p->param_value_start) k--; else k = rl; }
-        else while (k > 0 && raw[k - 1] != '>' && raw[k - 1] != '\n') k--;
-        if (rl - k + tl >= sizeof tail) { free(tt); return -1; }
-        memcpy(tail, raw + k, rl - k); n = rl - k; memcpy(tail + n, tt, tl); n += tl; tail[n] = 0;
-    }
-    free(tt);
-    const bool param_close = p->state == AGENT_DSML_PARAM_VALUE && tail[0] == '<';
-    if (agent_gchain_mode() == 2) { char tl2[200]; snprintf(tl2, sizeof tl2, "%s", tail); for (char *c = tl2; *c; c++) if (*c == '\n') *c = '~';
-                                    ((void)0); }
-    if (p->state == AGENT_DSML_PARAM_VALUE && !param_close) return -1;
-    const bool in_invoke = p->current.name != NULL;
-    const char *fx = agent_dsml41_fixed_next(tail, in_invoke, param_close);
-    if (agent_gchain_mode() && !param_close && p->state == AGENT_DSML_STRUCTURAL) {
-        const char *cx = agent_dsml41_chain(tail, in_invoke);
-        if (agent_gchain_mode() == 2) { char f2[120], c2[120]; snprintf(f2, sizeof f2, "%s", fx ? fx : "(null)"); snprintf(c2, sizeof c2, "%s", cx ? cx : "(null)");
-                                        for (char *c = f2; *c; c++) if (*c == '\n') *c = '~'; for (char *c = c2; *c; c++) if (*c == '\n') *c = '~';
-                                        ((void)0); }
-        if (cx && *cx && (!fx || strlen(cx) > strlen(fx))) fx = cx;
-    }
-    if (!fx || !*fx) { g_agent_hint_none++; return -1; }
-    if (g_agent_hint_log) { snprintf(g_agent_hint_tail, sizeof g_agent_hint_tail, "%s", tail); snprintf(g_agent_hint_fx, sizeof g_agent_hint_fx, "%s", fx);
-                            for (char *c = g_agent_hint_tail; *c; c++) if (*c == '\n') *c = '~';
-                            for (char *c = g_agent_hint_fx; *c; c++) if (*c == '\n') *c = '~'; }
-    static struct { char text[32]; int tok; } cache[24]; static int ncache;
-    if (getenv("LLMS_DS4_GRAMMAR_DEPTH") && *getenv("LLMS_DS4_GRAMMAR_DEPTH") && *getenv("LLMS_DS4_GRAMMAR_DEPTH") != '0') ncache = 0;
-    for (int i = 0; i < ncache; i++) if (!strcmp(cache[i].text, fx)) { g_agent_hint_set++; return cache[i].tok; }
-    ds4_tokens tk = {0}; ds4_tokenize_rendered_chat(engine, fx, &tk);
-    g_agent_hint_seq_n = 0; for (int i = 0; i < tk.len && i < (agent_gchain_mode() ? 8 : 3); i++) g_agent_hint_seq[g_agent_hint_seq_n++] = tk.v[i];
-    const int first = tk.len > 0 ? tk.v[0] : -1; ds4_tokens_free(&tk);
-    if (ncache < 24 && strlen(fx) < sizeof cache[0].text) { strcpy(cache[ncache].text, fx); cache[ncache].tok = first; ncache++; }
-    if (first >= 0) g_agent_hint_set++;
-    return first;
-}
-static uint64_t g_gf_checks, g_gf_dev, g_gf_repair, g_gf_canary_count; static long g_gf_canary_at = -1;
-static int agent_gforce_mode(void) {
-    static int m = -1;
-    if (m < 0) { const char *e = getenv("LLMS_DS4_GFORCE"); m = !e || !*e || *e == '0' ? 0 : !strcmp(e, "shadow") ? 2 : !strcmp(e, "log") ? 3 : 1;
-                 const char *cn = getenv("LLMS_DS4_GFORCE_CANARY"); g_gf_canary_at = cn && *cn ? atol(cn) : -1;
-                 if (m || g_gf_canary_at >= 0) { ((void)0);
-                     atexit_b(^{ ((void)0); }); } }
-    return m;
-}
-
-static uint64_t g_gfo_checks, g_gfo_repaired;
-static uint64_t g_gflt_holds, g_gflt_rep_sample, g_gflt_rep_block, g_gflt_passed, g_gflt_canary; static int g_gflt_cstate = -1;
-static int agent_gflt_on(void) {
-    static int m = -1;
-    if (m < 0) { const char *e = getenv("LLMS_DS4_GFORCE_LT"); m = e && *e && *e != '0';
-                 if (m) { ((void)0);
-                          atexit_b(^{ ((void)0); }); } }
-    return m;
-}
-static bool agent_gflt_hold(const agent_stream_renderer *sr) {
-    return sr && sr->syntax == AGENT_TOOL_SYNTAX_DSML41 && sr->pending_len == 1 && sr->pending[0] == '<' && !sr->dsml_active && !sr->in_think && sr->post_think_gap;
-}
-static int agent_gflt_first_token(ds4_engine *e, const char *text) { ds4_tokens t = {0}; ds4_tokenize_rendered_chat(e, text, &t); const int v = t.len > 0 ? t.v[0] : -1; ds4_tokens_free(&t); return v; }
-static int agent_gflt_marker(ds4_engine *e) { static int id = -2; if (id == -2) id = agent_gflt_first_token(e, "\xef\xbd\x9c" "DSML" "\xef\xbd\x9c"); return id; }
-static bool agent_gflt_is_slip(ds4_engine *e, int token) {
-    if (token < 0 || token == agent_gflt_marker(e)) return false;
-    size_t tl = 0; char *tt = ds4_token_text(e, token, &tl); if (!tt) return false;
-    char low[16]; size_t n = tl < sizeof low - 1 ? tl : sizeof low - 1; for (size_t i = 0; i < n; i++) low[i] = (char)((tt[i] >= 'A' && tt[i] <= 'Z') ? tt[i] - 'A' + 'a' : tt[i]); low[n] = 0; free(tt);
-    static const char *const pre[] = { "tool", "bash", "list", "invoke", "function", "command", "shell", "parameter", "call", "ds" };
-    for (size_t k = 0; k < sizeof pre / sizeof pre[0]; k++) if (!strncmp(low, pre[k], strlen(pre[k]))) return true;
-    return false;
-}
-static int agent_gflt_canary(ds4_engine *e, const agent_stream_renderer *sr, int token) {
-    if (g_gflt_cstate < 0) { const char *c = getenv("LLMS_DS4_GFORCE_LT_CANARY"); g_gflt_cstate = c && *c ? atoi(c) : 0; if (g_gflt_cstate < 0 || g_gflt_cstate > 2) g_gflt_cstate = 0;
-                             if (g_gflt_cstate) ((void)0); }
-    if (g_gflt_cstate != 1 && g_gflt_cstate != 2) return token;
-    if (!agent_gflt_hold(sr)) return token;
-    const int v = agent_gflt_first_token(e, g_gflt_cstate == 1 ? "tool" : "html"); if (v < 0) return token;
-    g_gflt_cstate = 3; g_gflt_canary++; return v;
-}
-static const char *agent_dsml_fixed_now(const agent_stream_renderer *sr) {
-    if (!sr || !sr->parser || sr->parser->syntax != AGENT_TOOL_SYNTAX_DSML41 || !sr->dsml_active) return NULL;
-    const agent_dsml_parser *p = sr->parser;
-    if (p->state != AGENT_DSML_STRUCTURAL) return NULL;
-    const char *raw = p->raw ? p->raw : ""; size_t rl = p->raw_len, k = rl;
-    while (k > 0 && raw[k - 1] != '>' && raw[k - 1] != '\n') k--;
-    char tail[192]; if (rl - k >= sizeof tail) return NULL;
-    memcpy(tail, raw + k, rl - k); tail[rl - k] = 0;
-    const char *fx = agent_dsml41_fixed_next(tail, p->current.name != NULL, false);
-    return fx && *fx ? fx : NULL;
-}
-#define LB_TAB (1u << 18)
-#define LB_WIN 512
-static uint64_t lb_tab[LB_TAB]; static uint8_t lb_ring[LB_WIN]; static int lb_hist[8]; static uint32_t lb_n, lb_pos, lb_cnt, lb_grams; static uint64_t lb_stops, lb_rounds, lb_maxshare_pm; static uint32_t lb_threshold = (LB_WIN * 9u) / 10u;
-static uint32_t lb_seen_run;
-static void lb_reset(void) { memset(lb_tab, 0, sizeof lb_tab); memset(lb_ring, 0, sizeof lb_ring); lb_n = lb_pos = lb_cnt = lb_grams = 0; lb_rounds++; lb_seen_run = 0; }
-static unsigned long long g_ac_inhead;
-static int g_ac_on = -1, g_ac_armed; static unsigned long long g_ac_seen, g_ac_n; static char g_ac_buf[128]; static size_t g_ac_len, g_ac_since;
-static int agent_ac_on(void) {
-    if (g_ac_on < 0) { const char *e = getenv("LLMS_DS4_AGENT_ANNOUNCE_CLOSE"); g_ac_on = e && *e && *e != '0';
-        if (g_ac_on) { ((void)0);
-                       atexit_b(^{ ((void)0); }); } }
-    return g_ac_on;
-}
-static void agent_ac_feed(agent_worker *w, int token, bool in_think) {
-    if (!agent_ac_on()) return;
-    if (!in_think) { g_ac_len = 0; g_ac_armed = 0; return; }
-    if (g_ac_armed == 2) return;
-    size_t tl = 0; char *tt = ds4_token_text(w->engine, token, &tl); if (!tt) return;
-    for (size_t q = 0; q < tl; q++) {
-        char c = tt[q]; if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
-        if (c != '\n') { if (g_ac_len + 1 < sizeof g_ac_buf) g_ac_buf[g_ac_len++] = c; continue; }
-        g_ac_buf[g_ac_len] = 0;
-        static const char *const pat[] = { "let me run", "let me test", "let me check", "let me verify", "let me execute", "let's run", "let's test", "let's check", "let's verify" };
-        int hit = 0; for (size_t k = 0; k < sizeof pat / sizeof pat[0] && !hit; k++) hit = strstr(g_ac_buf, pat[k]) != NULL;
-        if (hit) {
-            g_ac_seen++;
-            const int act = strstr(g_ac_buf, " run") || strstr(g_ac_buf, "running") || strstr(g_ac_buf, "execute");
-            const int obj = strstr(g_ac_buf, ".py") || strstr(g_ac_buf, "python") || strstr(g_ac_buf, "pytest") || strstr(g_ac_buf, "the test");
-            if (act && obj) { g_ac_armed = 2; g_ac_len = 0; break; }
-            g_ac_inhead++;
-        }
-        g_ac_len = 0;
-    }
-    free(tt);
-}
-static long g_rs_tok_n = -1; static long g_rs_tok; static double g_rs_tok_t0 = -1.0; static unsigned long long g_rs_tok_fires;
-static int g_rs_tok_hit, g_rs_state_mirror;
-static void worker_interrupt(agent_worker *w);
-static long agent_rs_tok_n(void) {
-    if (g_rs_tok_n < 0) { const char *e = getenv("LLMS_DS4_AGENT_RESTART_TOK"); g_rs_tok_n = e && *e ? atol(e) : 0; if (g_rs_tok_n < 0) g_rs_tok_n = 0;
-        if (g_rs_tok_n > 0) { ((void)0);
-            atexit_b(^{ ((void)0); }); } }
-    return g_rs_tok_n;
-}
-static int g_hc_on = -1, g_hc_pend, g_hc_done; static char g_hc_win[97]; static size_t g_hc_wl; static unsigned long long g_hc_hits, g_hc_n;
-static int agent_hc_on(void) {
-    if (g_hc_on < 0) { const char *e = getenv("LLMS_DS4_AGENT_HYP_CLOSE"); g_hc_on = e && *e && *e != '0';
-        if (g_hc_on) { ((void)0);
-                       atexit_b(^{ ((void)0); }); } }
-    return g_hc_on;
-}
-static void agent_hc_feed(agent_worker *w, int token, bool in_think) {
-    if (!agent_hc_on()) return;
-    if (!in_think) { g_hc_pend = 0; g_hc_done = 0; g_hc_wl = 0; return; }
-    if (g_hc_done) return;
-    size_t tl = 0; char *tt = ds4_token_text(w->engine, token, &tl); if (!tt) return;
-    int eol = 0;
-    for (size_t q = 0; q < tl; q++) { char ch = tt[q]; if (ch == '\n') eol = 1; if (ch >= 'A' && ch <= 'Z') ch = (char)(ch - 'A' + 'a');
-        if (g_hc_wl == 96) { memmove(g_hc_win, g_hc_win + 48, 48); g_hc_wl = 48; } g_hc_win[g_hc_wl++] = ch; }
-    g_hc_win[g_hc_wl] = 0; free(tt);
-    if (g_hc_pend && eol) { g_ac_armed = 2; g_hc_pend = 0; g_hc_done = 1; g_hc_n++; ((void)0); return; }
-    if (g_hc_pend) return;
-    static const char *pat[] = { "should be `", "the bug is", "bug is that", "maybe bug", "maybe the bug", "that's the bug", "thats the bug", "seems bug", "seems a bug", "seems the bug", "this is the bug", "fix is to", "fix would be", NULL };
-    for (int i = 0; pat[i]; i++) if (strstr(g_hc_win, pat[i])) { g_hc_pend = 1; g_hc_hits++;
-        if (eol) { g_ac_armed = 2; g_hc_pend = 0; g_hc_done = 1; g_hc_n++; ((void)0); } break; }
-}
-static unsigned g_vc_attempt, g_vc_seen_attempt = ~0u; static int g_vc_on = -1, g_vc_fired, g_vc_nterms; static double g_vc_t0_s, g_vc_attempt_t0, g_vc_thresh;
-static unsigned long long g_vc_scored, g_vc_fires, g_vc_tok; static long g_vc_count, g_vc_atok;    static char g_vc_word[48], g_vc_prev[48]; static size_t g_vc_wlen;
-enum { VC_TAB = 2048 }; static char *g_vc_term[VC_TAB]; static float g_vc_w[VC_TAB]; static unsigned g_vc_cnt[VC_TAB];
-static unsigned vc_hash(const char *t) { unsigned h = 2166136261u; for (; *t; t++) { h ^= (unsigned char)*t; h *= 16777619u; } return h; }
-static int vc_find(const char *t, int add) { unsigned i = vc_hash(t) & (VC_TAB - 1); for (int k = 0; k < VC_TAB; k++, i = (i + 1) & (VC_TAB - 1)) { if (!g_vc_term[i]) { if (add) { g_vc_term[i] = xstrdup(t); return (int)i; } return -1; } if (!strcmp(g_vc_term[i], t)) return (int)i; } return -1; }
-static int agent_vc_on(void) {
-    if (g_vc_on >= 0) return g_vc_on;
-    g_vc_on = 0; const char *e = getenv("LLMS_DS4_AGENT_VALUE_CLOSE"); if (!e || !*e || *e == '0') return 0;
-    char path[1024]; const char *c = strrchr(e, ':'); if (!c || (size_t)(c - e) >= sizeof path) { ((void)0); return 0; }
-    memcpy(path, e, (size_t)(c - e)); path[c - e] = 0; g_vc_t0_s = atof(c + 1);
-    FILE *f = fopen(path, "r"); if (!f) { ((void)0); return 0; }
-    char ln[256]; int ok = fgets(ln, sizeof ln, f) && (sscanf(ln, "thresh %lf", &g_vc_thresh) == 1 || sscanf(ln, "count %ld", &g_vc_count) == 1);
-    if (ok && g_vc_count > 0) { fclose(f); g_vc_on = 1; ((void)0);
-        atexit_b(^{ ((void)0); }); return 1; }
-    while (ok && fgets(ln, sizeof ln, f)) { char *sp = strchr(ln, ' '); if (!sp) continue; float wv = (float)atof(ln); char *t = sp + 1; size_t n = strlen(t); while (n && (t[n - 1] == '\n' || t[n - 1] == '\r')) t[--n] = 0;
-        int i = vc_find(t, 1); if (i >= 0) { g_vc_w[i] = wv; g_vc_nterms++; } }
-    fclose(f);
-    if (!ok || g_vc_nterms == 0) { ((void)0); return 0; }
-    g_vc_on = 1; ((void)0);
-    atexit_b(^{ ((void)0); });
-    return 1;
-}
-static void vc_count(const char *t) { int i = vc_find(t, 0); if (i >= 0) g_vc_cnt[i]++; }
-static void vc_word_end(void) {
-    if (g_vc_wlen >= 2) { g_vc_word[g_vc_wlen] = 0; vc_count(g_vc_word);
-        if (g_vc_prev[0]) { char bg[100]; snprintf(bg, sizeof bg, "%s %s", g_vc_prev, g_vc_word); vc_count(bg); }
-        memcpy(g_vc_prev, g_vc_word, g_vc_wlen + 1); }
-    g_vc_wlen = 0;
-}
-static int g_vc_restart_req;
-static int agent_vc_restart(void) { static int r = -1; if (r < 0) { const char *e = getenv("LLMS_DS4_AGENT_VALUE_ACTION"); r = e && !strcmp(e, "restart");
-    if (r) ((void)0); } return r; }
-static void agent_vc_feed(agent_worker *w, int token, bool in_think) {
-    if (!agent_vc_on()) return;
-    if (g_vc_seen_attempt != g_vc_attempt) { g_vc_seen_attempt = g_vc_attempt; memset(g_vc_cnt, 0, sizeof g_vc_cnt); g_vc_wlen = 0; g_vc_prev[0] = 0; g_vc_fired = 0; g_vc_attempt_t0 = now_sec(); g_vc_atok = 0; }
-    size_t tl = 0; char *tt = ds4_token_text(w->engine, token, &tl); if (!tt) return;
-    for (size_t q = 0; q < tl; q++) { char ch = tt[q]; if (ch >= 'A' && ch <= 'Z') ch = (char)(ch - 'A' + 'a');
-        const int wc = (ch >= 'a' && ch <= 'z') || ch == '_' || (ch >= '0' && ch <= '9' && g_vc_wlen > 0);
-        if (wc) { if (g_vc_wlen + 1 < sizeof g_vc_word) g_vc_word[g_vc_wlen++] = ch; } else vc_word_end(); }
-    free(tt); g_vc_tok++; g_vc_atok++;
-    if (g_vc_fired || !in_think || (g_vc_tok & 31u) || now_sec() - g_vc_attempt_t0 < g_vc_t0_s) return;
-    if (g_vc_count > 0) { g_vc_scored++; g_vc_fired = 1;
-        if (g_vc_atok < g_vc_count) { g_vc_fires++; if (agent_vc_restart()) g_vc_restart_req = 1; else g_ac_armed = 2; ((void)(now_sec() - g_vc_attempt_t0), (void)(g_vc_atok), (void)(g_vc_count)); }
-        return; }
-    double num = 0.0, den = 0.0; for (int i = 0; i < VC_TAB; i++) if (g_vc_cnt[i]) { const double v = log1p((double)g_vc_cnt[i]); num += g_vc_w[i] * v; den += v * v; }
-    g_vc_scored++; if (den <= 0.0) return;
-    if (num / sqrt(den) >= g_vc_thresh) { g_vc_fired = 1; g_vc_fires++; if (agent_vc_restart()) g_vc_restart_req = 1; else g_ac_armed = 2; ((void)(now_sec() - g_vc_attempt_t0), (void)(num / sqrt(den)), (void)(g_vc_thresh)); }
-}
-static int lb_feed(int tok) {
-    lb_hist[lb_n & 7u] = tok; lb_n++;
-    if (lb_n < 8u) return 0;
-    uint64_t h = 1469598103934665603ull;
-    for (uint32_t k = lb_n - 8u; k < lb_n; k++) { h ^= (uint64_t)(uint32_t)lb_hist[k & 7u] + 1ull; h *= 1099511628211ull; }
-    h |= 1ull;
-    uint32_t i = (uint32_t)(h >> 20) & (LB_TAB - 1u); int seen = 0;
-    for (uint32_t pr = 0; pr < 64u; pr++, i = (i + 1u) & (LB_TAB - 1u)) { if (lb_tab[i] == h) { seen = 1; break; } if (lb_tab[i] == 0) { lb_tab[i] = h; break; } }
-    lb_cnt -= lb_ring[lb_pos]; lb_ring[lb_pos] = (uint8_t)seen; lb_cnt += (uint32_t)seen; lb_pos = (lb_pos + 1u) % LB_WIN; lb_grams++;
-    lb_seen_run = seen ? lb_seen_run + 1u : 0u;
-    if (lb_grams < LB_WIN) return 0;
-    { const uint64_t pm = (uint64_t)lb_cnt * 1000ull / LB_WIN; if (pm > lb_maxshare_pm) lb_maxshare_pm = pm; }
-    return lb_cnt >= lb_threshold;
-}
-
-static uint64_t g_syntax_retries;
-static int agent_syntax_retry_mode(void) {
-    static int m = -1; if (m < 0) { const char *e = getenv("LLMS_DS4_AGENT_SYNTAX_RETRY"); m = e && *e ? atoi(e) : 0; if (m < 0) m = 0; }
-    return m;
-}
-static int agent_invented_tool_syntax(const char *t, size_t n) {
-    if (!t || !n) return 0;
-    const char *s = t, *end = t + n;
-    for (const char *p = t; p + 8 <= end; p++) if (!memcmp(p, "</think>", 8)) s = p + 8;
-    static const char dsml[] = "\xef\xbd\x9c" "DSML";
-    for (const char *p = s; p + 7 <= end; p++) if (!memcmp(p, dsml, 7)) return 0;
-    if (agent_syntax_retry_mode() >= 2) {
-        for (const char *p = s; p + 6 <= end; p++) if (!memcmp(p, "|DSML|", 6)) return 1;
-        static const char *tool_names[] = { "search", "read", "write", "edit", "list", "more", "google_search", "visit_page" };
-        for (const char *p = s; p < end; p++) {
-            if (*p != '<' || p + 1 >= end) continue;
-            const int closing = p[1] == '/'; const char *w = p + 1 + closing;
-            if (!closing && !(p == s || p[-1] == '\n')) continue;
-            for (size_t k = 0; k < sizeof tool_names / sizeof tool_names[0]; k++) {
-                const size_t L = strlen(tool_names[k]); if ((size_t)(end - w) < L + 1 || memcmp(w, tool_names[k], L)) continue;
-                const char nx = w[L]; if (closing ? nx == '>' : (nx == '>' || nx == ' ' || nx == '\n')) return 1;
-            }
-        }
-    }
-    static const char *open_w[] = { "bash", "tool", "invoke", "function", "shell", "command" };
-    static const char *close_w[] = { "</bash>", "</invoke>", "</toolcall>", "</tool_call>", "</function>" };
-    for (const char *p = s; p < end; p++) {
-        if (*p == '<' && (p == s || p[-1] == '\n')) {
-            for (size_t k = 0; k < sizeof open_w / sizeof open_w[0]; k++) { const size_t L = strlen(open_w[k]); if ((size_t)(end - p - 1) >= L && !memcmp(p + 1, open_w[k], L)) return 1; }
-        }
-        if (*p == '<' && p + 1 < end && p[1] == '/')
-            for (size_t k = 0; k < sizeof close_w / sizeof close_w[0]; k++) { const size_t L = strlen(close_w[k]); if ((size_t)(end - p) >= L && !memcmp(p, close_w[k], L)) return 1; }
-    }
-    return 0;
-}
-static int agent_loopbreak_mode(void) {
-    static int m = -1;
-    if (m < 0) {
-        const char *e = getenv("LLMS_DS4_AGENT_LOOPBREAK"); m = !e || !*e || *e == '0' ? 0 : !strcmp(e, "shadow") ? 3 : !strcmp(e, "retry") ? 4 : 1;
-        { const char *sh = getenv("LLMS_DS4_AGENT_LOOPBREAK_SHARE");
-          if (m && sh && *sh) { const double v = atof(sh); if (v > 0.05 && v < 1.0) { lb_threshold = (uint32_t)(v * (double)LB_WIN + 0.5);
-              ((void)0); } } }
-        if (m && e && !strcmp(e, "selftest")) {
-            uint64_t x = 88172645463325252ull; int trig_random = 0, trig_loop = -1, trig_mix = 0;
-            lb_reset(); for (int i = 0; i < 4000; i++) { x ^= x << 13; x ^= x >> 7; x ^= x << 17; if (lb_feed((int)(x % 100000ull))) trig_random++; }
-            lb_reset(); for (int i = 0; i < 200; i++) { x ^= x << 13; x ^= x >> 7; x ^= x << 17; (void)lb_feed((int)(x % 100000ull)); }
-            for (int i = 0; i < 2000 && trig_loop < 0; i++) if (lb_feed(1000 + (i % 37))) trig_loop = i;
-            lb_reset(); for (int i = 0; i < 4000; i++) { x ^= x << 13; x ^= x >> 7; x ^= x << 17; if (lb_feed((i % 10 < 3) ? 5000 + (i % 41) : (int)(x % 100000ull))) trig_mix++; }
-            lb_rounds = lb_stops = lb_maxshare_pm = 0;
-        }
-        if (m) { ((void)0);
-                 atexit_b(^{ ((void)0); }); }
-    }
-    return m;
-}
-
-static uint64_t g_glt_hits;
-static int agent_glt_on(void) {
-    static int m = -1;
-    if (m < 0) { const char *e = getenv("LLMS_DS4_AGENT_GREEDY_LT"); m = e && *e && *e != '0';
-                 if (m) { ((void)0);
-                          atexit_b(^{ ((void)0); }); } }
-    return m;
-}
-static bool agent_glt_pending(const agent_stream_renderer *sr) {
-    return sr->pending_len == 1 && sr->pending[0] == '<' && !sr->dsml_active && !sr->in_think && (sr->prev_nl || sr->post_think_gap);
-}
-static uint64_t g_ramp_greedy_skips, g_ramp_minp_skips;
-static int g_cx_n = -1, g_cx_until = -1; static uint64_t g_cx_rounds, g_cx_tokens;
-static int agent_ramp_on(void) {
-    static int m = -1, run = 2;
-    if (m < 0) { const char *e = getenv("LLMS_DS4_AGENT_RAMP"); m = e && *e && *e != '0'; const char *r = getenv("LLMS_DS4_AGENT_RAMP_RUN"); if (r && *r && atoi(r) > 0) run = atoi(r);
-                 if (m) { ((void)0);
-                          atexit_b(^{ ((void)0); }); } }
-    return m ? run : 0;
-}
-static uint64_t g_ramp_share_refused;
-static bool agent_ramp_active(void) {
-    const int rr = agent_ramp_on(); if (!rr || lb_seen_run < (uint32_t)rr) return false;
-    static float sh = -2.0f; if (sh < -1.0f) { const char *e = getenv("LLMS_DS4_AGENT_RAMP_SHARE"); sh = (e && *e) ? (float)atof(e) : -1.0f;
-        if (sh > 0.0f) { ((void)0);
-                         atexit_b(^{ ((void)0); }); } }
-    if (sh > 0.0f && (float)lb_cnt < sh * (float)LB_WIN) { g_ramp_share_refused++; return false; }
-    return true;
-}
 static bool agent_stream_wants_greedy_sampling(const agent_stream_renderer *sr) {
     if (!sr || !sr->parser) return false;
-    if (agent_ramp_active()) { g_ramp_greedy_skips++; return false; }
     if (sr->parser->state == AGENT_DSML_ERROR ||
         sr->parser->state == AGENT_DSML_DONE)
         return false;
@@ -11084,7 +10580,6 @@ static bool agent_stream_wants_greedy_sampling(const agent_stream_renderer *sr) 
      * the second byte, the buffered prefix still matching here is specifically
      * DSML-shaped ("<｜..." or the tolerated "<D..." typo). */
     if (sr->dsml_start_len > 1) return true;
-    if (agent_glt_pending(sr) && agent_glt_on()) return true;
     if (!sr->dsml_active) return false;
 
     if (sr->parser->state == AGENT_DSML_STRUCTURAL)
@@ -11100,40 +10595,13 @@ static bool agent_stream_compaction_needs_lookahead(const agent_stream_renderer 
            (sr->pending_len || sr->dsml_start_len);
 }
 
-static uint64_t g_fk_flips, g_fk_kept, g_fk_redraw, g_fk_invalid, g_fk_shadow_n, g_fk_shadow_same;
-static void llms_flipkeep_report(void) { ((void)0); }
-
-static float g_lb_retry_temp = -1.0f;
-static float g_lb_retry_minp = -1.0f; static uint64_t g_lbm_rounds;
-static float agent_lbm_value(void) { static float v = -2.0f; if (v < -1.5f) { const char *e = getenv("LLMS_DS4_AGENT_LB_RETRY_MINP"); v = e && *e ? (float)atof(e) : -1.0f;
-    if (v >= 0.0f) { ((void)0); atexit_b(^{ ((void)0); }); } } return v; }
-static float agent_eff_minp(const agent_config *cfg) { if (agent_ramp_active()) { g_ramp_minp_skips++; return 0.0f; }
-    return g_lb_retry_minp >= 0.0f ? g_lb_retry_minp : cfg->gen.min_p; }
-static float agent_eff_temp(const agent_config *cfg) { return g_lb_retry_temp >= 0.0f ? g_lb_retry_temp : cfg->gen.temperature; }
-static ds4_session_snapshot g_lbs_snap; static int g_lbs_pos = -1, g_lbs_top_id = -1; static float g_lbs_top_lp;
-static uint64_t g_lbs_saves, g_lbs_loads, g_lbs_fails, g_lbs_mism; static double g_lbs_save_ms, g_lbs_load_ms;
-static uint64_t g_lbf_n;
-static int agent_lbforce_n(void) { static int n = -1; if (n < 0) { const char *e = getenv("LLMS_DS4_AGENT_LB_FORCE"); n = e && *e ? atoi(e) : 0; if (n < 0) n = 0;
-    if (n) { ((void)0); atexit_b(^{ ((void)0); }); } }
-    return n; }
-static int agent_lbsnap_on(void) {
-    static int m = -1;
-    if (m < 0) { const char *e = getenv("LLMS_DS4_AGENT_LB_SNAP"); m = e && *e && *e != '0';
-                 if (m) { ((void)0);
-                          atexit_b(^{ ((void)0); }); } }
-    return m;
-}
-static float agent_lbrt_value(void) {
-    static float v = -2.0f; if (v < -1.5f) { const char *e = getenv("LLMS_DS4_AGENT_LB_RETRY_TEMP"); v = e && *e ? (float)atof(e) : -1.0f; if (v >= 0.0f) ((void)0); }
-    return v;
-}
 static int worker_sample_with_mode(agent_worker *w, const agent_config *cfg,
                                    bool greedy, uint64_t *rng) {
     return ds4_session_sample(w->session,
-                              greedy ? 0.0f : agent_eff_temp(cfg),
-                              0,
-                              greedy ? 1.0f : cfg->gen.top_p,
-                              greedy ? 0.0f : agent_eff_minp(cfg),
+                              greedy ? 0.0f : cfg->gen.sampling.temperature,
+                              cfg->gen.sampling.top_k,
+                              greedy ? 1.0f : cfg->gen.sampling.top_p,
+                              greedy ? 0.0f : cfg->gen.sampling.min_p,
                               rng);
 }
 
@@ -11152,6 +10620,7 @@ static void worker_set_greedy_sampling(agent_worker *w, bool greedy) {
 static int worker_run_turn(agent_worker *w, const char *user_text) {
     agent_config *cfg = w->cfg;
     ds4_think_mode think_mode = effective_think_mode(cfg);
+    const bool sample_tool_syntax = ds4_engine_is_qwen4_35b(w->engine);
     pthread_mutex_lock(&w->mu);
     w->interrupt = false;
     w->status.error[0] = '\0';
@@ -11172,6 +10641,10 @@ static int worker_run_turn(agent_worker *w, const char *user_text) {
     }
     agent_worker_maybe_append_datetime_context(w);
     agent_worker_append_hints_context(w);
+    if (w->chatlog_needs_prompt) {
+        ds4_chat_append_message(w->engine, &w->transcript, "system", chatlog_instruction);
+        w->chatlog_needs_prompt = false;
+    }
     agent_trace_text(w, "user", user_text ? user_text : "",
                      user_text ? strlen(user_text) : 0);
     if (!agent_worker_append_user(w, user_text, compact_err, sizeof(compact_err))) {
@@ -11190,7 +10663,7 @@ static int worker_run_turn(agent_worker *w, const char *user_text) {
                                    w->session_sha);
     }
 
-    uint64_t rng = cfg->gen.seed ? cfg->gen.seed + llms_restart_salt * 0x9E3779B97F4A7C15ull :
+    uint64_t rng = cfg->gen.seed ? cfg->gen.seed :
         ((uint64_t)time(NULL) ^ ((uint64_t)getpid() << 32) ^ (uint64_t)clock());
     pthread_mutex_lock(&w->mu);
     w->user_activity = true;
@@ -11207,7 +10680,6 @@ static int worker_run_turn(agent_worker *w, const char *user_text) {
      * the tool result as a tool message, then ask the model to continue. */
     int carried_generation = 0;
     bool resume_assistant = false, resume_in_think = false;
-    int lb_retries = 0;
     int resume_start = 0;
     for (int tool_round = 0; ; tool_round++) {
         if (!resume_assistant &&
@@ -11223,6 +10695,7 @@ static int worker_run_turn(agent_worker *w, const char *user_text) {
             return 1;
         }
         if (!resume_assistant) {
+            ds4_session_begin_sampling(w->session, cfg->gen.sampling.presence_penalty);
             agent_worker_maybe_append_system_prompt_reminder(w);
             agent_worker_append_hints_context(w);
         }
@@ -11262,11 +10735,6 @@ static int worker_run_turn(agent_worker *w, const char *user_text) {
         ds4_session_set_progress(w->session, worker_progress_cb, w);
         ds4_session_set_display_progress(w->session, worker_progress_cb, w);
         ds4_session_set_cancel(w->session, worker_cancel_session_cb, w);
-        const int llms_xa = llms_exact_append_rounds();
-        const int llms_xa_now = (llms_xa == 1 && tool_round > 0) || (llms_xa == 2 && tool_round == 0);
-        if (llms_xa_now) { ds4_llms_set_append_exact(1); ((void)0); }
-        const int llms_tx = llms_task_exact(); const int llms_tx_now = llms_tx > 0 && suffix > 0 && (tool_round == 0 || (llms_tx >= 2 && suffix <= llms_tx));
-        if (llms_tx_now) { ds4_llms_set_exact_sync(1); llms_tx_syncs++; llms_tx_rows += (unsigned long long)suffix; }
         double t_sync0 = now_sec();
         int sync_rc = w->image_count ?
             ds4_session_sync_multimodal(w->session, prompt_for_sync,
@@ -11274,14 +10742,12 @@ static int worker_run_turn(agent_worker *w, const char *user_text) {
                                         err, sizeof(err)) :
             ds4_session_sync(w->session, prompt_for_sync, err, sizeof(err));
         double t_sync1 = now_sec();
-        if (llms_tx_now) ds4_llms_set_exact_sync(0);
-        if (llms_xa_now) ds4_llms_set_append_exact(0);
         ds4_session_set_cancel(w->session, NULL, NULL);
         ds4_session_set_progress(w->session, NULL, NULL);
         ds4_session_set_display_progress(w->session, NULL, NULL);
-        agent_trace(w, "prefill sync done tool_round=%d prompt=%d cached=%d suffix=%d rc=%d %.3f ms pos=%d common=%d",
+        agent_trace(w, "prefill sync done tool_round=%d prompt=%d cached=%d suffix=%d rc=%d %.3f ms",
                     tool_round, prompt_for_sync->len, cached, suffix,
-                    sync_rc, (t_sync1 - t_sync0) * 1000.0, old_pos, common);
+                    sync_rc, (t_sync1 - t_sync0) * 1000.0);
         if (sync_rc == DS4_SESSION_SYNC_INTERRUPTED) {
             agent_publish_system_status(
                 w, "Model reading interrupted; the model may only be aware of the prefix processed so far.");
@@ -11295,13 +10761,6 @@ static int worker_run_turn(agent_worker *w, const char *user_text) {
             return 1;
         }
 
-        if (agent_lbsnap_on() && agent_loopbreak_mode() == 4) {
-            char se[160] = {0}; const double t0 = now_sec(); ds4_token_score ts1[1];
-            if (ds4_session_save_snapshot(w->session, &g_lbs_snap, se, sizeof se) == 0) { g_lbs_pos = ds4_session_pos(w->session); g_lbs_saves++;
-                g_lbs_top_id = ds4_session_top_logprobs(w->session, ts1, 1) == 1 ? ts1[0].id : -1; g_lbs_top_lp = g_lbs_top_id >= 0 ? ts1[0].logprob : 0.0f; }
-            else { g_lbs_pos = -1; g_lbs_fails++; agent_trace(w, "lb snap save failed: %s", se); }
-            g_lbs_save_ms += (now_sec() - t0) * 1000.0;
-        }
         int max_tokens = cfg->gen.n_predict - carried_generation;
         int room = ds4_session_ctx(w->session) - ds4_session_pos(w->session);
         int generation_room = room - agent_compact_reserve_tokens(w);
@@ -11317,6 +10776,7 @@ static int worker_run_turn(agent_worker *w, const char *user_text) {
         resume_assistant = false;
         agent_token_renderer renderer = {
             .engine = w->engine,
+            .chatlog = &w->chatlog,
             .worker = w,
             .format_thinking = ds4_think_mode_enabled(think_mode),
             .format_markdown = use_color,
@@ -11342,7 +10802,6 @@ static int worker_run_turn(agent_worker *w, const char *user_text) {
         bool model_stopped = false;
         int generated = 0;
         int compaction_lookahead = 0;
-        bool lb_fired = false; if (agent_loopbreak_mode() > 0) lb_reset();
         double t0 = now_sec();
         pthread_mutex_lock(&w->mu);
         w->status.state = AGENT_WORKER_GENERATING;
@@ -11352,32 +10811,14 @@ static int worker_run_turn(agent_worker *w, const char *user_text) {
         pthread_mutex_unlock(&w->mu);
 
         bool status_greedy_sampling = false;
-        int fk_shadow_x = -2;
-        bool spec_mode_valid = false, spec_mode_greedy = false;
         while (generated < max_tokens && !worker_should_interrupt(w)) {
             worker_apply_pending_power(w);
-            bool greedy_sampling = agent_stream_wants_greedy_sampling(&stream);
-            if (greedy_sampling && agent_glt_pending(&stream) && agent_glt_on()) g_glt_hits++;
+            bool greedy_sampling = !sample_tool_syntax && agent_stream_wants_greedy_sampling(&stream);
             if (greedy_sampling != status_greedy_sampling) {
                 worker_set_greedy_sampling(w, greedy_sampling);
                 status_greedy_sampling = greedy_sampling;
             }
-            if (spec_mode_valid && spec_mode_greedy != greedy_sampling)
-                (void)ds4_session_dsp41_restore_raw(w->session);
-            spec_mode_valid = false;
-
-            if (generated == 0 && stream.in_think) {
-                static float cbias = -1.0e9f; static uint64_t cbias_n;
-                if (cbias < -1.0e8f) { const char *e = getenv("LLMS_DS4_AGENT_CLOSE_BIAS"); cbias = (e && *e) ? (float)atof(e) : 0.0f;
-                                      if (cbias != 0.0f) { ((void)0);
-                                                           atexit_b(^{ ((void)0); }); } }
-                if (cbias != 0.0f) { const int te = ds4_token_think_end(w->engine); if (te >= 0) { ds4_session_set_next_bias(w->session, te, cbias); cbias_n++; } }
-            }
             int token = worker_sample_with_mode(w, cfg, greedy_sampling, &rng);
-            token = agent_gflt_canary(w->engine, &stream, token);
-            if (agent_gflt_on() && agent_gflt_hold(&stream)) { g_gflt_holds++; if (agent_gflt_is_slip(w->engine, token) && agent_gflt_marker(w->engine) >= 0) { token = agent_gflt_marker(w->engine); g_gflt_rep_sample++; } else g_gflt_passed++; }
-            if (agent_gforce_mode() >= 0 && g_gf_canary_at >= 0 && agent_dsml_fixed_now(&stream) && ++g_gf_canary_count == (uint64_t)g_gf_canary_at) { ((void)0); token = 13; }
-            if (fk_shadow_x != -2) { g_fk_shadow_n++; if (token == fk_shadow_x) g_fk_shadow_same++; fk_shadow_x = -2; }
             if (ds4_token_is_stop_for_think_mode(w->engine, token, think_mode)) {
                 model_stopped = true;
                 if (tool_syntax == AGENT_TOOL_SYNTAX_GLM &&
@@ -11387,214 +10828,17 @@ static int worker_run_turn(agent_worker *w, const char *user_text) {
                 break;
             }
 
-            if (agent_gforce_mode()) {
-                const char *gfx0 = agent_dsml_fixed_now(&stream);
-                if (!gfx0 && ({
-                    static int on = -1;
-                    if (on < 0) { const char *e = getenv("LLMS_DS4_GFORCE_OPEN"); on = e && *e && *e != '0';
-                                  if (on) { ((void)0);
-                                            atexit_b(^{ ((void)0); }); } }
-                    (int)(on);
-                }) && agent_gforce_mode() != 2) {
-                    size_t otl = 0; char *ott = ds4_token_text(w->engine, token, &otl); const char *ofx = ott ? ({
-                        const char *inl_ret_agent_dsml_open_fixed;
-                        const agent_stream_renderer *sr = &stream; const char *tok = ott; size_t tl = otl;
-                        if (!sr || sr->syntax != AGENT_TOOL_SYNTAX_DSML41 || sr->dsml_active || sr->in_think || sr->dsml_in_think || !tok) { inl_ret_agent_dsml_open_fixed = (const char *)(NULL); goto inl_end_agent_dsml_open_fixed; }
-                        static const char marker[] = "<\xef\xbd\x9c" "DSML\xef\xbd\x9c";
-                        static const char calls_form[] = "<\xef\xbd\x9c" "DSML\xef\xbd\x9c calls>", invoke_form[] = "<\xef\xbd\x9c" "DSML\xef\xbd\x9c invoke";
-                        const size_t ml = sizeof marker - 1, n = sr->dsml_start_len;
-                        if (n < ml || n >= sizeof sr->dsml_start_tail || memcmp(sr->dsml_start_tail, marker, ml) != 0) { inl_ret_agent_dsml_open_fixed = (const char *)(NULL); goto inl_end_agent_dsml_open_fixed; }
-                        const char *forms[2] = { calls_form, invoke_form }; const size_t fls[2] = { sizeof calls_form - 1, sizeof invoke_form - 1 };
-                        int on_form[2] = { 0, 0 }, fits = 0;
-                        for (int f = 0; f < 2; f++) {
-                            if (n >= fls[f] || memcmp(forms[f], sr->dsml_start_tail, n) != 0) continue;
-                            on_form[f] = 1; const size_t rem = fls[f] - n, c = tl < rem ? tl : rem;
-                            if (c > 0 && memcmp(forms[f] + n, tok, c) == 0) fits = 1;
-                        }
-                        if (!on_form[0] && !on_form[1]) { inl_ret_agent_dsml_open_fixed = (const char *)(NULL); goto inl_end_agent_dsml_open_fixed; }
-                        g_gfo_checks++;
-                        if (fits) { inl_ret_agent_dsml_open_fixed = (const char *)(NULL); goto inl_end_agent_dsml_open_fixed; }
-                        inl_ret_agent_dsml_open_fixed = (const char *)(on_form[0] ? calls_form + n : invoke_form + n);
-                        inl_end_agent_dsml_open_fixed:;
-                        inl_ret_agent_dsml_open_fixed;
-                    }) : NULL; free(ott);
-                    if (ofx && *ofx) { ds4_tokens oft = {0}; ds4_tokenize_rendered_chat(w->engine, ofx, &oft); if (oft.len > 0) { token = oft.v[0]; g_gfo_repaired++; } ds4_tokens_free(&oft); }
-                }
-                if (gfx0) {
-                    size_t gtl0 = 0; char *gtt0 = ds4_token_text(w->engine, token, &gtl0); const size_t gfl0 = strlen(gfx0), gn0 = gtl0 < gfl0 ? gtl0 : gfl0;
-                    const bool gdev0 = gtt0 && gn0 > 0 && memcmp(gtt0, gfx0, gn0) != 0; g_gf_checks++;
-                    if (gdev0) { g_gf_dev++; if (agent_gforce_mode() == 3) ((void)0); }
-                    free(gtt0);
-                    if (gdev0 && agent_gforce_mode() != 2) {
-                        ds4_tokens gft0 = {0}; ds4_tokenize_rendered_chat(w->engine, gfx0, &gft0);
-                        if (gft0.len > 0) { token = gft0.v[0]; g_gf_repair++; }
-                        ds4_tokens_free(&gft0);
-                    }
-                }
-                if (agent_gfn_on() && agent_gforce_mode() != 2) {
-                    char gtail[256]; const size_t gtl = agent_gfn_tail(&stream, gtail, sizeof gtail);
-                    if (gtl) {
-                        agent_pu_set_allow(stream.parser->raw, stream.parser->raw_len);
-                        size_t ntl = 0; char *ntt = ds4_token_text(w->engine, token, &ntl);
-                        const char *v0; size_t vl0; int cl0;
-                        const int in_name = ntt && (agent_gfn_judge(gtail, gtl, &v0, &vl0, &cl0) ? !cl0 : !!strstr(gtail, " name"));
-                        if (in_name) {
-                            g_gfn_checks++;
-                            { static long gcan = -2; if (gcan == -2) { const char *e = getenv("LLMS_DS4_GFORCE_NAME_CANARY"); gcan = e && *e ? atol(e) : -1; }
-                              if (gcan > 0 && (long)g_gfn_checks == gcan) { const char *cx = (gtl >= 5 && !strcmp(gtail + gtl - 5, " name")) ? "=\"$" : "$"; ds4_tokens ct = {0}; ds4_tokenize_rendered_chat(w->engine, cx, &ct);
-                                  if (ct.len > 0) { ((void)0); token = ct.v[0]; free(ntt); ntl = 0; ntt = ds4_token_text(w->engine, token, &ntl); } ds4_tokens_free(&ct); } }
-                            if (!ntt) { g_gfn_checks--; }
-                            if (ntt && !agent_gfn_token_fits(gtail, gtl, ntt, ntl)) {
-                                int rep = -1;
-                                (void)ds4_session_dsp41_restore_raw(w->session);
-                                ds4_token_score gsc[256]; const int gnk = ds4_session_top_logprobs(w->session, gsc, 256);
-                                for (int i = 0; i < gnk && rep < 0; i++) {
-                                    if (gsc[i].id < 0 || gsc[i].id == token) continue;
-                                    size_t cl = 0; char *ct = ds4_token_text(w->engine, gsc[i].id, &cl);
-                                    if (ct && cl > 0 && agent_gfn_token_fits(gtail, gtl, ct, cl)) {
-                                        char comb[320]; const char *v; size_t vl; int closed;
-                                        if (gtl + cl < sizeof comb) { memcpy(comb, gtail, gtl); memcpy(comb + gtl, ct, cl);
-                                                                      if (agent_gfn_judge(comb, gtl + cl, &v, &vl, &closed)) rep = gsc[i].id; }
-                                    }
-                                    free(ct);
-                                }
-                                if (rep < 0) {
-                                    char fx[64] = {0};
-                                    if (agent_gfn_judge(gtail, gtl, &v0, &vl0, &cl0)) {
-                                        const int kind = strstr(gtail, " invoke") ? 1 : 2;
-                                        const char *const *nm = (kind == 2 && g_pu_allow_n > 0) ? (const char *const *)g_pu_allow : kind == 1 ? g_gfn_tools : g_gfn_params; const size_t nn = (kind == 2 && g_pu_allow_n > 0) ? (size_t)g_pu_allow_n : kind == 1 ? sizeof g_gfn_tools / sizeof g_gfn_tools[0] : sizeof g_gfn_params / sizeof g_gfn_params[0];
-                                        for (size_t i = 0; i < nn; i++) if (strlen(nm[i]) >= vl0 && !memcmp(nm[i], v0, vl0)) { snprintf(fx, sizeof fx, "%s", nm[i] + vl0); break; }
-                                    } else if (gtl >= 5 && !strcmp(gtail + gtl - 5, " name")) snprintf(fx, sizeof fx, "=\"");
-                                    if (fx[0]) { ds4_tokens gnt = {0}; ds4_tokenize_rendered_chat(w->engine, fx, &gnt); if (gnt.len > 0) { rep = gnt.v[0]; g_gfn_fallback++; } ds4_tokens_free(&gnt); }
-                                }
-                                if (rep >= 0) { if (getenv("LLMS_DS4_GFORCE_NAME_CANARY")) ((void)0); token = rep; g_gfn_fixed++; }
-                            }
-                        }
-                        free(ntt);
-                    }
-                }
-            }
-            {
-                static int pu_on = -1, pu_lt = -1, pu_cl = -1; static uint64_t pu_rows, pu_full, pu_fixed, pu_dup;
-                static const char *const pu_schema[][9] = { {"bash", "command", "timeout_sec", "refresh_sec", NULL}, {"bash_status", "job", "pid", "refresh_sec", NULL}, {"bash_stop", "job", "pid", "refresh_sec", NULL},
-                    {"read", "path", "start_line", "max_lines", "whole", "raw", NULL}, {"more", "count", NULL}, {"write", "path", "content", NULL}, {"edit", "path", "old", "new", NULL},
-                    {"search", "query", "path", "mode", "glob", "context", "max_results", "case_sensitive", NULL}, {"list", "path", NULL}, {"google_search", "query", NULL}, {"visit_page", "url", NULL} };
-                if (pu_on < 0) { const char *e = getenv("LLMS_DS4_AGENT_PARAM_UNIQ"); pu_on = (e && *e && *e != '0') ? (!strcmp(e, "canary") ? 2 : 1) : 0;
-                    if (pu_on) { ds4_tokens a_ = {0}, b_ = {0}; ds4_tokenize_rendered_chat(w->engine, "<", &a_); ds4_tokenize_rendered_chat(w->engine, "</", &b_);
-                        pu_lt = a_.len == 1 ? a_.v[0] : -1; pu_cl = b_.len == 1 ? b_.v[0] : -1; ds4_tokens_free(&a_); ds4_tokens_free(&b_);
-                        atexit_b(^{ ((void)0); }); } }
-                if (pu_on && pu_lt >= 0 && pu_cl >= 0 && stream.parser && stream.parser->syntax == AGENT_TOOL_SYNTAX_DSML41 && stream.dsml_active && stream.parser->state == AGENT_DSML_STRUCTURAL && stream.parser->raw) {
-                    static const char PC[] = "</\xef\xbd\x9c" "DSML\xef\xbd\x9c parameter>\n", IV[] = "<\xef\xbd\x9c" "DSML\xef\xbd\x9c invoke name=\"", PN[] = "<\xef\xbd\x9c" "DSML\xef\xbd\x9c parameter name=\"";
-                    const char *raw = stream.parser->raw; const size_t rl = stream.parser->raw_len, pcl = sizeof PC - 1, ivl = sizeof IV - 1, pnl = sizeof PN - 1;
-                    if (rl >= pcl && !memcmp(raw + rl - pcl, PC, pcl)) {
-                        size_t iv = (size_t)-1;
-                        for (size_t i = 0; i + ivl <= rl; i++) if (raw[i] == '<' && !memcmp(raw + i, IV, ivl)) iv = i;
-                        if (iv != (size_t)-1) {
-                            pu_rows++;
-                            const char *tn = raw + iv + ivl; size_t tl = 0; while (iv + ivl + tl < rl && tn[tl] != '"' && tl < 40) tl++;
-                            const char *used[16]; size_t ulen[16]; int nu = 0, dup = 0;
-                            for (size_t i = iv + ivl; i + pnl <= rl; i++) if (raw[i] == '<' && !memcmp(raw + i, PN, pnl)) {
-                                const char *nm = raw + i + pnl; size_t nl = 0; while (i + pnl + nl < rl && nm[nl] != '"' && nl < 40) nl++;
-                                for (int u = 0; u < nu; u++) if (ulen[u] == nl && !memcmp(used[u], nm, nl)) dup = 1;
-                                if (nu < 16) { used[nu] = nm; ulen[nu] = nl; nu++; }
-                            }
-                            if (dup) pu_dup++;
-                            int full = 0;
-                            for (size_t t = 0; t < sizeof pu_schema / sizeof pu_schema[0]; t++) if (strlen(pu_schema[t][0]) == tl && !memcmp(pu_schema[t][0], tn, tl)) {
-                                full = 1;
-                                for (int k = 1; pu_schema[t][k]; k++) { int have = 0; for (int u = 0; u < nu; u++) if (ulen[u] == strlen(pu_schema[t][k]) && !memcmp(used[u], pu_schema[t][k], ulen[u])) have = 1; if (!have) full = 0; }
-                            }
-                            if (pu_on == 2 && nu >= 1) full = 1;
-                            if (full) { pu_full++; if (token == pu_lt) { token = pu_cl; pu_fixed++; } }
-                        }
-                    }
-                }
-            }
-            {
-                static double eb_d = -1.0; static int eb_from = 2, eb_id = -1, eb_armed; static uint64_t eb_arm_n, eb_seen, eb_sw, eb_merged, eb_rng = 0x9E3779B97F4A7C15ull;
-                if (eb_d < 0.0) { const char *e = getenv("LLMS_DS4_AGENT_EDIT_BIAS"); eb_d = (e && *e) ? atof(e) : 0.0; if (!(eb_d > 0.0)) eb_d = 0.0;
-                                  if (e && strchr(e, ':')) eb_from = atoi(strchr(e, ':') + 1);
-                                  if (eb_d > 0.0) { ds4_tokens et_ = {0}; ds4_tokenize_rendered_chat(w->engine, "edit", &et_); eb_id = et_.len == 1 ? et_.v[0] : -1; ds4_tokens_free(&et_);
-                                                    atexit_b(^{ ((void)0); }); } }
-                if (eb_d > 0.0 && eb_id >= 0) {
-                    if (eb_armed) {
-                        eb_armed = 0;
-                        if (tool_round >= eb_from) {
-                            eb_seen++;
-                            if (token != eb_id) {
-                                (void)ds4_session_dsp41_restore_raw(w->session);
-                                ds4_token_score sc_ = {0};
-                                if (ds4_session_token_logprob(w->session, eb_id, &sc_) == 1 && isfinite(sc_.logprob)) {
-                                    const double p_ = exp((double)sc_.logprob), q_ = p_ * exp(eb_d) / (p_ * exp(eb_d) + 1.0 - p_), sw_ = p_ < 1.0 ? (q_ - p_) / (1.0 - p_) : 0.0;
-                                    eb_rng ^= eb_rng << 13; eb_rng ^= eb_rng >> 7; eb_rng ^= eb_rng << 17;
-                                    if ((double)(eb_rng >> 11) * (1.0 / 9007199254740992.0) < sw_) { agent_trace(w, "edit bias: name token %d -> edit (p %.4f -> %.4f)", token, p_, q_); token = eb_id; eb_sw++; }
-                                }
-                            }
-                        }
-                    } else {
-                        char etl_[256]; const size_t etn_ = agent_gfn_tail(&stream, etl_, sizeof etl_);
-                        if (etn_ >= 5 && !memcmp(etl_ + etn_ - 5, " name", 5) && strstr(etl_, " invoke")) {
-                            size_t tl_ = 0; char *tt_ = ds4_token_text(w->engine, token, &tl_);
-                            if (tt_ && tl_ == 2 && tt_[0] == '=' && tt_[1] == '"') { eb_armed = 1; eb_arm_n++; }
-                            else if (tt_ && tl_ > 2 && tt_[0] == '=' && tt_[1] == '"') eb_merged++;
-                            free(tt_);
-                        }
-                    }
-                }
-            }
-
-            {
-                static long agent_think_budget_value = -2; static uint64_t agent_think_budget_n;
-                if (agent_think_budget_value == -2) { const char *e = getenv("LLMS_DS4_AGENT_THINK_BUDGET"); agent_think_budget_value = (e && *e) ? atol(e) : -1;
-                                  if (agent_think_budget_value > 0) { ((void)0);
-                                                  atexit_b(^{ ((void)0); }); } }
-                if (agent_think_budget_value > 0 && stream.in_think && generated >= agent_think_budget_value) { const int te = ds4_token_think_end(w->engine); if (te >= 0 && token != te) { token = te; agent_think_budget_n++; } }
-                {
-                    if ((agent_ac_on() || agent_vc_on() || agent_hc_on()) && stream.in_think && g_ac_armed == 2) { const int te = ds4_token_think_end(w->engine); if (te >= 0 && token != te) { token = te; g_ac_n++; ((void)(ds4_session_pos(w->session))); } g_ac_armed = 0; g_ac_len = 0; g_ac_since = 0; }
-                }
-                {
-                    static int te_n = -1;
-                    if (te_n < 0) { const char *e = getenv("LLMS_DS4_THINK_ESCALATE"); te_n = e && *e ? atoi(e) : 0;
-                                    { const char *c = e ? strchr(e, ':') : NULL; if (c && c[1] == 'b') { g_think_bonus = strtof(c + 2, NULL);
-                                          if (te_n > 0) ((void)0); } }
-                                    if (te_n > 0) { ((void)0);
-                                                    atexit_b(^{ ((void)0); }); } }
-                    if (te_n > 0 && !g_think_esc && !g_agent_escalated && stream.in_think && generated >= te_n) {
-                        g_think_esc_rounds++; agent_trace(w, "think escalate generated=%d", generated);
-                        if (g_think_bonus >= 0.0f) { extern void ds4_gpu_llms_think_bonus(int, float); ds4_gpu_llms_think_bonus(1, g_think_bonus); g_think_esc = 2; }
-                        else { ds4_session_escalate(w->session, 1); g_think_esc = 1; } }
-                    if (g_think_esc) g_think_esc_tokens++; }
-                {
-                    if (g_cx_n < 0) { const char *e = getenv("LLMS_DS4_AGENT_CLOSE_EXACT"); g_cx_n = e && *e ? atoi(e) : 0; if (g_cx_n < 0) g_cx_n = 0;
-                                      if (g_cx_n > 0) { ((void)0);
-                                                        atexit_b(^{ ((void)0); }); } }
-                    if (g_cx_n > 0) {
-                        if (g_cx_until >= 0 && generated >= g_cx_until) { if (!g_agent_escalated && g_think_esc != 1) ds4_session_escalate(w->session, 0); g_cx_until = -1; }
-                        { const int te_ = ds4_token_think_end(w->engine);
-                          if (te_ >= 0 && token == te_ && g_cx_until < 0 && !g_agent_escalated && g_think_esc != 1) { ds4_session_escalate(w->session, 1); g_cx_until = generated + g_cx_n; g_cx_rounds++; agent_trace(w, "close exact generated=%d", generated); } }
-                        if (g_cx_until >= 0) g_cx_tokens++;
-                    }
-                }
-            }
-            int toks[65];
+            int toks[17];
             int ntok = 0;
             const int block_start = ds4_session_pos(w->session);
-            if (g_agent_hint_pend >= 0) {
-                size_t l1 = 0, l2 = 0; char *t1 = ds4_token_text(w->engine, g_agent_hint_pend, &l1), *t2 = ds4_token_text(w->engine, token, &l2); for (size_t q = 0; t1 && q < l1; q++) if (t1[q] == '\n') t1[q] = '~'; for (size_t q = 0; t2 && q < l2; q++) if (t2[q] == '\n') t2[q] = '~';
-                free(t1); free(t2); g_agent_hint_pend = -1;
-            }
-            int llms_hint_now = -1;
-            if (greedy_sampling) { g_agent_hint_seq_n = 0; const int hint = agent_dsml_hint_token(w->engine, &stream, token); if (hint >= 0) { ds4_session_set_draft_hint(w->session, hint); llms_hint_now = hint;
-                                     if (g_agent_hint_seq_n >= 2) ds4_session_set_draft_hint_seq(w->session, g_agent_hint_seq, g_agent_hint_seq_n); } }   
-            ds4_session_set_route_class(w->session, !stream.dsml_active);
             if (ds4_engine_mtp_draft_tokens(w->engine) > 1 &&
                 getenv("DS4_MTP_SPEC_DISABLE") == NULL) {
                 ntok = ds4_session_eval_speculative(
                     w->session, token, max_tokens - generated,
                     ds4_token_eos(w->engine),
-                    greedy_sampling ? 0.0f : agent_eff_temp(cfg), 0,
-                    greedy_sampling ? 1.0f : cfg->gen.top_p,
-                    greedy_sampling ? 0.0f : agent_eff_minp(cfg),
+                    greedy_sampling ? 0.0f : cfg->gen.sampling.temperature, cfg->gen.sampling.top_k,
+                    greedy_sampling ? 1.0f : cfg->gen.sampling.top_p,
+                    greedy_sampling ? 0.0f : cfg->gen.sampling.min_p,
                     &rng, toks, (int)(sizeof(toks) / sizeof(toks[0])),
                     err, sizeof(err));
                 if (ntok < 0) {
@@ -11602,7 +10846,6 @@ static int worker_run_turn(agent_worker *w, const char *user_text) {
                     agent_set_error(w, err);
                     return 1;
                 }
-                spec_mode_valid = true; spec_mode_greedy = greedy_sampling;
             } else {
                 if (ds4_session_eval(w->session, token,
                                      err, sizeof(err)) != 0) {
@@ -11618,15 +10861,9 @@ static int worker_run_turn(agent_worker *w, const char *user_text) {
                 agent_set_error(w, "decode returned no tokens");
                 return 1;
             }
-            if (g_agent_hint_log && llms_hint_now >= 0) {
-                if (ntok >= 2) { size_t l1 = 0; char *t1 = ds4_token_text(w->engine, llms_hint_now, &l1); for (size_t q = 0; t1 && q < l1; q++) if (t1[q] == '\n') t1[q] = '~';
-                                 ((void)0); free(t1); }
-                else g_agent_hint_pend = llms_hint_now;
-            }
 
             bool stop_block = false;
             bool restart_sampling = false;
-            bool lb_stop_now = false;
             for (int ti = 0; ti < ntok && generated < max_tokens; ti++) {
                 token = toks[ti];
                 if (ds4_token_is_stop_for_think_mode(w->engine,
@@ -11665,61 +10902,6 @@ static int worker_run_turn(agent_worker *w, const char *user_text) {
                     break;
                 }
                 free(text);
-                if (ti > 0) {
-                    const int gct = agent_gflt_canary(w->engine, &stream, token); int put = gct;
-                    if (agent_gflt_on() && agent_gflt_hold(&stream)) { g_gflt_holds++; if (agent_gflt_is_slip(w->engine, gct) && agent_gflt_marker(w->engine) >= 0) { put = agent_gflt_marker(w->engine); g_gflt_rep_block++; } else g_gflt_passed++; }
-                    if (put != token) {
-                        if (agent_worker_rewind(w, block_start + ti, err, sizeof(err)) != 0) { agent_dsml_parser_free(&dsml); agent_set_error(w, err); return 1; }
-                        if (worker_finish_generated_token(w, put, &generated, t0, &stream, true, err, sizeof(err)) != 0) { agent_dsml_parser_free(&dsml); agent_set_error(w, err); return 1; }
-                        spec_mode_valid = false; restart_sampling = true; break; } }
-                if (ti > 0) {
-                    static int pu3_on = -1, pu3_lt = -1, pu3_cl = -1; static uint64_t pu3_close, pu3_name;
-                    if (pu3_on < 0) { const char *e = getenv("LLMS_DS4_AGENT_PARAM_UNIQ"); pu3_on = e && *e && *e != '0';
-                        if (pu3_on) { ds4_tokens a_ = {0}, b_ = {0}; ds4_tokenize_rendered_chat(w->engine, "<", &a_); ds4_tokenize_rendered_chat(w->engine, "</", &b_);
-                            pu3_lt = a_.len == 1 ? a_.v[0] : -1; pu3_cl = b_.len == 1 ? b_.v[0] : -1; ds4_tokens_free(&a_); ds4_tokens_free(&b_);
-                            atexit_b(^{ ((void)0); }); } }
-                    if (pu3_on && stream.parser && stream.parser->syntax == AGENT_TOOL_SYNTAX_DSML41 && stream.dsml_active && stream.parser->state == AGENT_DSML_STRUCTURAL && stream.parser->raw) {
-                        static const char PC3[] = "</\xef\xbd\x9c" "DSML\xef\xbd\x9c parameter>\n";
-                        const char *raw3 = stream.parser->raw; const size_t rl3 = stream.parser->raw_len; int put3 = -1;
-                        agent_pu_set_allow(raw3, rl3);
-                        if (g_pu_allow_n == 0 && token == pu3_lt && pu3_cl >= 0 && rl3 >= sizeof PC3 - 1 && !memcmp(raw3 + rl3 - (sizeof PC3 - 1), PC3, sizeof PC3 - 1)) { put3 = pu3_cl; pu3_close++; }
-                        else if (g_pu_allow_n > 0) {
-                            char gt3[256]; const size_t gl3 = agent_gfn_tail(&stream, gt3, sizeof gt3); const char *v3; size_t vl3; int c3;
-                            if (gl3 && agent_gfn_judge(gt3, gl3, &v3, &vl3, &c3) == 2 && !c3) {
-                                size_t tl3 = 0; char *tt3 = ds4_token_text(w->engine, token, &tl3);
-                                if (tt3 && !agent_gfn_token_fits(gt3, gl3, tt3, tl3)) {
-                                    for (int i3 = 0; i3 < g_pu_allow_n && put3 < 0; i3++) if (strlen(g_pu_allow[i3]) > vl3 && !memcmp(g_pu_allow[i3], v3, vl3)) {
-                                        ds4_tokens n3 = {0}; ds4_tokenize_rendered_chat(w->engine, g_pu_allow[i3] + vl3, &n3); if (n3.len > 0) { put3 = n3.v[0]; pu3_name++; } ds4_tokens_free(&n3); }
-                                }
-                                free(tt3);
-                            }
-                        }
-                        g_pu_allow_n = -1;
-                        if (put3 >= 0 && put3 != token) {
-                            if (agent_worker_rewind(w, block_start + ti, err, sizeof(err)) != 0) { agent_dsml_parser_free(&dsml); agent_set_error(w, err); return 1; }
-                            if (worker_finish_generated_token(w, put3, &generated, t0, &stream, true, err, sizeof(err)) != 0) { agent_dsml_parser_free(&dsml); agent_set_error(w, err); return 1; }
-                            spec_mode_valid = false; restart_sampling = true; break; }
-                    }
-                }
-                if (agent_gforce_mode() && ti > 0) {
-                    const char *gfx = agent_dsml_fixed_now(&stream);
-                    if (gfx) {
-                        size_t gtl = 0; char *gtt = ds4_token_text(w->engine, token, &gtl); const size_t gfl = strlen(gfx), gn = gtl < gfl ? gtl : gfl;
-                        const bool gdev = gtt && gn > 0 && memcmp(gtt, gfx, gn) != 0; g_gf_checks++;
-                        if (gdev) { g_gf_dev++; if (agent_gforce_mode() == 3) ((void)0); }
-                        free(gtt);
-                        if (gdev && agent_gforce_mode() != 2) {
-                            ds4_tokens gft = {0}; ds4_tokenize_rendered_chat(w->engine, gfx, &gft);
-                            if (gft.len > 0 && generated + gft.len <= max_tokens) {
-                                if (agent_worker_rewind(w, block_start + ti, err, sizeof(err)) != 0) { ds4_tokens_free(&gft); agent_dsml_parser_free(&dsml); agent_set_error(w, err); return 1; }
-                                for (int gq = 0; gq < gft.len; gq++)
-                                    if (worker_finish_generated_token(w, gft.v[gq], &generated, t0, &stream, true, err, sizeof(err)) != 0) { ds4_tokens_free(&gft); agent_dsml_parser_free(&dsml); agent_set_error(w, err); return 1; }
-                                ds4_tokens_free(&gft); g_gf_repair++; spec_mode_valid = false; restart_sampling = true; break;
-                            }
-                            ds4_tokens_free(&gft);
-                        }
-                    }
-                }
                 if (worker_finish_generated_token(w, token, &generated, t0,
                                                   &stream, false,
                                                   err, sizeof(err)) != 0) {
@@ -11728,25 +10910,8 @@ static int worker_run_turn(agent_worker *w, const char *user_text) {
                     return 1;
                 }
 
-                { extern void ds4_session_dry_feed(int, int); ds4_session_dry_feed(token, stream.in_think ? 1 : 0); }
-                agent_ac_feed(w, token, stream.in_think);
-                agent_vc_feed(w, token, stream.in_think); agent_en_feed(w, token); agent_hc_feed(w, token, stream.in_think); g_rs_tok++;
-                if (agent_rs_tok_n() > 0 && __atomic_load_n(&g_rs_state_mirror, __ATOMIC_SEQ_CST) == 1 && !__atomic_load_n(&g_rs_tok_hit, __ATOMIC_SEQ_CST) && g_rs_tok >= agent_rs_tok_n()) {
-                    __atomic_store_n(&g_rs_tok_hit, 1, __ATOMIC_SEQ_CST); worker_interrupt(w); }      
-                if (agent_loopbreak_mode() > 0 && !lb_fired && lb_feed(token)) {
-                    lb_fired = true; lb_stops++; if (agent_loopbreak_mode() == 1 || agent_loopbreak_mode() == 4) llms_lb_attempt++;
-                    fprintf(stderr, "ds4-agent: loopbreak -- %s: >= %u%% of the last %d 8-grams were already generated in this round (%d tokens in)\n", agent_loopbreak_mode() == 1 ? "the round is stopped" : agent_loopbreak_mode() == 4 ? "the round is stopped and regenerated" : "shadow, nothing changed", (unsigned)(lb_threshold * 100u / LB_WIN), LB_WIN, generated);
-                    agent_trace(w, "loopbreak %s generated=%d", agent_loopbreak_mode() == 1 ? "stop" : agent_loopbreak_mode() == 4 ? "retry" : "shadow", generated);
-                    if (agent_loopbreak_mode() == 1 || agent_loopbreak_mode() == 4) lb_stop_now = true;
-                }
-                {
-                    static int cap = -1; if (cap < 0) { const char *e = getenv("LLMS_DS4_ESCALATE_ROUND"); cap = e && *e ? atoi(e) : 0; if (cap > 0) ((void)0); }
-                    if (cap > 0 && agent_escalate_on() && !g_agent_escalated && !lb_fired && generated > cap) {
-                        lb_fired = true; lb_stop_now = true;
-                        fprintf(stderr, "ds4-agent: escalate round cap -- %d tokens in one round\n", generated);
-                        agent_trace(w, "loopbreak retry generated=%d (escalate round cap)", generated); } }
                 const bool next_greedy =
-                    agent_stream_wants_greedy_sampling(&stream);
+                    !sample_tool_syntax && agent_stream_wants_greedy_sampling(&stream);
                 if (next_greedy != status_greedy_sampling) {
                     worker_set_greedy_sampling(w, next_greedy);
                     status_greedy_sampling = next_greedy;
@@ -11762,9 +10927,6 @@ static int worker_run_turn(agent_worker *w, const char *user_text) {
                            stream.dsml_in_think) {
                     malformed_tool = true;
                     stop_block = true;
-                } else if (lb_stop_now) {
-                    model_stopped = true;
-                    stop_block = true;
                 }
                 if (stop_block) {
                     if (ti + 1 < ntok) {
@@ -11777,23 +10939,7 @@ static int worker_run_turn(agent_worker *w, const char *user_text) {
                 /* Opportunistic drafts already match greedy continuation in
                  * either mode; only exact sampling needs a new distribution. */
                 if (ti + 1 < ntok && ds4_engine_mtp_exact_sampling(w->engine) &&
-                    agent_eff_temp(cfg) > 0.0f && next_greedy != greedy_sampling) {
-                    
-                    const int fk = ({
-                        static int m = -1;
-                        if (m < 0) { const char *e = getenv("LLMS_DS4_AGENT_FLIPKEEP"); m = !e || !*e || *e == '0' ? 0 : !strcmp(e, "shadow") ? 2 : 1;
-                                     if (m) { ((void)0); atexit(llms_flipkeep_report); } }
-                        (int)(m);
-                    });
-                    if (fk && ti == 0 && ntok == 2) {
-                        const uint64_t rs = rng; g_fk_flips++;
-                        const int x = ds4_session_dsp41_sample_row(w->session, block_start, 0, next_greedy ? 0.0f : agent_eff_temp(cfg), 0,
-                                                                   next_greedy ? 1.0f : cfg->gen.top_p, next_greedy ? 0.0f : agent_eff_minp(cfg), &rng);
-                        if (x < 0) { rng = rs; g_fk_invalid++; }
-                        else if (fk == 2) { rng = rs; fk_shadow_x = x; }
-                        else if (x == toks[1]) { g_fk_kept++; greedy_sampling = next_greedy; continue; }
-                        else { rng = rs; g_fk_redraw++; }
-                    }
+                    cfg->gen.sampling.temperature > 0.0f && next_greedy != greedy_sampling) {
                     /* Later tokens were proposed under the old parser mode.
                      * Re-evaluate this boundary token to restore its logits,
                      * then sample the suffix under the new mode. */
@@ -11824,74 +10970,24 @@ static int worker_run_turn(agent_worker *w, const char *user_text) {
             }
         }
 
-        if (g_cx_until >= 0) { if (!g_agent_escalated && g_think_esc != 1) ds4_session_escalate(w->session, 0); g_cx_until = -1; }
-        if (g_think_esc) { think_esc_off(w->session); agent_trace(w, "think escalate end generated=%d", generated); }
         agent_trace(w, "generation finished tool_round=%d generated=%d carried=%d context_limited=%d",
                     tool_round, generated, carried_generation, context_limited);
-        if (!lb_fired && ({
-            static int on = -1;
-            if (on < 0) { const char *e = getenv("LLMS_DS4_AGENT_SYNTAX_RETRY"); on = e && *e && *e != '0';
-                if (on) { static const char selftest_invented_syntax_1[] = "<think>Let me inspect the directory.</think>\n\nLet me look.\n\n<bash (tool>\nls -la\n</bash>\n</invoke>\n</toolcall>";
-                          static const char selftest_invented_syntax_2[] = "<think>x</think>\n\n<\xef\xbd\x9c" "DSML\xef\xbd\x9c calls>\n<\xef\xbd\x9c" "DSML\xef\xbd\x9c invoke name=\"bash\">";
-                          static const char selftest_plain_answer[] = "<think>done</think>\n\nThe fix: `if a < b:` in intervals.py; tests pass.\n";
-                          const int ok = agent_invented_tool_syntax(selftest_invented_syntax_1, sizeof selftest_invented_syntax_1 - 1) == 1 && agent_invented_tool_syntax(selftest_invented_syntax_2, sizeof selftest_invented_syntax_2 - 1) == 0 && agent_invented_tool_syntax(selftest_plain_answer, sizeof selftest_plain_answer - 1) == 0;
-                          ((void)0); if (!ok) on = 0;
-                          else atexit_b(^{ ((void)0); });
-                          if (on && agent_syntax_retry_mode() >= 2) {
-                              static const char selftest_bare_tag_example[] = "<think>no tool result yet</think>\n\nI'll search the test file for function names.\n\n<search>\nquery=def test\npath=test_iniparse.py\ncontext=2\n</search>\n\nLet me see.";
-                              static const char selftest_prose_mention_example[] = "<think>the syntax</think>\n\nThe proper syntax likely uses `<|DSML|";
-                              static const char selftest_html_example[] = "<think>x</think>\n\nThe listing below shows it; read more in the README.\n<p>ok</p>\n";
-                              const int k2 = (agent_invented_tool_syntax(selftest_bare_tag_example, sizeof selftest_bare_tag_example - 1) == 1) + (agent_invented_tool_syntax(selftest_prose_mention_example, sizeof selftest_prose_mention_example - 1) == 1) +
-                                             (agent_invented_tool_syntax(selftest_invented_syntax_2, sizeof selftest_invented_syntax_2 - 1) == 0) + (agent_invented_tool_syntax(selftest_html_example, sizeof selftest_html_example - 1) == 0);
-                          }
-                      } }
-            (int)(on);
-        }) && agent_loopbreak_mode() == 4 && lb_retries < 2 && !worker_should_interrupt(w) && !got_tool &&
-            !(dsml.state == AGENT_DSML_DONE && dsml.calls.len > 0) && !stream.dsml_active && stream.dsml_start_len == 0 && w->transcript.len > assistant_start) {
-            size_t cap = 16384, len = 0; char *txt = malloc(cap);
-            const int t_from = w->transcript.len - assistant_start > 4096 ? w->transcript.len - 4096 : assistant_start;
-            for (int ti = t_from; txt && ti < w->transcript.len; ti++) {
-                size_t tl = 0; char *tt = ds4_token_text(w->engine, w->transcript.v[ti], &tl);
-                if (tt && tl) { if (len + tl + 1 > cap) { cap = (len + tl + 1) * 2; char *nt = realloc(txt, cap); if (!nt) { free(tt); break; } txt = nt; } memcpy(txt + len, tt, tl); len += tl; }
-                free(tt);
-            }
-            if (txt && agent_invented_tool_syntax(txt, len)) { lb_fired = true; g_syntax_retries++; agent_trace(w, "syntax retry: tool markup without a DSML call");
-                                                                fprintf(stderr, "ds4-agent: syntax retry -- the message carried tool markup but no DSML call\n"); }
-            free(txt);
-        }
-        if (!lb_fired && agent_loopbreak_mode() == 4 && lb_retries == 0 && agent_lbforce_n() > 0 && g_lbf_n < (uint64_t)agent_lbforce_n() && !worker_should_interrupt(w)) {
-            lb_fired = true; g_lbf_n++; agent_trace(w, "lb force retry %llu", (unsigned long long)g_lbf_n); }
-        if (lb_fired && agent_escalate_on() && !g_agent_escalated) { g_agent_escalated = 1; g_agent_esc_lb++; ds4_session_escalate(w->session, 1); agent_trace(w, "escalate: exact decode routing for the rest of the task (loop-break / syntax retry)"); }
-        if (lb_fired && agent_loopbreak_mode() == 4 && lb_retries < 2 && !worker_should_interrupt(w)) {
-            lb_retries++;
-            if (cfg->gen.temperature < 0.3f && agent_lbrt_value() >= 0.0f) g_lb_retry_temp = agent_lbrt_value();
-            if (agent_lbm_value() >= 0.0f) { g_lb_retry_minp = agent_lbm_value(); g_lbm_rounds++; }
-            fprintf(stderr, "ds4-agent: loopbreak -- regenerating the assistant message (retry %d of 2)\n", lb_retries);
-            agent_trace(w, "loopbreak regenerate retry=%d", lb_retries);
-            agent_stream_text(&stream, NULL, 0, true); renderer_finish(&renderer); worker_set_greedy_sampling(w, false); agent_dsml_parser_free(&dsml);
-            w->transcript.len = assistant_start;
-            { int restored = 0;
-              if (agent_lbsnap_on() && g_lbs_pos > 0) { char le[160] = {0}; const double t0 = now_sec();
-                  if (ds4_session_load_snapshot(w->session, &g_lbs_snap, le, sizeof le) == 0 && ds4_session_pos(w->session) == g_lbs_pos) {
-                      restored = 1; g_lbs_loads++; ds4_token_score ts1[1];
-                      const int tid = ds4_session_top_logprobs(w->session, ts1, 1) == 1 ? ts1[0].id : -2;
-                      if (tid != g_lbs_top_id || (tid >= 0 && ts1[0].logprob != g_lbs_top_lp)) g_lbs_mism++;
-                      agent_trace(w, "lb snap restored pos=%d top1=%d saved_top1=%d", g_lbs_pos, tid, g_lbs_top_id); }
-                  else { g_lbs_fails++; agent_trace(w, "lb snap restore failed: %s", le); }
-                  g_lbs_load_ms += (now_sec() - t0) * 1000.0; }
-              if (!restored) ds4_session_invalidate(w->session); }
-            continue;
-        }
-        if (!lb_fired) { lb_retries = 0; g_lb_retry_temp = -1.0f; g_lb_retry_minp = -1.0f; }
         bool interrupted = worker_should_interrupt(w);
         const bool partial_tool = stream.dsml_active || stream.dsml_start_len > 0 ||
                                   dsml.state != AGENT_DSML_SEARCH;
         agent_stream_text(&stream, NULL, 0, true);
         renderer_finish(&renderer);
+        /* A context rebuild can resume the same sentence at the next token. */
+        if (fflush(w->chatlog.fp) != 0 || ferror(w->chatlog.fp)) {
+            agent_dsml_parser_free(&dsml);
+            agent_set_error(w, "failed to flush conversation log");
+            return 1;
+        }
         worker_set_greedy_sampling(w, false);
         if (!got_tool && dsml.state == AGENT_DSML_DONE && dsml.calls.len > 0)
             got_tool = true;
         if (interrupted) {
+            chatlog_record(&w->chatlog, "event", "Interrupted", strlen("Interrupted"));
             agent_worker_append_assistant_turn_end(w);
             agent_dsml_parser_free(&dsml);
             agent_publish_system_status(w, "Stopped by user");
@@ -11935,6 +11031,11 @@ static int worker_run_turn(agent_worker *w, const char *user_text) {
             }
             continue;
         }
+        if (!chatlog_finish_line(&w->chatlog)) {
+            agent_dsml_parser_free(&dsml);
+            agent_set_error(w, "failed to finish conversation log entry");
+            return 1;
+        }
         if (stream.dsml_in_think) {
             got_tool = false;
             malformed_tool = true;
@@ -11955,19 +11056,19 @@ static int worker_run_turn(agent_worker *w, const char *user_text) {
                      "incomplete DSML tool call");
         }
 
-        if (got_tool && !malformed_tool && !early_tool_error && dsml.state == AGENT_DSML_DONE) llms_canon_calls(w, assistant_start, &dsml.calls);
         agent_worker_append_assistant_turn_end(w);
 
         if (!got_tool && !malformed_tool && !early_tool_error) {
             agent_dsml_parser_free(&dsml);
-            { static int final_trace = -1;
-              if (final_trace < 0) { const char *e = getenv("LLMS_DS4_AGENT_FINAL_TRACE");
-                  final_trace = e && *e && *e != '0'; }
-              if (final_trace) { agent_trace(w,
-                  "assistant final model_stopped=%d generated=%d max_tokens=%d carried=%d loopbreak=%d in_think=%d",
-                  (int)model_stopped, generated, max_tokens, carried_generation,
-                  (int)lb_fired, (int)stream.in_think);
-                  agent_trace_tokens(w, "final_assistant", &w->transcript, assistant_start); } }
+            if (!model_stopped && generated > 0 &&
+                carried_generation + generated == cfg->gen.n_predict) {
+                char msg[128];
+                snprintf(msg, sizeof(msg),
+                         "Generation stopped at --tokens %d before the assistant finished.",
+                         cfg->gen.n_predict);
+                if (cfg->non_interactive) fprintf(stderr, "ds4-agent: %s\n", msg);
+                else agent_publish_system_status(w, msg);
+            }
             agent_set_status(w, AGENT_WORKER_IDLE);
             return 0;
         }
@@ -11975,6 +11076,8 @@ static int worker_run_turn(agent_worker *w, const char *user_text) {
         agent_tool_observation observation;
         agent_tool_observation_init(&observation);
         if (early_tool_error) {
+            const char *event = "Edit rejected before execution";
+            chatlog_record(&w->chatlog, "event", event, strlen(event));
             agent_tool_observation_puts(&observation, "Tool error: ");
             agent_tool_observation_puts(
                 &observation, stream.tool_preflight_error_msg[0] ?
@@ -11982,6 +11085,8 @@ static int worker_run_turn(agent_worker *w, const char *user_text) {
                 "edit old selector failed before new was generated");
             agent_tool_observation_puts(&observation, "\n");
         } else if (malformed_tool) {
+            const char *event = "Malformed tool call, skipped";
+            chatlog_record(&w->chatlog, "event", event, strlen(event));
             agent_tool_observation_puts(
                 &observation,
                 tool_syntax == AGENT_TOOL_SYNTAX_QWEN ? "Tool error: invalid Qwen tool call: " :
@@ -12051,7 +11156,6 @@ static int worker_run_turn(agent_worker *w, const char *user_text) {
             goto observation_error;
         agent_tool_observation_free(&observation);
         agent_dsml_parser_free(&dsml);
-        if (g_h1_done) { ((void)0); agent_trace(w, "llms H1: the harness test run exited 0 after the edit; the session ends here"); g_h1_done = 0; g_h1_cmd[0] = 0; agent_set_status(w, AGENT_WORKER_IDLE); return 0; }
         carried_generation = 0;
 
         char *queued_user = worker_request_queued_user_drain(w);
@@ -12122,12 +11226,13 @@ static int worker_run_raw_prompt(agent_worker *w, const char *user_text) {
     ds4_tokens_free(&w->transcript);
     ds4_tokens_copy(&w->transcript, &prompt);
 
+    ds4_session_begin_sampling(w->session, cfg->gen.sampling.presence_penalty);
     int max_tokens = cfg->gen.n_predict;
     int room = ds4_session_ctx(w->session) - ds4_session_pos(w->session);
     if (room <= 1) max_tokens = 0;
     else if (max_tokens > room - 1) max_tokens = room - 1;
 
-    uint64_t rng = cfg->gen.seed ? cfg->gen.seed + llms_restart_salt * 0x9E3779B97F4A7C15ull :
+    uint64_t rng = cfg->gen.seed ? cfg->gen.seed :
         ((uint64_t)time(NULL) ^ ((uint64_t)getpid() << 32) ^ (uint64_t)clock());
     int generated = 0;
     double t0 = now_sec();
@@ -12137,28 +11242,28 @@ static int worker_run_raw_prompt(agent_worker *w, const char *user_text) {
     w->status.prefill_tps = 0.0;
     w->status.generated = 0;
     w->status.gen_tps = 0.0;
-    w->status.greedy_sampling = cfg->gen.temperature <= 0.0f;
+    w->status.greedy_sampling = cfg->gen.sampling.temperature <= 0.0f;
     agent_wake_locked(w);
     pthread_mutex_unlock(&w->mu);
 
     while (generated < max_tokens && !worker_should_interrupt(w)) {
         int token = ds4_session_sample(w->session,
-                                       cfg->gen.temperature,
-                                       0,
-                                       cfg->gen.top_p,
-                                       cfg->gen.min_p,
+                                       cfg->gen.sampling.temperature,
+                                       cfg->gen.sampling.top_k,
+                                       cfg->gen.sampling.top_p,
+                                       cfg->gen.sampling.min_p,
                                        &rng);
         if (ds4_token_is_stop(w->engine, token)) break;
 
-        int toks[65];
+        int toks[17];
         int ntok = 0;
         const int block_start = ds4_session_pos(w->session);
         if (ds4_engine_mtp_draft_tokens(w->engine) > 1 &&
             getenv("DS4_MTP_SPEC_DISABLE") == NULL) {
             ntok = ds4_session_eval_speculative(
                 w->session, token, max_tokens - generated,
-                ds4_token_eos(w->engine), cfg->gen.temperature, 0,
-                cfg->gen.top_p, cfg->gen.min_p, &rng,
+                ds4_token_eos(w->engine), cfg->gen.sampling.temperature, cfg->gen.sampling.top_k,
+                cfg->gen.sampling.top_p, cfg->gen.sampling.min_p, &rng,
                 toks, (int)(sizeof(toks) / sizeof(toks[0])),
                 err, sizeof(err));
             if (ntok < 0) {
@@ -12192,6 +11297,7 @@ static int worker_run_raw_prompt(agent_worker *w, const char *user_text) {
             size_t text_len = 0;
             char *text = ds4_token_text(w->engine, token, &text_len);
             agent_trace_token(w, token, text, text_len, generated + 1);
+            ds4_session_note_output(w->session, token);
             ds4_tokens_push(&w->transcript, token);
             agent_publish(w, text, text_len);
             free(text);
@@ -12297,6 +11403,7 @@ static void worker_apply_requested_think(agent_worker *w) {
     ds4_tokens_free(&next);
     pthread_mutex_lock(&w->mu);
     w->cfg->gen.think_mode = mode;
+    agent_apply_model_sampling_defaults(w->engine, &w->cfg->gen);
     w->session_dirty |= changed;
     w->status.ctx_used = w->transcript.len;
     agent_wake_locked(w);
@@ -12389,61 +11496,8 @@ static void worker_run_deferred_compact(agent_worker *w) {
 
 /* Worker thread entry point.  The UI thread submits plain user text; this
  * thread owns all DS4 session mutation, tool execution, and compaction. */
-static void llms_compact_test(agent_worker *w) {
-    const char *list = getenv("LLMS_DS4_AGENT_COMPACT_TEST"); if (!list || !*list) return;
-    const char *arms = getenv("LLMS_DS4_AGENT_COMPACT_TEST_ARMS"); if (!arms || !*arms) arms = "S";
-    { const char *o = getenv("LLMS_DS4_AGENT_COMPACT_TEST_OUT"); if (o && *o) cg_test_out = o; }
-    cg_init(); cg_test = 1;
-    FILE *lf = fopen(list, "r"); if (!lf) { ((void)0); exit(2); }
-    static char line[PATH_MAX], reason[256];
-    while (fgets(line, sizeof line, lf)) {
-        line[strcspn(line, "\r\n")] = 0; if (!line[0]) continue;
-        FILE *f = fopen(line, "r"); if (!f) { ((void)0); continue; }
-        if (!fgets(reason, sizeof reason, f)) { fclose(f); continue; }
-        reason[strcspn(reason, "\r\n")] = 0;
-        ds4_tokens T = {0}; int id; while (fscanf(f, "%d", &id) == 1) ds4_tokens_push(&T, id);
-        fclose(f);
-        const char *base = strrchr(line, '/'); base = base ? base + 1 : line; cg_test_case = base;
-        ds4_tokens_free(&w->transcript); w->transcript = T;
-        char err[256] = {0}; const double t0 = now_sec();
-        const int rc = ds4_session_sync(w->session, &w->transcript, err, sizeof err);
-        ((void)(base), (void)(T.len), (void)(now_sec() - t0), (void)(rc), (void)(err)); fflush(stderr);
-        if (rc != 0) { ds4_session_invalidate(w->session); continue; }
-        ds4_session_snapshot snap = {0};
-        if (ds4_session_save_snapshot(w->session, &snap, err, sizeof err) != 0) { ((void)0); continue; }
-        for (const char *a = arms; *a; a++) {
-            if (ds4_session_load_snapshot(w->session, &snap, err, sizeof err) != 0) { ((void)0); break; }
-            cg_test_arm = *a; cg_test_exact = *a == 'X' ? 2 : *a == 'C' ? 1 : 0;
-            char e2[160] = {0};
-            if (!agent_worker_compact_transcript(w, reason, NULL, e2, sizeof e2)) { ((void)0); fflush(stderr); }
-        }
-        ds4_session_snapshot_free(&snap);
-    }
-    fclose(lf);
-    ((void)0); fflush(stderr);
-    exit(0);
-}
-
 static void *worker_main(void *arg) {
     agent_worker *w = arg;
-
-    {
-        const char *e = getenv("LLMS_DS4_WORKER_RT"); const int m = e && *e && *e != '0' ? atoi(e) : 0;
-#ifdef __APPLE__
-        if (m >= 1) {
-            const int qr = pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0); int kr = -1;
-            if (m >= 2) {
-                mach_timebase_info_data_t tb; mach_timebase_info(&tb);
-                const double per_ms = 1e6 * (double)tb.denom / (double)tb.numer;
-                thread_time_constraint_policy_data_t pol = { .period = 0, .computation = (uint32_t)(5.0 * per_ms), .constraint = (uint32_t)(20.0 * per_ms), .preemptible = 1 };
-                kr = (int)thread_policy_set(mach_thread_self(), THREAD_TIME_CONSTRAINT_POLICY, (thread_policy_t)&pol, THREAD_TIME_CONSTRAINT_POLICY_COUNT);
-            }
-        }
-#else
-        (void)m;
-#endif
-    }
-    ds4_gpu_llms_startup_mark("agent: worker start");
     agent_trace(w, "agent worker start ctx=%d backend=%s model=%s trace=%s",
                 agent_worker_effective_ctx_size(w),
                 ds4_backend_name(w->cfg->engine.backend),
@@ -12460,7 +11514,6 @@ static void *worker_main(void *arg) {
         agent_trace(w, "raw one-shot prompt mode: skipping agent system prompt");
     else
         agent_trace_tokens(w, "initial_system_prompt", &w->transcript, 0);
-    llms_compact_test(w);
     pthread_mutex_lock(&w->mu);
     w->initialized = true;
     agent_wake_locked(w);
@@ -12591,7 +11644,6 @@ static int worker_status_power_locked(agent_worker *w) {
 static void worker_interrupt(agent_worker *w) {
     pthread_mutex_lock(&w->mu);
     w->interrupt = true;
-    pthread_cond_broadcast(&w->bash_cv);
     if (w->cfg &&
         w->cfg->engine.distributed.role == DS4_DISTRIBUTED_COORDINATOR &&
         (w->status.state == AGENT_WORKER_PREFILL ||
@@ -12611,7 +11663,6 @@ static void worker_stop(agent_worker *w) {
     pthread_mutex_lock(&w->mu);
     w->stop = true;
     pthread_cond_signal(&w->cond);
-    pthread_cond_broadcast(&w->bash_cv);
     pthread_mutex_unlock(&w->mu);
 }
 
@@ -13985,7 +13036,6 @@ static int agent_worker_init(agent_worker *w, ds4_engine *engine, agent_config *
     w->wake_fd[1] = -1;
     pthread_mutex_init(&w->mu, NULL);
     pthread_cond_init(&w->cond, NULL);
-    pthread_cond_init(&w->bash_cv, NULL);
     w->status.state = AGENT_WORKER_IDLE;
     if (pipe(w->wake_fd) != 0) return -1;
     int old_flags;
@@ -14012,7 +13062,7 @@ static int agent_worker_init(agent_worker *w, ds4_engine *engine, agent_config *
         .cancel_privdata = w,
     };
     w->web = ds4_web_create(&web_cfg);
-    w->sysprompt_path = ds4_kvstore_path_join(w->cache_dir, llms_sysprompt_exact() ? "sysprompt.exact.kv" : "sysprompt.kv");
+    w->sysprompt_path = ds4_kvstore_path_join(w->cache_dir, "sysprompt.kv");
     if (cfg->gen.trace_path && cfg->gen.trace_path[0]) {
         w->trace = fopen(cfg->gen.trace_path, "ab");
         if (!w->trace) {
@@ -14020,18 +13070,8 @@ static int agent_worker_init(agent_worker *w, ds4_engine *engine, agent_config *
                     cfg->gen.trace_path, strerror(errno));
             return -1;
         }
-        { const char *gd = getenv("LLMS_DS4_GUARDS"); if (gd && *gd && *gd != '0') {
-              agent_trace_time(w->trace);
-              fputs(" llms trace format: every per-token line has one shape -- the lines right after a batch header (its label, start, len) are that batch's PROMPT tokens (len - start of them); the lines between a round's prefill-sync-done and its generation-finished are GENERATED tokens\n", w->trace); fflush(w->trace); } }
     }
-    {
-        const char *ws = getenv("LLMS_DS4_WORKER_STACK_MB"); const long mb = ws && *ws ? atol(ws) : 0;
-        pthread_attr_t wat; const int use = mb > 0 && pthread_attr_init(&wat) == 0 && pthread_attr_setstacksize(&wat, (size_t)mb << 20) == 0;
-        if (use) ((void)0);
-        const int prc = pthread_create(&w->thread, use ? &wat : NULL, worker_main, w);
-        if (use) pthread_attr_destroy(&wat);
-        if (prc != 0) return -1;
-    }
+    if (pthread_create(&w->thread, NULL, worker_main, w) != 0) return -1;
     return 0;
 }
 
@@ -14045,6 +13085,7 @@ static void agent_worker_free(agent_worker *w) {
     ds4_session_free(w->session);
     ds4_tokens_free(&w->transcript);
     agent_worker_images_clear(w);
+    chatlog_close(&w->chatlog);
     free(w->cache_dir);
     free(w->sysprompt_path);
     free(w->session_title);
@@ -14206,57 +13247,6 @@ static int agent_read_stdin_available(agent_input_buf *in, bool *eof) {
  * stdin protocol: announce readiness on stderr, collect bytes until stdin has
  * been quiet for 200 ms, submit that buffer as one prompt, and keep reading so
  * later input can be queued while the model is still working. */
-static struct { double tau, t0; char *prompt; int state; unsigned fired; int inited; int note, noedit; } llms_rs;   
-static void llms_rs_init(void) {
-    if (llms_rs.inited) return; llms_rs.inited = 1;
-    const char *e = getenv("LLMS_DS4_AGENT_RESTART_S"); llms_rs.tau = e && *e ? atof(e) : 0.0;
-    const char *fi = getenv("LLMS_DS4_FORCE_IDS"), *tr = getenv("LLMS_DS4_TOOL_REPLAY");
-    if (llms_rs.tau > 0.0 && ((fi && *fi) || (tr && *tr))) { ((void)0); llms_rs.tau = 0.0; }
-    if (llms_rs.tau > 0.0) ((void)0);
-
-
-
-    { const char *n = getenv("LLMS_DS4_AGENT_RESTART_NOTE"), *d = getenv("LLMS_DS4_AGENT_RESTART_NOEDIT"); llms_rs.note = n && *n && *n != '0'; llms_rs.noedit = d && *d && *d != '0';
-      if (llms_rs.tau > 0.0 && (llms_rs.note || llms_rs.noedit)) ((void)0); }
-}
-static bool llms_rs_submit(agent_worker *w, const char *prompt) {
-    g_rs_tok = 0; __atomic_store_n(&g_rs_tok_hit, 0, __ATOMIC_SEQ_CST); __atomic_store_n(&g_rs_state_mirror, llms_rs.tau > 0.0 ? 1 : 0, __ATOMIC_SEQ_CST);
-    if (!worker_submit(w, prompt)) { __atomic_store_n(&g_rs_state_mirror, 0, __ATOMIC_SEQ_CST); return false; }
-    if (llms_rs.tau > 0.0) { free(llms_rs.prompt); llms_rs.prompt = xstrdup(prompt); llms_rs.t0 = now_sec(); llms_rs.state = 1; llms_restart_salt = 0; llms_rs_edited = 0; }
-    llms_lb_attempt = 0; g_vc_attempt++; g_en_t0 = now_sec(); g_en_fired = 0; g_en_edited = 0; g_en_tok = 0; g_en_hyp_tok = -1; g_en_wl = 0; g_en_win[0] = 0; if (agent_en_on() || agent_en_hyp_on() || agent_rnc_on()) agent_en_snapshot();      
-    return true;
-}
-static bool llms_rs_tick(agent_worker *w, bool idle, size_t queued) {
-    {
-        static int lbn = -1, lbdone = 0; if (lbn < 0) { const char *e = getenv("LLMS_DS4_AGENT_LB_RESTART"); lbn = e && *e ? atoi(e) : 0; if (lbn > 0) ((void)0); }
-        if (lbn > 0 && !lbdone && llms_rs.prompt && llms_rs.state != 2 && !idle && llms_lb_attempt >= lbn) {
-            lbdone = 1; ((void)0); worker_interrupt(w); llms_rs.state = 2; }
-    }
-    if (llms_rs.state == 1 && llms_rs.noedit && llms_rs_edited) { llms_rs.state = 0; ((void)0); }
-    if (llms_rs.state == 1 && !idle && g_vc_restart_req) {
-        g_vc_restart_req = 0; ((void)(now_sec() - llms_rs.t0)); worker_interrupt(w); llms_rs.state = 2; }
-    if (llms_rs.state != 1) g_vc_restart_req = 0;
-    __atomic_store_n(&g_rs_state_mirror, llms_rs.state, __ATOMIC_SEQ_CST);
-    if (agent_rs_tok_n() > 0) {
-        if (llms_rs.state == 1 && __atomic_load_n(&g_rs_tok_hit, __ATOMIC_SEQ_CST)) { g_rs_tok_fires++; ((void)0);
-            ((void)(now_sec() - llms_rs.t0)); llms_rs.state = 2; __atomic_store_n(&g_rs_state_mirror, 2, __ATOMIC_SEQ_CST); }
-    } else if (llms_rs.state == 1 && !idle && now_sec() - llms_rs.t0 >= llms_rs.tau) {
-        ((void)(now_sec() - llms_rs.t0)); worker_interrupt(w); llms_rs.state = 2; }
-    if (llms_rs.state != 2 || !idle || queued) return false;
-    char rerr[160] = {0}; llms_rs.state = 0;
-    if (!agent_worker_reset_to_sysprompt(w, rerr, sizeof rerr)) { ((void)0); return false; }
-    llms_restart_salt = 1;
-    char *rp = llms_rs.prompt; char *noted = NULL;
-    int rnc_keep = 1; if (llms_rs.note && agent_rnc_on()) { rnc_keep = agent_en_changed(); if (rnc_keep) g_rnc_kept++; else g_rnc_dropped++; ((void)0); }
-    if (llms_rs.note && rnc_keep) { const char *nt = "\n\n(Note: an earlier attempt at this request was interrupted and restarted. It may already have changed files in this directory. Check the current state before you change anything.)";
-                        noted = xmalloc(strlen(rp) + strlen(nt) + 1); strcpy(noted, rp); strcat(noted, nt); rp = noted; }
-    if (!worker_submit(w, rp)) { free(noted); ((void)0); return false; }
-    free(noted);
-    llms_lb_attempt = 0; g_vc_attempt++; g_en_t0 = now_sec(); g_en_fired = 0; g_en_edited = 0; g_en_tok = 0; g_en_hyp_tok = -1; g_en_wl = 0; g_en_win[0] = 0; if (agent_en_on() || agent_en_hyp_on() || agent_rnc_on()) agent_en_snapshot();      
-    llms_rs.fired++; ((void)0); return true;
-}
-static bool llms_rs_pending(void) { return llms_rs.state == 2 || (llms_rs.state == 1 && __atomic_load_n(&g_rs_tok_hit, __ATOMIC_SEQ_CST)); }
-static int llms_rs_timeout_ms(void) { if (llms_rs.state != 1) return -1; const double rem = llms_rs.t0 + llms_rs.tau - now_sec(); return rem <= 0.0 ? 0 : (int)(rem * 1000.0) + 1; }
 static int run_agent_non_interactive(ds4_engine *engine, agent_config *cfg) {
     agent_worker worker;
     if (agent_worker_init(&worker, engine, cfg) != 0) return 1;
@@ -14271,13 +13261,6 @@ static int run_agent_non_interactive(ds4_engine *engine, agent_config *cfg) {
     agent_prompt_queue queue = {0};
     double quiet_deadline = 0.0;
     int rc = 0;
-    double llms_deadline = 0.0;
-    { const char *e = getenv("LLMS_DS4_AGENT_DEADLINE_S"); const double dt = e && *e ? atof(e) : 0.0;
-      if (dt > 0.0) { llms_deadline = now_sec() + dt; ((void)0); } }
-    int llms_term_on = 0;
-    { const char *e = getenv("LLMS_DS4_AGENT_TERM_CLEAN"); if (e && *e && *e != '0') { struct sigaction ta; memset(&ta, 0, sizeof ta); sigemptyset(&ta.sa_mask); ta.sa_handler = agent_term_handler;
-        if (sigaction(SIGTERM, &ta, NULL) == 0) { llms_term_on = 1; ((void)0); } } }
-    llms_rs_init();
 
     if (!one_shot) {
         if (set_nonblock(STDIN_FILENO, true, &old_stdin_flags) != 0) {
@@ -14293,13 +13276,14 @@ static int run_agent_non_interactive(ds4_engine *engine, agent_config *cfg) {
         bool idle = worker_is_idle(&worker);
 
         if (one_shot && !one_shot_submitted && initialized) {
-            if (llms_rs_submit(&worker, cfg->gen.prompt)) one_shot_submitted = true;
+            if (worker_submit(&worker, cfg->gen.prompt))
+                one_shot_submitted = true;
             idle = false;
         }
 
         if (!one_shot && queue.len && idle) {
             char *queued = agent_prompt_queue_take_all(&queue);
-            if (llms_rs_submit(&worker, queued)) {
+            if (worker_submit(&worker, queued)) {
                 idle = false;
             } else {
                 agent_prompt_queue_push_front(&queue, queued);
@@ -14308,7 +13292,6 @@ static int run_agent_non_interactive(ds4_engine *engine, agent_config *cfg) {
             free(queued);
         }
 
-        if (llms_rs_tick(&worker, idle, queue.len)) idle = false;
         if (!one_shot && initialized && idle && !queue.len &&
             input.len == 0 && !stdin_eof && !waiting_announced)
         {
@@ -14322,14 +13305,6 @@ static int run_agent_non_interactive(ds4_engine *engine, agent_config *cfg) {
             timeout_ms = rem <= 0.0 ? 0 : (int)(rem * 1000.0) + 1;
         }
 
-        if (llms_term_on && agent_term) { ((void)0); worker_interrupt(&worker); worker_stop(&worker); rc = 3; break; }
-        if (llms_deadline > 0.0) {
-            const double rem = llms_deadline - now_sec();
-            if (rem <= 0.0) { ((void)0); worker_interrupt(&worker); worker_stop(&worker); rc = 3; break; }
-            const int dms = (int)(rem * 1000.0) + 1; if (timeout_ms < 0 || dms < timeout_ms) timeout_ms = dms;
-        }
-        { const int dms = llms_rs_timeout_ms(); if (dms >= 0 && (timeout_ms < 0 || dms < timeout_ms)) timeout_ms = dms; }
-        if (llms_term_on && (timeout_ms < 0 || timeout_ms > 200)) timeout_ms = 200;
         struct pollfd pfd[2];
         int nfds = 0;
         int wake_idx = nfds;
@@ -14386,28 +13361,8 @@ static int run_agent_non_interactive(ds4_engine *engine, agent_config *cfg) {
             (stdin_eof || now_sec() >= quiet_deadline))
         {
             char *prompt = agent_input_buf_take(&input);
-            {
-                static int agent_stdin_new_state = -1; if (agent_stdin_new_state < 0) { const char *ev = getenv("LLMS_DS4_AGENT_STDIN_NEW"); agent_stdin_new_state = ev && *ev && *ev != '0'; }
-                if (agent_stdin_new_state && prompt) {
-                    const char *p = prompt; while (*p == ' ' || *p == '\n' || *p == '\r' || *p == '\t') p++;
-                    size_t n = strlen(p); while (n && (p[n - 1] == '\n' || p[n - 1] == ' ' || p[n - 1] == '\r' || p[n - 1] == '\t')) n--;
-                    if (n == 4 && !strncmp(p, "/new", 4)) {
-                        char rerr[160] = {0}; const bool ok = worker_is_idle(&worker) && queue.len == 0 && agent_worker_reset_to_sysprompt(&worker, rerr, sizeof rerr);
-                        if (ok && g_agent_escalated) { g_agent_escalated = 0; ds4_session_escalate(worker.session, 0); }
-                        if (ok) { g_h1_done = 0; g_h1_cmd[0] = 0; }
-                        if (ok && g_think_esc) think_esc_off(worker.session);
-                        {
-                            static int fp_state = -1; static unsigned fp_n; if (fp_state < 0) { const char *fe = getenv("LLMS_DS4_FOOTPRINT"); fp_state = fe && *fe && *fe != '0'; }
-                            if (fp_state) { task_vm_info_data_t vi; mach_msg_type_number_t vc = TASK_VM_INFO_COUNT;
-                                if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&vi, &vc) == KERN_SUCCESS)
-                                    ((void)(++fp_n), (void)((double)vi.phys_footprint / 1073741824.0), (void)((double)vi.resident_size / 1073741824.0)); } }
-                        agent_noninteractive_marker(ok ? "+DWARFSTAR_NEW" : "+DWARFSTAR_NEW_FAILED"); if (!ok && rerr[0]) fprintf(stderr, "ds4-agent: stdin /new failed: %s\n", rerr);
-                        free(prompt); waiting_announced = false; continue;
-                    }
-                }
-            }
             if (worker_is_idle(&worker) && queue.len == 0) {
-                if (!llms_rs_submit(&worker, prompt)) {
+                if (!worker_submit(&worker, prompt)) {
                     agent_prompt_queue_push(&queue, prompt);
                     agent_noninteractive_marker("+DWARFSTAR_QUEUED");
                 }
@@ -14419,9 +13374,9 @@ static int run_agent_non_interactive(ds4_engine *engine, agent_config *cfg) {
             waiting_announced = false;
         }
 
-        if (one_shot && one_shot_submitted && !llms_rs_pending() && worker_is_idle(&worker)) break;   
+        if (one_shot && one_shot_submitted && worker_is_idle(&worker)) break;
         if (!one_shot && stdin_eof && input.len == 0 &&
-            queue.len == 0 && worker_is_idle(&worker) && !llms_rs_pending())
+            queue.len == 0 && worker_is_idle(&worker))
             break;
     }
 
@@ -14924,19 +13879,6 @@ static int run_agent(ds4_engine *engine, agent_config *cfg) {
 #ifndef DS4_AGENT_TEST_NO_MAIN
 int main(int argc, char **argv) {
     agent_config cfg = parse_options(argc, argv);
-    {
-        const char *fe = getenv("LLMS_DS4_FOOTPRINT");
-        if (fe && *fe && *fe != '0') { task_vm_info_data_t vi; mach_msg_type_number_t vc = TASK_VM_INFO_COUNT;
-            if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&vi, &vc) == KERN_SUCCESS)
-                ((void)0); }
-    }
-    {
-        const char *e = getenv("LLMS_DS4_AGENT_THINK_LEVEL");
-        if (!llms_think_arg_seen && e && *e) {
-            if (ds4_think_mode_parse_level(e, &cfg.gen.think_mode)) ((void)0);
-            else ((void)0);
-        }
-    }
     if (cfg.chdir_path) {
         struct stat st;
         if (stat(cfg.chdir_path, &st) != 0) {
@@ -14971,7 +13913,7 @@ int main(int argc, char **argv) {
         }
         if (skip_cuda) {
             cfg.engine.backend = DS4_BACKEND_CPU;
-            if ((llms_adopted_engine_defaults(&cfg.engine), ds4_engine_open(&engine, &cfg.engine)) != 0) return 1;
+            if (ds4_engine_open(&engine, &cfg.engine) != 0) return 1;
         } else {
             const bool was_auto =
                 (cfg.gpu_vram_arg && !strcmp(cfg.gpu_vram_arg, "auto")) ||
@@ -14986,7 +13928,7 @@ int main(int argc, char **argv) {
             if (ds4_engine_create_with_gpu_config(
                     &engine, &cfg.engine, &gpu_cfg) != 0) return 1;
         }
-    } else if ((llms_adopted_engine_defaults(&cfg.engine), ds4_engine_open(&engine, &cfg.engine)) != 0) {
+    } else if (ds4_engine_open(&engine, &cfg.engine) != 0) {
         return 1;
     }
     if (ds4_think_mode_level(cfg.gen.think_mode) >= 0 && !ds4_engine_is_deepseek41(engine)) {
@@ -15022,11 +13964,6 @@ int main(int argc, char **argv) {
         }
     }
     agent_apply_model_sampling_defaults(engine, &cfg.gen);
-
-    {
-        const char *e = getenv("LLMS_DS4_AGENT_MIN_P");
-        if (!cfg.gen.min_p_set && e && *e) { cfg.gen.min_p = strtof(e, NULL); ((void)0); }
-    }
 
     /* Model paths and Metal kernel sources are resolved from the launch
      * directory. Tools should run in --chdir, so change directory only after

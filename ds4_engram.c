@@ -129,10 +129,10 @@ void ds4_engram_table_close(ds4_engram_table *t) {
     *t = (ds4_engram_table){.fd = -1};
 }
 
-static bool read_row(int fd, uint64_t offset, uint8_t *row, size_t bytes) {
+static bool read_row(int fd, uint64_t offset, uint8_t row[DS4_ENGRAM_ROW_BYTES]) {
     size_t done = 0;
-    while (done < bytes) {
-        ssize_t n = pread(fd, row + done, bytes - done,
+    while (done < DS4_ENGRAM_ROW_BYTES) {
+        ssize_t n = pread(fd, row + done, DS4_ENGRAM_ROW_BYTES - done,
                           (off_t)(offset + done));
         if (n < 0 && errno == EINTR) continue;
         if (n <= 0) {
@@ -172,54 +172,6 @@ static void init_engram_bf16(void) {
     }
 }
 
-enum { ENGRAM_IQ4_ROW = 144 };
-static const int8_t engram_iq4_values[16] = {-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113};
-static void engram_decode_iq4(const uint8_t *raw, float *out) {
-    for (int b = 0; b < 8; b++) {
-        uint16_t dh; memcpy(&dh, raw + 18 * b, 2); const float d = ({
-            uint16_t h = dh;
-            uint32_t sign = (uint32_t)(h & 0x8000u) << 16, e = (h >> 10) & 31u, m = h & 0x3ffu, bits;
-            if (e == 0) {
-                if (m == 0) bits = sign;
-                else { e = 113u; while (!(m & 0x400u)) { m <<= 1; e--; } bits = sign | (e << 23) | ((m & 0x3ffu) << 13); }
-            } else if (e == 31u) bits = sign | 0x7f800000u | (m << 13);
-            else bits = sign | ((e + 112u) << 23) | (m << 13);
-            float f; memcpy(&f, &bits, sizeof f);
-            (float)(f);
-        }); const uint8_t *qs = raw + 18 * b + 2;
-        for (int j = 0; j < 16; j++) {
-            const uint8_t q = qs[j];
-            const float v[2] = { d * (float)engram_iq4_values[q & 15u], d * (float)engram_iq4_values[q >> 4] };
-            for (int k = 0; k < 2; k++) {
-                uint32_t bits; memcpy(&bits, &v[k], sizeof bits); bits = (bits + 0x7fffu + ((bits >> 16) & 1u)) & 0xffff0000u;
-                memcpy(out + 32 * b + j + 16 * k, &bits, sizeof bits);
-            }
-        }
-    }
-}
-bool ds4_engram_table_open_iq4(ds4_engram_table *t, const char *path, uint64_t gguf_offset, uint32_t rows) {
-    if (!t || !path) return false;
-    *t = (ds4_engram_table){.fd = -1};
-    const int fd = open(path, O_RDONLY | O_CLOEXEC);
-    if (fd < 0) return false;
-    uint8_t h[80]; struct stat st;
-    if (pread(fd, h, sizeof h, 0) != (ssize_t)sizeof h || fstat(fd, &st) != 0 || memcmp(h, "EIQ4", 4) != 0) goto fail;
-    uint32_t ver, nt, rb; memcpy(&ver, h + 4, 4); memcpy(&nt, h + 8, 4); memcpy(&rb, h + 12, 4);
-    if (ver != 1u || nt != 2u || rb != (uint32_t)ENGRAM_IQ4_ROW) goto fail;
-    for (unsigned k = 0; k < 2u; k++) {
-        uint64_t off, n, data; memcpy(&off, h + 16 + 32 * k, 8); memcpy(&n, h + 24 + 32 * k, 8); memcpy(&data, h + 32 + 32 * k, 8);
-        if (off != gguf_offset) continue;
-        if (n != rows || data + n * rb > (uint64_t)st.st_size) goto fail;
-#ifdef __APPLE__
-        if (fcntl(fd, F_NOCACHE, 1) != 0 || fcntl(fd, F_RDAHEAD, 0) != 0) goto fail;
-#endif
-        *t = (ds4_engram_table){.fd = fd, .offset = data, .rows = rows, .row_bytes = rb};
-        return true;
-    }
-fail:
-    close(fd); errno = EINVAL; return false;
-}
-
 bool ds4_engram_read(const ds4_engram_table *t, const uint32_t *rows,
                      size_t count, float *out) {
     if (!t || t->fd < 0 || (count && (!rows || !out)) ||
@@ -235,43 +187,14 @@ bool ds4_engram_read(const ds4_engram_table *t, const uint32_t *rows,
     }
     pthread_once(&engram_bf16_once, init_engram_bf16);
     uint8_t raw[DS4_ENGRAM_ROW_BYTES];
-    const uint32_t rb = ds4_engram_row_bytes(t);
     for (size_t i = 0; i < count; i++) {
-        if (!read_row(t->fd, t->offset + (uint64_t)rows[i] * rb, raw, rb)) return false;
-        if (rb == (uint32_t)ENGRAM_IQ4_ROW) { engram_decode_iq4(raw, out + i * DS4_ENGRAM_DIM); continue; }
+        if (!read_row(t->fd, t->offset + (uint64_t)rows[i] * sizeof(raw), raw)) return false;
         for (int j = 0; j < DS4_ENGRAM_DIM; j++) {
             const uint16_t value = engram_bf16[raw[DS4_ENGRAM_DIM + j / 32]][raw[j]];
             if (value == UINT16_MAX) {
                 errno = EDOM;
                 return false;
             }
-            const uint32_t bits = (uint32_t)value << 16;
-            memcpy(out + i * DS4_ENGRAM_DIM + j, &bits, sizeof(bits));
-        }
-    }
-    return true;
-}
-
-bool ds4_engram_read_mapped(const ds4_engram_table *t, const uint8_t *map, uint64_t map_file_off,
-                            const uint32_t *rows, size_t count, float *out) {
-    if (!t || !map || t->offset < map_file_off || (count && (!rows || !out)) ||
-        count > SIZE_MAX / (DS4_ENGRAM_DIM * sizeof(*out))) {
-        errno = EINVAL;
-        return false;
-    }
-    for (size_t i = 0; i < count; i++) {
-        if (rows[i] >= t->rows) {
-            errno = EINVAL;
-            return false;
-        }
-    }
-    pthread_once(&engram_bf16_once, init_engram_bf16);
-    for (size_t i = 0; i < count; i++) {
-        const uint8_t *raw = map + (t->offset - map_file_off) + (uint64_t)rows[i] * ds4_engram_row_bytes(t);
-        if (t->row_bytes == (uint32_t)ENGRAM_IQ4_ROW) { engram_decode_iq4(raw, out + i * DS4_ENGRAM_DIM); continue; }
-        for (int j = 0; j < DS4_ENGRAM_DIM; j++) {
-            const uint16_t value = engram_bf16[raw[DS4_ENGRAM_DIM + j / 32]][raw[j]];
-            if (value == UINT16_MAX) { errno = EDOM; return false; }
             const uint32_t bits = (uint32_t)value << 16;
             memcpy(out + i * DS4_ENGRAM_DIM + j, &bits, sizeof(bits));
         }
@@ -337,7 +260,7 @@ static void *read_batch_thread(void *context) {
 }
 #endif
 
-static bool ds4_engram_read_batch_impl(const ds4_engram_table *t, const uint32_t *rows,
+bool ds4_engram_read_batch(const ds4_engram_table *t, const uint32_t *rows,
                            size_t tokens, size_t stride, float *out) {
     if (!t || t->fd < 0 || (tokens && (!rows || !out || stride < DS4_ENGRAM_COLS)) ||
         tokens > SIZE_MAX / (DS4_ENGRAM_COLS * DS4_ENGRAM_DIM * sizeof(*out)) ||
@@ -408,28 +331,6 @@ static bool ds4_engram_read_batch_impl(const ds4_engram_table *t, const uint32_t
     int saved = errno;
     free(request);
     errno = saved;
-    return ok;
-}
-
-#include <pthread.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <time.h>
-static unsigned long long engram_time_calls[2], engram_time_tokens[2], engram_time_ns[2];
-static void engram_time_report(void) {
-    for (int k = 1; k >= 0; k--)
-        ((void)0);
-}
-bool ds4_engram_read_batch(const ds4_engram_table *t, const uint32_t *rows, size_t tokens, size_t stride, float *out) {
-    static int on = -1;
-    if (on < 0) { const char *e = getenv("LLMS_DS4_ENGRAM_TIME"); on = e && *e && *e != '0'; if (on) { ((void)0); atexit(engram_time_report); } }
-    if (!on) return ds4_engram_read_batch_impl(t, rows, tokens, stride, out);
-    struct timespec a, b; clock_gettime(CLOCK_MONOTONIC, &a);
-    const bool ok = ds4_engram_read_batch_impl(t, rows, tokens, stride, out);
-    clock_gettime(CLOCK_MONOTONIC, &b);
-    const int mainthread = pthread_main_np() ? 1 : 0; const unsigned long long ns = (unsigned long long)((b.tv_sec - a.tv_sec) * 1000000000LL + (b.tv_nsec - a.tv_nsec));
-    __atomic_fetch_add(&engram_time_calls[mainthread], 1, __ATOMIC_RELAXED); __atomic_fetch_add(&engram_time_tokens[mainthread], tokens, __ATOMIC_RELAXED); __atomic_fetch_add(&engram_time_ns[mainthread], ns, __ATOMIC_RELAXED);
-    if (tokens >= 32) ((void)0);
     return ok;
 }
 

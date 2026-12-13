@@ -321,25 +321,3 @@ kernel void kernel_cpy_tile_rows_f32_f32(
     const uint r = (args.pos0 + t) % args.ratio;
     dst[gid] = src[r * args.width + e];
 }
-
-// llms SNAP_BATCH (apply_snap_batch.py): the pre-step snapshot (dir 0: ring slots -> rows) and the deep rollback's restore (dir 1: rows -> ring slots)
-// of the per-layer raw windows, twenty layers to a dispatch. One threadgroup copies one 2 KB slot (256 threads x 8 bytes), bitwise like kernel_cpy_contig_f16_f16_bits_4.
-struct llms_snap_args { uint pos0; uint row0; uint nrows; uint layer0; uint snap_rows; uint dir; uint pad0; uint pad1; };
-kernel void kernel_llms_snap_rows20(
-        constant llms_snap_args & a [[buffer(0)]],
-        device uchar * w0  [[buffer(1)]],  device uchar * w1  [[buffer(2)]],  device uchar * w2  [[buffer(3)]],  device uchar * w3  [[buffer(4)]],
-        device uchar * w4  [[buffer(5)]],  device uchar * w5  [[buffer(6)]],  device uchar * w6  [[buffer(7)]],  device uchar * w7  [[buffer(8)]],
-        device uchar * w8  [[buffer(9)]],  device uchar * w9  [[buffer(10)]], device uchar * w10 [[buffer(11)]], device uchar * w11 [[buffer(12)]],
-        device uchar * w12 [[buffer(13)]], device uchar * w13 [[buffer(14)]], device uchar * w14 [[buffer(15)]], device uchar * w15 [[buffer(16)]],
-        device uchar * w16 [[buffer(17)]], device uchar * w17 [[buffer(18)]], device uchar * w18 [[buffer(19)]], device uchar * w19 [[buffer(20)]],
-        device uchar * lin [[buffer(21)]],
-        uint3 tg [[threadgroup_position_in_grid]],
-        uint3 tp [[thread_position_in_threadgroup]]) {
-    const uint tid = tp.x;
-    device uchar * ws[20] = { w0, w1, w2, w3, w4, w5, w6, w7, w8, w9, w10, w11, w12, w13, w14, w15, w16, w17, w18, w19 };
-    const uint il = tg.x;                    // the layer inside this dispatch
-    const uint j = a.row0 + tg.y;            // the step row (1-based): its ring slot is (pos0 + j) % 128
-    device ulong * ring = (device ulong *)(ws[il] + (ulong)((a.pos0 + j) & 127u) * 2048ul);
-    device ulong * line = (device ulong *)(lin + ((ulong)(a.layer0 + il) * (ulong)a.snap_rows + (ulong)(j - 1u)) * 2048ul);
-    if (a.dir == 0u) line[tid] = ring[tid]; else ring[tid] = line[tid];
-}

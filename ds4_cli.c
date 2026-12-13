@@ -1,7 +1,4 @@
 #include "ds4.h"
-int ds4_session_llms_rerun_rows(ds4_session *s, const int *tokens, int k, float *row_logits);
-void ds4_llms_elide_sweep_set(int layer);
-int ds4_gpu_llms_alt_off(const char *name);
 #include "ds4_distributed.h"
 #include "ds4_gpu_args.h"
 #include "ds4_tp.h"
@@ -30,7 +27,6 @@ int ds4_gpu_llms_alt_off(const char *name);
 #include <stdarg.h>
 #include <time.h>
 #include <unistd.h>
-#include <fcntl.h>
 
 static bool cli_env_flag_enabled(const char *name, bool defval) {
     const char *v = getenv(name);
@@ -70,12 +66,7 @@ typedef struct {
     bool raw_prompt;
     int n_predict;
     int ctx_size;
-    float temperature;
-    float top_p;
-    float min_p;
-    bool temperature_set;
-    bool top_p_set;
-    bool min_p_set;
+    ds4_sampling_options sampling;
     uint64_t seed;
     bool dump_tokens;
     const char *dump_logits_path;
@@ -146,12 +137,6 @@ static void cli_dist_busy_set(const cli_config *cfg, bool busy) {
     if (!busy) cli_dist_notice_printed = 0;
 }
 
-static int llms_force_through_stop(void) {
-    static int st = -1;
-    if (st < 0) { const char *e = getenv("LLMS_DS4_FORCE_THROUGH_STOP"), *f = getenv("LLMS_DS4_FORCE_IDS"); st = e && *e && strcmp(e, "0") && f && *f;
-        if (st) ((void)0); }
-    return st;
-}
 static int cli_wait_distributed_route(const cli_config *cfg, ds4_session *session) {
     if (!cli_distributed_coordinator(cfg)) return 0;
 
@@ -492,27 +477,7 @@ static void generation_done(void *ud) {
     fflush(p->fp);
 }
 
-static FILE *llms_cli_raw_fp; static uint64_t llms_cli_raw_tokens;
-static void llms_cli_raw_close(void) {
-    if (llms_cli_raw_fp) { if (fclose(llms_cli_raw_fp)) { perror("llms cli raw close"); _exit(2); }
-        ((void)0); }
-}
-static void llms_cli_raw_write(const char *text, size_t len) {
-    static int initialized;
-    if (!initialized) { initialized = 1; const char *path = getenv("LLMS_DS4_CLI_RAW_TRACE");
-        if (path && *path) { int fd = open(path, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0600);
-            if (fd < 0 || !(llms_cli_raw_fp = fdopen(fd, "wb"))) { perror("llms cli raw open"); exit(2); }
-            if (fwrite("D4RAW1\n", 7, 1, llms_cli_raw_fp) != 1) { perror("llms cli raw header"); exit(2); }
-            atexit(llms_cli_raw_close); } }
-    if (!llms_cli_raw_fp) return;
-    if (len > UINT32_MAX) { ((void)0); exit(2); }
-    const uint32_t n = (uint32_t)len;
-    if (fwrite(&n, sizeof n, 1, llms_cli_raw_fp) != 1 || (len && fwrite(text, len, 1, llms_cli_raw_fp) != 1) || fflush(llms_cli_raw_fp)) {
-        perror("llms cli raw record"); exit(2); }
-    llms_cli_raw_tokens++;
-}
 static void token_printer_write_text(token_printer *p, const char *text, size_t len) {
-    llms_cli_raw_write(text, len);
     if (p->format_thinking) {
         token_printer_process(p, text, len, false);
     } else if (len) {
@@ -543,18 +508,7 @@ static void build_chat_prompt(ds4_engine *engine,
     ds4_chat_append_assistant_prefix(engine, out, think_mode);
 }
 
-static void llms_cov_init(const char *prompt);
 static void build_prompt(ds4_engine *engine, const cli_generation_options *gen, ds4_tokens *out) {
-    llms_cov_init(gen->prompt);
-    {
-        const char *pf = getenv("LLMS_DS4_PROMPT_IDS");
-        if (pf && *pf) {
-            char *text = read_prompt_file(pf, true), *p = text, *end = NULL;
-            for (long v = strtol(p, &end, 10); end != p; p = end, v = strtol(p, &end, 10)) ds4_tokens_push(out, (int)v);
-            free(text); ((void)0);
-            return;
-        }
-    }
     if (gen->raw_prompt) {
         ds4_tokenize_text(engine, gen->prompt ? gen->prompt : "", out);
     } else if (is_rendered_chat_prompt(gen->prompt)) {
@@ -570,495 +524,15 @@ static void build_prompt(ds4_engine *engine, const cli_generation_options *gen, 
 static void cli_apply_model_sampling_defaults(
         ds4_engine             *engine,
         cli_generation_options *gen) {
-    if (!engine || !gen || !ds4_engine_is_glm_dsa(engine)) return;
+    if (!engine || !gen) return;
+    ds4_apply_qwen4_sampling_defaults(engine, gen->think_mode, &gen->sampling);
+    if (!ds4_engine_is_glm_dsa(engine)) return;
 
-    if (!gen->temperature_set) gen->temperature = 1.0f;
-    if (!gen->top_p_set) gen->top_p = 0.95f;
-    if (!gen->min_p_set) gen->min_p = 0.0f;
-}
-
-static int llms_scrub_w = -1, llms_scrub_n, llms_scrub_next, llms_scrub_have; static int llms_scrub_native = -1;    static int llms_scrub_close = 0, llms_scrub_last = -1; static long llms_scrub_budget = -1;    static ds4_session_snapshot llms_scrub_snap; static double llms_scrub_s, llms_scrub_aux_s; static long llms_scrub_rows;
-static void llms_scrub_init(void) {
-    if (llms_scrub_w >= 0) return;
-    const char *e = getenv("LLMS_DS4_THINK_SCRUB"); llms_scrub_w = e && *e ? atoi(e) : 0; if (llms_scrub_w < 0) llms_scrub_w = 0;
-    { const char *nv = getenv("LLMS_DS4_THINK_SCRUB_NATIVE"); llms_scrub_native = nv && *nv && *nv != '0'; if (llms_scrub_w && llms_scrub_native) ((void)0); }
-    { const char *cv = getenv("LLMS_DS4_THINK_SCRUB_CLOSE"); llms_scrub_close = cv && *cv && *cv != '0' && llms_scrub_w; if (llms_scrub_close) { const char *bv = getenv("LLMS_DS4_THINK_BUDGET"); llms_scrub_budget = bv && *bv ? atol(bv) : -1; ((void)0); } }
-    if (llms_scrub_w) { ((void)0);
-        atexit_b(^{ ((void)0); }); }
-}
-#define IND_TAB (1u << 16)
-static uint64_t ind_key[IND_TAB]; static int ind_val[IND_TAB]; static int ind_last[4]; static uint32_t ind_n; static float ind_pen = -1.0f; static unsigned long long ind_hits;
-static uint64_t ind_gram(void) { uint64_t h = 1469598103934665603ull; for (uint32_t i = 0; i < 4; i++) { h ^= (uint64_t)(uint32_t)ind_last[(ind_n + i) & 3] + 1u; h *= 1099511628211ull; } return h | 1ull; }
-static void ind_feed(int tok) { if (ind_n >= 4) { const uint64_t k = ind_gram(); uint32_t s = (uint32_t)(k >> 40) & (IND_TAB - 1); for (int p = 0; p < 16; p++, s = (s + 1) & (IND_TAB - 1)) if (!ind_key[s] || ind_key[s] == k) { ind_key[s] = k; ind_val[s] = tok; break; } } ind_last[ind_n & 3] = tok; ind_n++; }
-static int ind_lookup(void) { if (ind_n < 4) return -1; const uint64_t k = ind_gram(); uint32_t s = (uint32_t)(k >> 40) & (IND_TAB - 1); for (int p = 0; p < 16; p++, s = (s + 1) & (IND_TAB - 1)) { if (!ind_key[s]) return -1; if (ind_key[s] == k) return ind_val[s]; } return -1; }
-#define TLB_TAB (1u << 18)
-#define TLB_WIN 512
-static uint64_t tlb_tab[TLB_TAB]; static uint8_t tlb_ring[TLB_WIN]; static int tlb_hist[8]; static uint32_t tlb_n, tlb_pos, tlb_cnt, tlb_grams; static uint32_t tlb_threshold = (TLB_WIN * 9u) / 10u;
-static void tlb_reset(void) { memset(tlb_tab, 0, sizeof tlb_tab); memset(tlb_ring, 0, sizeof tlb_ring); tlb_n = tlb_pos = tlb_cnt = tlb_grams = 0; }
-static int tlb_feed(int tok) {
-    tlb_hist[tlb_n & 7u] = tok; tlb_n++;
-    if (tlb_n < 8u) return 0;
-    uint64_t h = 1469598103934665603ull;
-    for (uint32_t k = tlb_n - 8u; k < tlb_n; k++) { h ^= (uint64_t)(uint32_t)tlb_hist[k & 7u] + 1ull; h *= 1099511628211ull; }
-    h |= 1ull;
-    uint32_t i = (uint32_t)(h >> 20) & (TLB_TAB - 1u); int seen = 0;
-    for (uint32_t pr = 0; pr < 64u; pr++, i = (i + 1u) & (TLB_TAB - 1u)) { if (tlb_tab[i] == h) { seen = 1; break; } if (tlb_tab[i] == 0) { tlb_tab[i] = h; break; } }
-    tlb_cnt -= tlb_ring[tlb_pos]; tlb_ring[tlb_pos] = (uint8_t)seen; tlb_cnt += (uint32_t)seen; tlb_pos = (tlb_pos + 1u) % TLB_WIN; tlb_grams++;
-    if (tlb_grams < TLB_WIN) return 0;
-    return tlb_cnt >= tlb_threshold;
-}
-#include <strings.h>
-static char llms_stop_prefix[64]; static int llms_stop_on = -1; static char llms_sl[256]; static int llms_sl_len;
-static int llms_stop_feed(const char *p, size_t n) {
-    for (size_t i = 0; i < n; i++) {
-        const char c = p[i];
-        if (c == '\n') { int k = 0; while (k < llms_sl_len && (llms_sl[k] == ' ' || llms_sl[k] == '*' || llms_sl[k] == '_')) k++;
-            const size_t pl = strlen(llms_stop_prefix); const int hit = (size_t)(llms_sl_len - k) >= pl && strncasecmp(llms_sl + k, llms_stop_prefix, pl) == 0; llms_sl_len = 0; if (hit) return 1; }
-        else if (llms_sl_len < (int)sizeof llms_sl) llms_sl[llms_sl_len++] = c;
-    }
-    return 0;
-}
-static int llms_cli_inside = -1;
-static int llms_loop_on = -1, llms_loop_fired, llms_reread_on = -1, llms_think_reread_pending;
-static int llms_wrap_tok[256], llms_wrap_n, llms_wrap_cur = -1;
-static int llms_wrap_uncap; static unsigned long long llms_wrap_extra, llms_wrap_forced_total;   
-
-static int llms_calc_on = -1, llms_calc_mark, llms_calc_div, llms_calc_sf, llms_calc_chm, llms_calc_par, llms_calc_psf, llms_calc_x, llms_calc_tok[32], llms_calc_n, llms_calc_cur = -1; static char llms_calc_tail[192]; static int llms_calc_tl;
-static unsigned long long llms_calc_fired, llms_calc_held, llms_calc_skipped; static char llms_calc_raw[48];
-static void llms_calc_init(void) {
-    if (llms_calc_on != -1) return;
-    const char *e = getenv("LLMS_DS4_THINK_CALC"); llms_calc_on = e && *e && *e != '0'; llms_calc_mark = e && (*e == '2' || *e == '3' || *e == '4' || *e == '5' || *e == '6' || *e == '7'); llms_calc_div = e && (*e == '3' || *e == '4' || *e == '5' || *e == '6' || *e == '7'); llms_calc_sf = e && (*e == '4' || *e == '5' || *e == '6' || *e == '7'); llms_calc_chm = e && (*e == '5' || *e == '6' || *e == '7'); llms_calc_par = e && (*e == '6' || *e == '7'); llms_calc_x = e && *e == '7';   
-    if (llms_calc_on) { ((void)0);
-        atexit_b(^{ ((void)0); }); }
-}
-static void llms_calc_feed(const char *p, size_t n) {
-    for (size_t i = 0; i < n; i++) {
-        if (llms_calc_tl >= (int)sizeof llms_calc_tail - 1) { memmove(llms_calc_tail, llms_calc_tail + 96, (size_t)llms_calc_tl - 96); llms_calc_tl -= 96; }
-        llms_calc_tail[llms_calc_tl++] = p[i];
-    }
-    llms_calc_tail[llms_calc_tl] = 0;
-}
-static int llms_calc_isop(const char *s, int i, int *w) {
-    const unsigned char c = (unsigned char)s[i];
-    if (c == '+' || c == '-' || c == '*') { *w = 1; return c; }
-    if (c == '/' && llms_calc_div) { *w = 1; return '/'; }
-    if (c == 'x' && i >= 1 && ((s[i - 1] >= '0' && s[i - 1] <= '9') || s[i - 1] == ' ') && (s[i + 1] == ' ' || (s[i + 1] >= '0' && s[i + 1] <= '9') || s[i + 1] == 0)) { *w = 1; return '*'; }
-    if (c == 0x97 && i >= 1 && (unsigned char)s[i - 1] == 0xC3) { *w = 2; return '*'; }
-    return 0;
-}
-static int llms_calc_num_back(const char *s, int end, int *start, long double *v, int *dec, int *comma) {
-    int i = end - 1; int nd = 0; *comma = 0; *dec = -1;
-    while (i >= 0 && ((s[i] >= '0' && s[i] <= '9') || s[i] == ',' || s[i] == '.')) { if (s[i] >= '0' && s[i] <= '9') nd++; i--; }
-    if (nd == 0) return 0;
-    int a = i + 1; while (a < end && (s[a] == ',' || s[a] == '.')) a++;
-    int b = end; while (b > a && (s[b - 1] == ',' || s[b - 1] == '.')) b--;
-    if (a >= b) return 0;
-    char buf[48]; int k = 0; int seen_dot = 0;
-    for (int j = a; j < b && k < 46; j++) { if (s[j] == ',') { *comma = 1; continue; } if (s[j] == '.') { if (seen_dot) return 0; seen_dot = 1; *dec = 0; buf[k++] = '.'; continue; } buf[k++] = s[j]; if (seen_dot) (*dec)++; }
-    buf[k] = 0; if (*dec < 0) *dec = 0;
-    if (k > 16) return 0;
-    *v = strtold(buf, NULL); *start = a; return 1;
-}
-static int llms_calc_sigfigs(const char *p, int lim) {
-    int n = 0, z = 0, dot = 0, lead = 1; (void)lim;
-    for (; *p && ((*p >= '0' && *p <= '9') || *p == ',' || *p == '.'); p++) {
-        if (*p == ',') continue; if (*p == '.') { dot = 1; continue; }
-        if (lead && *p == '0') continue; lead = 0;
-        if (*p == '0') z++; else { n += z + 1; z = 0; }
-    }
-    if (dot) n += z;
-    return n > 0 ? n : 1;
-}
-static int llms_calc_hold(void) {
-    if (llms_calc_on <= 0 || llms_calc_tl < 2) return 0;
-    const char *s = llms_calc_tail; int i = llms_calc_tl - 1;
-    if (!(s[i] >= '0' && s[i] <= '9') && s[i] != ' ' && !llms_calc_isop(s, i, &(int){0})) return 0;
-    while (i >= 0 && ((s[i] >= '0' && s[i] <= '9') || s[i] == ',' || s[i] == '.' || s[i] == ' ')) i--;
-    int w; if (i >= 0 && llms_calc_isop(s, i, &w)) { llms_calc_held++; return 1; }
-    return 0;
-}
-static int llms_calc_start6(ds4_engine *engine) {
-    if (llms_calc_on <= 0 || llms_calc_tl < 3) return 0;
-    const char *s = llms_calc_tail; int e = llms_calc_tl;
-    int sp_after = 0; if (s[e - 1] == ' ') { e--; sp_after = 1; }
-    int qmark = 0; if (llms_calc_div && e >= 2 && s[e - 1] == '?' && s[e - 2] == '=') { e--; qmark = 1; }
-    if (e < 3 || s[e - 1] != '=') return 0;
-    int j = e - 1; int sp_before = 0; while (j > 0 && s[j - 1] == ' ') { j--; sp_before = 1; }
-    long double B, A; int bs, bd, bc, as_, ad, ac;
-    if (!llms_calc_num_back(s, j, &bs, &B, &bd, &bc)) return 0;
-    int o = bs - 1; while (o >= 0 && s[o] == ' ') o--;
-    int w = 0; const int op = o >= 0 ? llms_calc_isop(s, o, &w) : 0;
-    if (!op) return 0;
-    int oa = o - w; while (oa >= 0 && s[oa] == ' ') oa--;
-    int chain = 0; int nterms = 2;
-    int paren = 0;
-    if (llms_calc_par && op == '/' && oa >= 1 && s[oa] == ')') {
-        int q = oa - 1; long double sum = 0; int n = 0, mxd = 0, cm = 0;
-        for (;;) {
-            while (q >= 0 && s[q] == ' ') q--;
-            long double v; int st, dd, cc; if (!llms_calc_num_back(s, q + 1, &st, &v, &dd, &cc)) return 0;
-            sum += v; n++; if (dd > mxd) mxd = dd; cm |= cc; q = st - 1; while (q >= 0 && s[q] == ' ') q--;
-            if (q >= 0 && s[q] == '(') break;
-            if (q < 0 || s[q] != '+' || n > 12) { llms_calc_skipped++; return 0; }
-            q--;
-        }
-        if (n < 2) return 0;
-        A = sum; ad = mxd; ac = cm; as_ = q + 1; paren = 1;
-        { char tb[48]; snprintf(tb, sizeof tb, "%.*Lf", mxd, sum); llms_calc_psf = llms_calc_sigfigs(tb, 0); }
-    }
-    if (paren) { }
-    else
-    if (oa >= 0 && ((s[oa] >= '0' && s[oa] <= '9') || s[oa] == '.')) {
-        if (!llms_calc_num_back(s, oa + 1, &as_, &A, &ad, &ac)) return 0;
-        if (op == '-' && A >= 1900 && A <= 2100 && B < 100 && bd == 0 && ad == 0) { llms_calc_skipped++; return 0; }
-        for (;;) {
-            int q = as_ - 1; while (q >= 0 && s[q] == ' ') q--;
-            int w2 = 0; const int op2 = q >= 0 ? llms_calc_isop(s, q, &w2) : 0;
-            if (q >= 0 && (s[q] == '/' || s[q] == '(' || s[q] == '^' || s[q] == ')')) { llms_calc_skipped++; return 0; }
-            if (!op2) break;
-            int qa = q - w2; while (qa >= 0 && s[qa] == ' ') qa--;
-            if (qa < 0 || !((s[qa] >= '0' && s[qa] <= '9') || s[qa] == '.')) { llms_calc_skipped++; return 0; }
-            if (op == '*' || op2 == '*') { llms_calc_skipped++; return 0; }
-            long double A2; int as2, ad2, ac2;
-            if (!llms_calc_num_back(s, qa + 1, &as2, &A2, &ad2, &ac2)) return 0;
-            A = op2 == '+' ? A2 + A : A2 - A;
-            (void)as2; nterms++;
-            if (op2 == '-') { llms_calc_skipped++; return 0; }
-            if (ad2 > ad) ad = ad2; ac |= ac2; as_ = as2;
-            if (nterms > 12) { llms_calc_skipped++; return 0; }
-        }
-    } else if (oa >= 0 && (s[oa] == ';' || s[oa] == ',' || (llms_calc_chm && s[oa] == ')' && oa >= 6 && !strncmp(s + oa - 6, "(exact)", 7))) && (op == '+' || op == '-')) {
-        if (s[oa] == ')') oa++;   
-        int q = oa - 1; while (q >= 0 && s[q] == ' ') q--;
-        if (q >= 6 && !strncmp(s + q - 6, "(exact)", 7)) { q -= 7; while (q >= 0 && s[q] == ' ') q--; }
-        if (!llms_calc_num_back(s, q + 1, &as_, &A, &ad, &ac)) return 0;
-        int r = as_ - 1; while (r >= 0 && s[r] == ' ') r--;
-        if (r < 0 || s[r] != '=') return 0;
-        chain = 1;
-    } else return 0;
-    if (A > 1e12L || B > 1e12L) { llms_calc_skipped++; return 0; }
-    if (op == '/' && (B == 0 || nterms > 2)) { llms_calc_skipped++; return 0; }
-    long double R = op == '+' ? A + B : op == '-' ? A - B : op == '*' ? A * B : A / B;
-    int dec = op == '*' ? ad + bd : (ad > bd ? ad : bd); if (dec > 4) dec = 4;
-    if (op == '/') { const long double ar = R < 0 ? -R : R; dec = ar >= 1000 ? 1 : ar >= 100 ? 2 : ar >= 1 ? 4 : ar >= 0.01L ? 4 : 6; }
-    int sfn = 0;
-    if (op == '/' && llms_calc_sf) {
-        const int sa = paren ? llms_calc_psf : llms_calc_sigfigs(s + as_, j), sb = llms_calc_sigfigs(s + bs, j); sfn = sa < sb ? sa : sb; if (sfn < 2) sfn = 2;
-        const long double ar = R < 0 ? -R : R; const int mag = ar > 0 ? (int)floorl(log10l(ar)) : 0; dec = sfn - 1 - mag;
-        if (dec < 0) { const long double q = powl(10.0L, (long double)(-dec)); R = roundl(R / q) * q; dec = 0; }
-    }
-    if (sfn > 0 && llms_calc_chm) { const long double R0 = A / B; const long double a0 = R0 < 0 ? -R0 : R0; const int d0 = a0 >= 1000 ? 1 : a0 >= 100 ? 2 : a0 >= 1 ? 4 : 6; char raw[48]; snprintf(raw, sizeof raw, "%.*Lf", d0, R0); char *dd = strchr(raw, '.'); if (dd) { char *z = raw + strlen(raw) - 1; while (z > dd && *z == '0') *z-- = 0; if (z == dd) *z = 0; } snprintf(llms_calc_raw, sizeof llms_calc_raw, "%s", raw); } else llms_calc_raw[0] = 0;
-    char num[64]; snprintf(num, sizeof num, "%.*Lf", dec, R);
-    if (op == '/' && dec > 0) { char *d = strchr(num, '.'); if (d) { char *z = num + strlen(num) - 1; while (z > d && *z == '0') *z-- = 0; if (z == d) *z = 0; } }
-    if (dec > 0 && op == '*') { char *d = strchr(num, '.'); if (d) { char *z = num + strlen(num) - 1; while (z > d && *z == '0') *z-- = 0; if (z == d) *z = 0; } }
-    char out[80]; int k = 0; if ((sp_before && !sp_after) || qmark) out[k++] = ' ';
-    const int neg = num[0] == '-'; const char *ip = num + neg; const char *dot = strchr(ip, '.'); const int il = dot ? (int)(dot - ip) : (int)strlen(ip);
-    if (neg) out[k++] = '-';
-    for (int t = 0; t < il; t++) { out[k++] = ip[t]; if ((ac || bc) && (il - t - 1) > 0 && (il - t - 1) % 3 == 0) out[k++] = ','; }
-    if (dot) { for (const char *t = dot; *t && k < 78; t++) out[k++] = *t; }
-    out[k] = 0;
-    if (llms_calc_mark) { char mk[48]; if (sfn > 0 && llms_calc_raw[0]) snprintf(mk, sizeof mk, " (%s unrounded)", llms_calc_raw); else if (sfn > 0) snprintf(mk, sizeof mk, " (to %d s.f.)", sfn); else snprintf(mk, sizeof mk, " (exact)"); for (const char *t = mk; *t && k < 78; t++) out[k++] = *t; out[k] = 0; }
-    ds4_tokens tv = {0}; ds4_tokenize_text(engine, out, &tv);
-    llms_calc_n = 0; for (int t = 0; t < tv.len && t < 32; t++) llms_calc_tok[llms_calc_n++] = tv.v[t];
-    ds4_tokens_free(&tv);
-    if (llms_calc_n <= 0) return 0;
-    llms_calc_fired++; llms_calc_cur = 0;
-    { int from = e - 40; if (from < 0) from = 0; ((void)0); }
-    return 1;
-}
-static const char *llms_cxe_p, *llms_cxe_end; static int llms_cxe_div, llms_cxe_ops, llms_cxe_sf, llms_cxe_dec, llms_cxe_comma, llms_cxe_bad;
-static void llms_cxe_ws(void) { while (llms_cxe_p < llms_cxe_end && *llms_cxe_p == ' ') llms_cxe_p++; }
-static void llms_cxe_reset(const char *a, const char *b) { llms_cxe_p = a; llms_cxe_end = b; llms_cxe_div = llms_cxe_ops = llms_cxe_comma = llms_cxe_bad = 0; llms_cxe_sf = 99; llms_cxe_dec = 0; }
-static long double llms_cxe_expr(int depth);
-static long double llms_cxe_atom(int depth) {
-    llms_cxe_ws(); if (llms_cxe_p >= llms_cxe_end) { llms_cxe_bad = 1; return 0; }
-    if (*llms_cxe_p == '(') { llms_cxe_p++; long double v = llms_cxe_expr(depth + 1); llms_cxe_ws(); if (llms_cxe_p < llms_cxe_end && *llms_cxe_p == ')') llms_cxe_p++; else llms_cxe_bad = 1; return v; }
-    const char *q = llms_cxe_p; char buf[48]; int k = 0, d = -1, groups = 0;
-    while (q < llms_cxe_end && *q >= '0' && *q <= '9' && k < 40) buf[k++] = *q++;
-    if (k == 0 || k > 16) { llms_cxe_bad = 1; return 0; }
-    while (q + 3 < llms_cxe_end && *q == ',' && q[1] >= '0' && q[1] <= '9' && q[2] >= '0' && q[2] <= '9' && q[3] >= '0' && q[3] <= '9' && (q + 4 >= llms_cxe_end || !(q[4] >= '0' && q[4] <= '9')) && k < 40) { buf[k++] = q[1]; buf[k++] = q[2]; buf[k++] = q[3]; q += 4; groups++; }
-    if (q + 3 == llms_cxe_end && *q == ',' && q[1] >= '0' && q[1] <= '9' && q[2] >= '0' && q[2] <= '9') { }
-    if (q + 1 < llms_cxe_end && *q == '.' && q[1] >= '0' && q[1] <= '9') { buf[k++] = *q++; d = 0; while (q < llms_cxe_end && *q >= '0' && *q <= '9' && k < 46) { buf[k++] = *q++; d++; } }
-    buf[k] = 0; if (groups) llms_cxe_comma = 1; if (d > llms_cxe_dec) llms_cxe_dec = d;
-    { const int sf = llms_calc_sigfigs(buf, 0); if (sf < llms_cxe_sf) llms_cxe_sf = sf; }
-    llms_cxe_p = q; return strtold(buf, NULL);
-}
-static long double llms_cxe_term(int depth) {
-    long double v = llms_cxe_atom(depth);
-    for (;;) {
-        llms_cxe_ws(); if (llms_cxe_p >= llms_cxe_end || llms_cxe_bad) return v;
-        int op = 0, w = 1; const unsigned char c = (unsigned char)*llms_cxe_p;
-        if (c == '*' || c == '/') op = c; else if (c == 'x') op = '*'; else if (c == 0xC3 && llms_cxe_p + 1 < llms_cxe_end && (unsigned char)llms_cxe_p[1] == 0x97) { op = '*'; w = 2; }
-        if (!op) return v;
-        llms_cxe_p += w; long double r = llms_cxe_atom(depth); llms_cxe_ops++;
-        if (op == '/') { llms_cxe_div = 1; if (r == 0) { llms_cxe_bad = 1; return 0; } v /= r; } else v *= r;
-    }
-}
-static long double llms_cxe_expr(int depth) {
-    if (depth > 6) { llms_cxe_bad = 1; return 0; }
-    long double v = llms_cxe_term(depth);
-    for (;;) {
-        llms_cxe_ws(); if (llms_cxe_p >= llms_cxe_end || llms_cxe_bad) return v;
-        const char c = *llms_cxe_p; if (c != '+' && c != '-') return v;
-        llms_cxe_p++; long double r = llms_cxe_term(depth); llms_cxe_ops++; v = c == '+' ? v + r : v - r;
-    }
-}
-static int llms_cxe_eval(const char *a, const char *b, long double *out, int need_op) {
-    llms_cxe_reset(a, b); long double v = llms_cxe_expr(0); llms_cxe_ws();
-    if (llms_cxe_bad || llms_cxe_p != b || llms_cxe_ops < need_op) return 0;
-    *out = v; return 1;
-}
-static int llms_calc_start(ds4_engine *engine) {
-    if (llms_calc_start6(engine)) return 1;
-    if (!llms_calc_x || llms_calc_on <= 0 || llms_calc_tl < 3) return 0;
-    const char *s = llms_calc_tail; int e = llms_calc_tl;
-    int sp_after = 0; if (s[e - 1] == ' ') { e--; sp_after = 1; }
-    int qmark = 0; if (e >= 2 && s[e - 1] == '?' && s[e - 2] == '=') { e--; qmark = 1; }
-    if (e < 3 || s[e - 1] != '=') return 0;
-    int j = e - 1; int sp_before = 0; while (j > 0 && s[j - 1] == ' ') { j--; sp_before = 1; }
-    int st = j;
-    while (st > 0) {
-        const unsigned char c = (unsigned char)s[st - 1];
-        if ((c >= '0' && c <= '9') || c == '.' || c == ',' || c == '+' || c == '-' || c == '*' || c == '/' || c == '(' || c == ')' || c == ' ') { st--; continue; }
-        if (c == 'x' && st >= 2 && !((s[st - 2] >= 'a' && s[st - 2] <= 'z') || (s[st - 2] >= 'A' && s[st - 2] <= 'Z')) && st < j && (s[st] == ' ' || (s[st] >= '0' && s[st] <= '9') || s[st] == '(')) { st--; continue; }
-        if (c == 0x97 && st >= 2 && (unsigned char)s[st - 2] == 0xC3) { st -= 2; continue; }
-        break;
-    }
-    long double R = 0; int found = 0, chain = 0;
-    for (int k = st; k < j && !found; k++) {
-        if (s[k] == '/') {
-            int q = k - 1; while (q >= 0 && s[q] == ' ') q--;
-            if (!(q >= 0 && (s[q] == ';' || s[q] == '.' || s[q] == ','))) continue;
-            q--; while (q >= 0 && s[q] == ' ') q--;
-            long double C, D; int cs, cd, cc;
-            if (q < 0 || !llms_calc_num_back(s, q + 1, &cs, &C, &cd, &cc)) continue;
-            int r = cs - 1; while (r >= 0 && s[r] == ' ') r--;
-            if (r < 0 || s[r] != '=') continue;
-            if (!llms_cxe_eval(s + k + 1, s + j, &D, 0) || D == 0) continue;
-            { char cb[48]; snprintf(cb, sizeof cb, "%.*Lf", cd, C); const int sfc = llms_calc_sigfigs(cb, 0); if (sfc < llms_cxe_sf) llms_cxe_sf = sfc; }
-            if (cc) llms_cxe_comma = 1; R = C / D; llms_cxe_div = 1; found = 1; chain = 1; break;
-        }
-        if (!((s[k] >= '0' && s[k] <= '9') || s[k] == '(')) continue;
-        { int q = k - 1; while (q >= 0 && s[q] == ' ') q--;
-          if (q >= 0 && ((s[q] >= '0' && s[q] <= '9') || s[q] == '.' || s[q] == ',' || s[q] == '+' || s[q] == '-' || s[q] == '*' || s[q] == '/' || (s[q] == 'x' && !(q > 0 && ((s[q - 1] >= 'a' && s[q - 1] <= 'z') || (s[q - 1] >= 'A' && s[q - 1] <= 'Z')))) || (unsigned char)s[q] == 0x97 || s[q] == ')')) continue; }
-        if (llms_cxe_eval(s + k, s + j, &R, 1)) {
-            if (llms_cxe_ops == 1 && !llms_cxe_div && memchr(s + k, '-', (size_t)(j - k))) { const long double A0 = strtold(s + k, NULL); if (A0 >= 1900 && A0 <= 2100) { llms_calc_skipped++; return 0; } }
-            found = 1;
-        }
-    }
-    if (!found) return 0;
-    const long double ar = R < 0 ? -R : R; if (ar > 1e15L) { llms_calc_skipped++; return 0; }
-    char num[64], raw[64]; raw[0] = 0; int dec;
-    if (llms_cxe_div) {
-        int sfn = llms_cxe_sf < 2 ? 2 : llms_cxe_sf; if (sfn > 6) sfn = 6;
-        const int mag = ar > 0 ? (int)floorl(log10l(ar)) : 0; dec = sfn - 1 - mag; long double Rr = R;
-        if (dec < 0) { const long double q = powl(10.0L, (long double)(-dec)); Rr = roundl(R / q) * q; dec = 0; }
-        snprintf(num, sizeof num, "%.*Lf", dec, Rr);
-        const int d0 = ar >= 1000 ? 1 : ar >= 100 ? 2 : ar >= 1 ? 4 : 6; snprintf(raw, sizeof raw, "%.*Lf", d0, R);
-        { char *dd = strchr(raw, '.'); if (dd) { char *z = raw + strlen(raw) - 1; while (z > dd && *z == '0') *z-- = 0; if (z == dd) *z = 0; } }
-    } else { dec = llms_cxe_dec > 6 ? 6 : llms_cxe_dec; snprintf(num, sizeof num, "%.*Lf", dec, R); }
-    { char *dd = strchr(num, '.'); if (dd) { char *z = num + strlen(num) - 1; while (z > dd && *z == '0') *z-- = 0; if (z == dd) *z = 0; } }
-    char out[96]; int k = 0; if ((sp_before && !sp_after) || qmark) out[k++] = ' ';
-    const int neg = num[0] == '-'; const char *ip = num + neg; const char *dot = strchr(ip, '.'); const int il = dot ? (int)(dot - ip) : (int)strlen(ip);
-    if (neg) out[k++] = '-';
-    for (int t = 0; t < il && k < 60; t++) { out[k++] = ip[t]; if (llms_cxe_comma && (il - t - 1) > 0 && (il - t - 1) % 3 == 0) out[k++] = ','; }
-    if (dot) { for (const char *t = dot; *t && k < 70; t++) out[k++] = *t; }
-    out[k] = 0;
-    { char mk[48]; if (llms_cxe_div) snprintf(mk, sizeof mk, " (%s unrounded)", raw); else snprintf(mk, sizeof mk, " (exact)"); for (const char *t = mk; *t && k < 94; t++) out[k++] = *t; out[k] = 0; }
-    ds4_tokens tv = {0}; ds4_tokenize_text(engine, out, &tv);
-    llms_calc_n = 0; for (int t = 0; t < tv.len && t < 32; t++) llms_calc_tok[llms_calc_n++] = tv.v[t];
-    ds4_tokens_free(&tv);
-    if (llms_calc_n <= 0) return 0;
-    llms_calc_fired++; llms_calc_cur = 0;
-    { int from = e - 40; if (from < 0) from = 0; ((void)0); }
-    return 1;
-}
-static int llms_wrap_start(ds4_engine *engine) {
-    const char *fp = getenv("LLMS_DS4_THINK_WRAP"); char buf[1024]; size_t n = 0;
-    if (!(fp && *fp)) { llms_wrap_cur = -2; return 0; }
-    for (const char *q = fp; *q && n + 1 < sizeof buf; q++) { if (q[0] == '\\' && q[1] == 'n') { buf[n++] = '\n'; q++; } else buf[n++] = *q; }
-    buf[n] = 0;
-    ds4_tokens tv = {0}; ds4_tokenize_text(engine, buf, &tv);
-    llms_wrap_n = 0; for (int k = 0; k < tv.len && k < 256; k++) llms_wrap_tok[llms_wrap_n++] = tv.v[k];
-    ds4_tokens_free(&tv);
-    if (llms_wrap_n <= 0) { llms_wrap_cur = -2; return 0; }
-    llms_wrap_cur = 0; ((void)0);
-    { const char *u = getenv("LLMS_DS4_WRAP_UNCAP"); llms_wrap_uncap = u && *u && *u != '0'; atexit_b(^{ ((void)0); }); }
-    return 1;
-}
-static int llms_fl_mode, llms_fl_fired, llms_fl_done, llms_fl_started, llms_fl_tok[16], llms_fl_n, llms_fl_cur = -1; static unsigned long long llms_fl_forced;
-static int llms_fl_feed(int tok) { if (!llms_fl_started) { tlb_reset(); llms_fl_started = 1; } return tlb_feed(tok); }
-static long llms_fp_n = -2, llms_fp_idle; static int llms_fp_state, llms_fp_num, llms_fp_fired; static unsigned char llms_fp_seen[1024];
-static void llms_fp_init(void) { if (llms_fp_n != -2) return; const char *e = getenv("LLMS_DS4_FINAL_PROGRESS"); llms_fp_n = (e && *e) ? atol(e) : 0; if (llms_fp_n > 0) ((void)0); }
-static void llms_fp_tag(int num) { if (num >= 0 && num < 1024 && !llms_fp_seen[num]) { llms_fp_seen[num] = 1; llms_fp_idle = 0; } }
-static void llms_fp_feed(const char *p, size_t n) {
-    llms_fp_init(); if (llms_fp_n <= 0) return; llms_fp_idle++;
-    for (size_t i = 0; i < n; i++) {
-        const unsigned char c = (unsigned char)p[i]; const int digit = c >= '0' && c <= '9', word = digit || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_' || c >= 128;
-        if (llms_fp_state == 3) {
-            if (digit) { llms_fp_num = llms_fp_num < 100000 ? llms_fp_num * 10 + (c - '0') : llms_fp_num; continue; }
-            if (!word) llms_fp_tag(llms_fp_num);
-            llms_fp_state = (c == '\n') ? 0 : 1; continue;
-        }
-        if (c == '\n') { llms_fp_state = 0; continue; }
-        if (llms_fp_state == 0) { if (!word) continue; llms_fp_state = (c == 'N') ? 2 : 1; continue; }
-        if (llms_fp_state == 2) { if (digit) { llms_fp_state = 3; llms_fp_num = c - '0'; } else llms_fp_state = 1; continue; }
-    }
-}
-static int llms_fp_hit(void) {
-    if (llms_fp_n <= 0 || llms_fp_fired || llms_fp_idle < llms_fp_n) return 0;
-    llms_fp_fired = 1; ((void)0); return 1;
+    if (!gen->sampling.temperature_set) gen->sampling.temperature = 1.0f;
+    if (!gen->sampling.top_p_set) gen->sampling.top_p = 0.95f;
+    if (!gen->sampling.min_p_set) gen->sampling.min_p = 0.0f;
 }
 
-static int llms_fl_start(ds4_engine *engine) {
-    ds4_tokens tv = {0}; ds4_tokenize_text(engine, "\n\nFLAWS:", &tv);
-    llms_fl_n = 0; for (int k = 0; k < tv.len && k < 16; k++) llms_fl_tok[llms_fl_n++] = tv.v[k];
-    ds4_tokens_free(&tv); llms_fl_cur = llms_fl_n > 0 ? 0 : -2;
-    return llms_fl_n > 0;
-}
-
-static long llms_cov_g = -2, llms_cov_at = -1, llms_cov_min = 0, llms_cov_nl_at_g = -1, llms_cov_nudge_max, llms_cov_nudges, llms_cov_pace, llms_cov_idle; static int llms_cov_n, llms_cov_state, llms_cov_num, llms_cov_seen_n, llms_cov_fired, llms_cov_nudge_tok[48], llms_cov_nudge_n, llms_cov_nudge_cur = -1; static unsigned char llms_cov_seen[1024], llms_cov_inprompt[1024];
-static int llms_cov_isw(int c) { return (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_' || c >= 128; }
-static void llms_cov_init(const char *prompt) {
-    if (llms_cov_g != -2) return;
-    const char *e = getenv("LLMS_DS4_THINK_COVER"), *m = getenv("LLMS_DS4_THINK_COVER_NUDGE"), *mn = getenv("LLMS_DS4_THINK_COVER_MIN");
-    llms_cov_g = (e && *e) ? atol(e) : -1; llms_cov_nudge_max = (m && *m) ? atol(m) : 0; llms_cov_min = (mn && *mn) ? atol(mn) : 0; { const char *pc = getenv("LLMS_DS4_THINK_PACE"); llms_cov_pace = (pc && *pc) ? atol(pc) : 0; }
-    if (llms_cov_g < 0 || !prompt) { llms_cov_g = -1; return; }
-    for (const char *p = prompt; *p; p++) {
-        if (*p != 'N' || (p > prompt && llms_cov_isw((unsigned char)p[-1])) || p[1] < '0' || p[1] > '9') continue;
-        int v = 0; const char *q = p + 1; while (*q >= '0' && *q <= '9' && v < 100000) { v = v * 10 + (*q - '0'); q++; }
-        if (!llms_cov_isw((unsigned char)*q) && v >= 1 && v < 1024) llms_cov_inprompt[v] = 1;
-    }
-    int n = 0; while (n + 1 < 1024 && llms_cov_inprompt[n + 1]) n++;
-    llms_cov_n = n;
-    { const char *ct = getenv("LLMS_DS4_THINK_COVER_TAGS");
-      if (ct && *ct && n >= 3) { static unsigned char want[1024]; int nw = 0; for (const char *q = ct; *q; ) { while (*q && (*q < '0' || *q > '9')) q++; if (!*q) break; int v = 0; while (*q >= '0' && *q <= '9') { v = v * 10 + (*q - '0'); q++; } if (v >= 1 && v <= n && !want[v]) { want[v] = 1; nw++; } }
-        if (nw > 0) { for (int k = 1; k <= n; k++) if (!want[k]) { llms_cov_seen[k] = 1; llms_cov_seen_n++; }
-          ((void)0); } } }
-    if (n < 3) { ((void)0); llms_cov_g = -1; return; }
-    if (llms_cov_pace > 0) ((void)0);
-}
-static void llms_cov_feed(const char *p, size_t n) {
-    if (llms_cov_g < 0 || llms_cov_n <= 0) return;
-    llms_cov_idle++;
-    for (size_t i = 0; i < n; i++) {
-        const unsigned char c = (unsigned char)p[i]; const int digit = c >= '0' && c <= '9', word = llms_cov_isw(c);
-        if (llms_cov_state == 3) {
-            if (digit) { llms_cov_num = llms_cov_num < 100000 ? llms_cov_num * 10 + (c - '0') : llms_cov_num; continue; }
-            if (!word && llms_cov_num >= 1 && llms_cov_num <= llms_cov_n && !llms_cov_seen[llms_cov_num]) { llms_cov_seen[llms_cov_num] = 1; llms_cov_seen_n++; llms_cov_idle = 0; }
-            llms_cov_state = (c == '\n') ? 0 : 1; continue;
-        }
-        if (c == '\n') { llms_cov_state = 0; continue; }
-        if (llms_cov_state == 0) { if (!word) continue; llms_cov_state = (c == 'N') ? 2 : 1; continue; }
-        if (llms_cov_state == 2) { if (digit) { llms_cov_state = 3; llms_cov_num = c - '0'; } else llms_cov_state = 1; continue; }
-    }
-}
-static int llms_cov_hit(int generated, unsigned long nl_count) {
-    if (llms_cov_g < 0 || llms_cov_fired || llms_cov_n <= 0 || llms_cov_seen_n < llms_cov_n) return 0;
-    if (llms_cov_at < 0) llms_cov_at = generated;
-    if (generated < llms_cov_min || generated - llms_cov_at < llms_cov_g) return 0;
-    if (llms_cov_nl_at_g < 0) llms_cov_nl_at_g = (long)nl_count;
-    if ((long)nl_count <= llms_cov_nl_at_g && generated - llms_cov_at < llms_cov_g + 300) return 0;
-    llms_cov_fired = 1; ((void)0); return 1;
-}
-void ds4_llms_ban_token(int tok); unsigned long long ds4_llms_ban_rows(void); unsigned long long ds4_llms_ban_live(void);
-int ds4_llms_ban_take_wanted(void); unsigned long long ds4_llms_ban_wants(void);
-static long llms_ck_max = -2, llms_ck_used; static int llms_ck_tok[128], llms_ck_n, llms_ck_cur = -1, llms_ck_released;
-static int llms_ck_on(void) {
-    if (llms_ck_max == -2) { const char *e = getenv("LLMS_DS4_THINK_CHECK"); llms_ck_max = (e && *e) ? atol(e) : 0; if (llms_ck_max < 0) llms_ck_max = 0;
-        if (llms_ck_max > 0) { ((void)0);
-            atexit_b(^{ ((void)(llms_ck_used), (void)(ds4_llms_ban_wants()), (void)(llms_ck_released)); }); } }
-    return llms_ck_max > 0;
-}
-static int llms_ck_start(ds4_engine *engine, int generated) {
-    const char *fp = getenv("LLMS_DS4_THINK_CHECK_TEXT");
-    if (!(fp && *fp)) fp = "\\n\\nBefore I close, one check: I go back over every finding I marked flawed and make sure its line will state the number its own evidence implies -- for a rate per unit of exposure, the expected count for the units and the period; for a run of passes, its probability; for an average or a share, the value recomputed with every unit the finding mentions -- even where no corrected version of the finding's own figure exists. I compute any of these I have not yet written down.\\n";
-    char buf[900]; size_t n = 0;
-    for (const char *q = fp; *q && n + 1 < sizeof buf; q++) { if (q[0] == '\\' && q[1] == 'n') { buf[n++] = '\n'; q++; } else buf[n++] = *q; }
-    buf[n] = 0;
-    ds4_tokens tv = {0}; ds4_tokenize_text(engine, buf, &tv);
-    llms_ck_n = 0; for (int k = 0; k < tv.len && k < 128; k++) llms_ck_tok[llms_ck_n++] = tv.v[k];
-    ds4_tokens_free(&tv);
-    if (llms_ck_n <= 0) return 0;
-    llms_ck_cur = 0; ((void)0);
-    return 1;
-}
-
-static long llms_hold_n = -2; static int llms_hold_set = -1;
-static void llms_hold_init(void) {
-    if (llms_hold_n != -2) return;
-    const char *e = getenv("LLMS_DS4_THINK_HOLD"); llms_hold_n = (e && *e) ? atol(e) : 0; if (llms_hold_n < 0) llms_hold_n = 0;
-    if (llms_hold_n > 0) { ((void)0);
-        atexit_b(^{ ((void)(ds4_llms_ban_rows()), (void)(ds4_llms_ban_live())); }); }
-}
-static long llms_rd_max = -2, llms_rd_used; static int llms_rd_tok[96], llms_rd_n, llms_rd_cur = -1, llms_tlb_fired_now;
-static int llms_rd_ok(void) {
-    if (llms_rd_max == -2) { const char *e = getenv("LLMS_DS4_THINK_LOOP_REDIRECT"); llms_rd_max = (e && *e) ? atol(e) : 0; if (llms_rd_max > 0) ((void)0); }
-    return llms_rd_max > 0 && llms_rd_used < llms_rd_max && llms_rd_cur == -1 && llms_tlb_fired_now;
-}
-static int llms_rd_start(ds4_engine *engine) {
-    const char *fp = getenv("LLMS_DS4_THINK_LOOP_REDIRECT_TEXT");
-    if (!(fp && *fp)) fp = "\\n\\nI notice I am going in circles. I set aside what I have already settled and go back to the findings where I have not yet worked out the number their own evidence implies; I compute that number now, one finding at a time.\\n\\n";
-    char buf[640]; size_t n = 0;
-    for (const char *q = fp; *q && n + 1 < sizeof buf; q++) { if (q[0] == '\\' && q[1] == 'n') { buf[n++] = '\n'; q++; } else buf[n++] = *q; }
-    buf[n] = 0;
-    ds4_tokens tv = {0}; ds4_tokenize_text(engine, buf, &tv);
-    llms_rd_n = 0; for (int k = 0; k < tv.len && k < 96; k++) llms_rd_tok[llms_rd_n++] = tv.v[k];
-    ds4_tokens_free(&tv);
-    if (llms_rd_n <= 0) return 0;
-    llms_rd_cur = 0; ((void)0);
-    return 1;
-}
-static int llms_cov_nudge_ok(void) { return llms_cov_g >= 0 && llms_cov_n > 0 && llms_cov_nudges < llms_cov_nudge_max && llms_cov_seen_n < llms_cov_n && llms_cov_nudge_cur == -1; }
-static int llms_cov_pace_due(void) { return llms_cov_pace > 0 && llms_cov_idle >= llms_cov_pace && llms_cov_seen_n < llms_cov_n; }
-static int llms_cov_lowest_unseen(void) { for (int k = 1; k <= llms_cov_n; k++) if (!llms_cov_seen[k]) return k; return 0; }
-
-static int llms_cov_nudge_start(ds4_engine *engine) {
-    const int k = llms_cov_lowest_unseen(); if (k <= 0) return 0;
-    char buf[96]; snprintf(buf, sizeof buf, "\n\nStill open; I move on to the next finding.\nN%d:", k);
-    ds4_tokens tv = {0}; ds4_tokenize_text(engine, buf, &tv);
-    llms_cov_nudge_n = 0; for (int j = 0; j < tv.len && j < 48; j++) llms_cov_nudge_tok[llms_cov_nudge_n++] = tv.v[j];
-    ds4_tokens_free(&tv); llms_cov_nudge_cur = llms_cov_nudge_n > 0 ? 0 : -1;
-    return llms_cov_nudge_n > 0;
-}
-static int llms_cg_n, llms_cg_left, llms_cx_n, llms_cx_end = -1;
-static long llms_eol_n = -2; static unsigned long llms_nl_count, llms_nl_at_budget; static int llms_nl_marked;
-static int llms_budget_hit(long budget, int generated) {
-    if (budget <= 0 || generated < budget) return 0;
-    if (llms_eol_n == -2) { const char *e = getenv("LLMS_DS4_THINK_BUDGET_EOL"); llms_eol_n = (e && *e) ? atol(e) : 0; if (llms_eol_n > 0) ((void)0); }
-    if (llms_eol_n <= 0) return 1;
-    if (!llms_nl_marked) { llms_nl_marked = 1; llms_nl_at_budget = llms_nl_count; }
-    return llms_nl_count > llms_nl_at_budget || generated >= budget + llms_eol_n;
-}
-static int llms_ew_from = -1, llms_ew_on, llms_ew_done;   
-static int llms_probe_k, llms_isolate_now;
-static void llms_probe_print(ds4_engine *engine, ds4_session *session, const char *tag) {
-    ds4_token_score sc[32]; const int k = llms_probe_k > 32 ? 32 : llms_probe_k; const int n = ds4_session_top_logprobs(session, sc, k);
-    for (int i = 0; i < n; i++) { size_t len = 0; char *txt = ds4_token_text(engine, sc[i].id, &len); ((void)0);
-        for (size_t q = 0; txt && q < len && q < 14; q++) { const unsigned char c = (unsigned char)txt[q]; fputc(c == '\n' ? '~' : (c == '\'' ? '`' : (c < 32 ? '?' : c)), stderr); } fputc('\'', stderr); free(txt); }
-    fputc('\n', stderr);
-}
-static void llms_snap_dump(ds4_session *session, const char *tag) {
-    const char *dir = getenv("LLMS_DS4_CLOSE_SNAPSHOT"); if (!dir || !*dir) return;
-    ds4_session_snapshot sn = {0}; char serr[160]; serr[0] = 0;
-    if (ds4_session_save_snapshot(session, &sn, serr, sizeof serr) != 0) { ((void)0); return; }
-    char path[1024]; snprintf(path, sizeof path, "%s/%s.kv", dir, tag); FILE *sf = fopen(path, "wb");
-    if (sf) { fwrite(sn.ptr, 1, (size_t)sn.len, sf); fclose(sf); ((void)0); }
-    else ((void)0);
-    ds4_session_snapshot_free(&sn);
-}
-static void llms_think_switches_init(void) {
-    if (llms_loop_on >= 0) return;
-    { const char *e = getenv("LLMS_DS4_THINK_LOOP"); llms_loop_on = e && *e && *e != '0'; if (llms_loop_on) { tlb_reset(); ((void)0); } }
-    { const char *e = getenv("LLMS_DS4_STOP_LINE"); llms_stop_on = e && *e && *e != '0'; if (llms_stop_on) { snprintf(llms_stop_prefix, sizeof llms_stop_prefix, "%s", e); ((void)0); } }
-    { const char *e = getenv("LLMS_DS4_CLOSE_GREEDY"); llms_cg_n = e && *e ? atoi(e) : 0; if (llms_cg_n < 0) llms_cg_n = 0; if (llms_cg_n) ((void)0); }
-    { const char *e = getenv("LLMS_DS4_ESC_WINDOW"); if (e && *e) { llms_ew_from = atoi(e); if (llms_ew_from < 0) llms_ew_from = 0; ((void)0); } }
-        { const char *e = getenv("LLMS_DS4_CLOSE_EXACT"); llms_cx_n = e && *e ? atoi(e) : 0; if (llms_cx_n < 0) llms_cx_n = 0; if (llms_cx_n) ((void)0); }
-    { const char *e = getenv("LLMS_DS4_CLOSE_PROBE"); llms_probe_k = e && *e ? atoi(e) : 0; if (llms_probe_k < 0) llms_probe_k = 0; if (llms_probe_k) ((void)0); }
-    { const char *e = getenv("LLMS_DS4_CLOSE_SNAPSHOT"); if (e && *e) ((void)0); }
-    { const char *e = getenv("LLMS_DS4_THINK_REREAD"); llms_reread_on = e && *e && *e != '0'; if (llms_reread_on) ((void)0); }
-    { const char *e = getenv("LLMS_DS4_FINAL_LOOP"); llms_fl_mode = (e && !strcmp(e, "stop")) ? 1 : (e && !strcmp(e, "flaws")) ? 2 : 0; if (llms_fl_mode) { ((void)0); atexit_b(^{ ((void)0); }); } }
-}
 static int run_sampled_generation(ds4_engine *engine, const cli_config *cfg, const ds4_tokens *prompt) {
     ds4_session *session = NULL;
     if (ds4_session_create(&session, engine, cfg->gen.ctx_size) != 0) {
@@ -1107,10 +581,8 @@ static int run_sampled_generation(ds4_engine *engine, const cli_config *cfg, con
     ds4_session_set_progress(session, NULL, NULL);
     ds4_session_set_display_progress(session, NULL, NULL);
     const double t_prefill1 = cli_now_sec();
-    llms_scrub_init();
-    if (llms_scrub_w > 0) { char serr[160]; serr[0] = 0; llms_scrub_have = llms_scrub_native ? ds4_session_llms_scrub_mark(session) == 0 : ds4_session_save_snapshot(session, &llms_scrub_snap, serr, sizeof serr) == 0; llms_scrub_next = llms_scrub_w;
-        if (!llms_scrub_have) ((void)0); }
 
+    ds4_session_begin_sampling(session, cfg->gen.sampling.presence_penalty);
     int max_tokens = cfg->gen.n_predict;
     int room = ds4_session_ctx(session) - ds4_session_pos(session);
     if (room <= 1) max_tokens = 0;
@@ -1119,175 +591,25 @@ static int run_sampled_generation(ds4_engine *engine, const cli_config *cfg, con
     uint64_t rng = cfg->gen.seed ? cfg->gen.seed :
         ((uint64_t)time(NULL) ^ ((uint64_t)getpid() << 32) ^ (uint64_t)clock());
     int generated = 0;
-    const bool speculative_argmax = cfg->gen.temperature <= 0.0f &&
+    const bool speculative_argmax = cfg->gen.sampling.temperature <= 0.0f &&
         ((ds4_engine_mtp_draft_tokens(engine) > 1 &&
           getenv("DS4_MTP_SPEC_DISABLE") == NULL) ||
          cli_splitkv_spec_requested());
-    const bool greedy_argmax = cfg->gen.temperature <= 0.0f &&
+    const bool greedy_argmax = cfg->gen.sampling.temperature <= 0.0f &&
         cli_greedy_argmax_requested(speculative_argmax);
     bool have_greedy_next = false;
     int greedy_next = -1;
     const double t_decode0 = cli_now_sec();
-    llms_think_switches_init();
-    if (llms_probe_k > 0 && prompt->len > 0 && prompt->v[prompt->len - 1] == ds4_token_think_end(engine)) llms_probe_print(engine, session, "prefilled");
-    if (prompt->len > 0 && prompt->v[prompt->len - 1] == ds4_token_think_end(engine)) llms_snap_dump(session, "pre");
     while (generated < max_tokens && !cli_interrupt_requested()) {
-        if (llms_cx_end >= 0 && generated >= llms_cx_end) { ds4_session_escalate(session, 0); llms_cx_end = -1; }
-        if (llms_ew_from >= 0 && !llms_ew_on && !llms_ew_done && generated >= llms_ew_from) { ds4_session_escalate(session, 1); llms_ew_on = 1; ((void)0); }
-        if (llms_think_reread_pending) {
-            llms_think_reread_pending = 0;
-            const ds4_tokens *ck = ds4_session_tokens(session);
-            if (ck && ck->len > 0) {
-                ds4_tokens full = {0}; ds4_tokens_copy(&full, ck);
-                const double tr0 = cli_now_sec(); char rerr[160];
-                ds4_session_invalidate(session);
-                cli_dist_busy_set(cfg, true);
-                const int rrc = ds4_session_sync(session, &full, rerr, sizeof(rerr));
-                cli_dist_busy_set(cfg, false);
-                if (rrc != 0) { fprintf(stderr, "ds4: think reread failed: %s\n", rerr); ds4_tokens_free(&full); ds4_session_free(session); return 1; }
-                ((void)(full.len), (void)(cli_now_sec() - tr0));
-                ds4_tokens_free(&full);
-                if (llms_probe_k > 0) llms_probe_print(engine, session, "rebuilt");
-                llms_snap_dump(session, "reb");
-            }
-        }
-        bool llms_wrap_forced_now = false;
-        llms_hold_init(); if (llms_hold_n > 0) { const int want = (llms_cli_inside > 0 && generated < llms_hold_n && !llms_ck_released) ? ds4_token_think_end(engine) : -1; if (want != llms_hold_set) { ds4_llms_ban_token(want); if (llms_hold_set >= 0 && want < 0) ((void)0); llms_hold_set = want; } }
         int token;
         if (greedy_argmax && have_greedy_next) {
             token = greedy_next;
             have_greedy_next = false;
         } else {
-            if (ind_pen < 0.0f) { const char *e = getenv("LLMS_DS4_IND_PEN"); ind_pen = e && *e ? (float)atof(e) : 0.0f; if (ind_pen > 0.0f) ((void)0); }
-            if (ind_pen > 0.0f) { const int it = ind_lookup(); if (it >= 0) { ds4_session_set_next_bias(session, it, -ind_pen); ind_hits++; } }
-            token = ds4_session_sample(session, llms_cg_left > 0 ? 0.0f : cfg->gen.temperature, 0,
-                                       cfg->gen.top_p, cfg->gen.min_p, &rng);
+            token = ds4_session_sample(session, cfg->gen.sampling.temperature, cfg->gen.sampling.top_k,
+                                       cfg->gen.sampling.top_p, cfg->gen.sampling.min_p, &rng);
         }
-        if (llms_cg_left > 0) llms_cg_left--;
-        if (llms_scrub_w > 0 && (generated >= llms_scrub_next || (llms_scrub_close && generated > llms_scrub_last && (token == ds4_token_think_end(engine) || (llms_scrub_budget > 0 && generated == llms_scrub_budget))))) {
-            llms_scrub_last = generated;
-            const int llms_scrub_n_before = llms_scrub_n;
-            const ds4_tokens *ck = ds4_session_tokens(session); const int te = ds4_token_think_end(engine); int open = 1;
-            for (int q = prompt->len; ck && q < ck->len; q++) if (ck->v[q] == te) { open = 0; break; }
-            if (!open) { ((void)0); llms_scrub_w = 0; }
-            else if (ck && ck->len > prompt->len) {
-                ds4_tokens full = {0}; for (int q = 0; q < ck->len; q++) ds4_tokens_push(&full, ck->v[q]);
-                char serr[160]; const double s0 = cli_now_sec(); int rows = full.len;
-                serr[0] = 0;
-                if (llms_scrub_have && (llms_scrub_native ? ds4_session_llms_scrub_restore(session) == 0 : ds4_session_load_snapshot(session, &llms_scrub_snap, serr, sizeof serr) == 0)) rows = full.len - ds4_session_pos(session);
-                else { if (llms_scrub_have) ((void)0); ds4_session_invalidate(session); }
-                const double s1 = cli_now_sec();
-                cli_dist_busy_set(cfg, true); const int src = ds4_session_sync(session, &full, serr, sizeof serr); cli_dist_busy_set(cfg, false);
-                if (src != 0) { fprintf(stderr, "ds4: think scrub failed: %s\n", serr); ds4_tokens_free(&full); ds4_session_free(session); return 1; }
-                const double s2 = cli_now_sec();
-                llms_scrub_have = llms_scrub_native ? ds4_session_llms_scrub_mark(session) == 0 : ds4_session_save_snapshot(session, &llms_scrub_snap, serr, sizeof serr) == 0;
-                if (!llms_scrub_have) ((void)0);
-                const double s3 = cli_now_sec(); llms_scrub_n++; llms_scrub_rows += rows; llms_scrub_s += s2 - s1; llms_scrub_aux_s += (s1 - s0) + (s3 - s2);
-                ((void)(llms_scrub_n), (void)(generated), (void)(rows), (void)(s2 - s1), (void)((s1 - s0) + (s3 - s2)), (void)(ds4_session_pos(session)));
-                ds4_tokens_free(&full);
-            }
-            if (llms_scrub_w > 0) llms_scrub_next = generated + llms_scrub_w;
-            if (llms_scrub_n_before != llms_scrub_n && !(greedy_argmax && have_greedy_next)) token = ds4_session_sample(session, cfg->gen.temperature, 0, cfg->gen.top_p, cfg->gen.min_p, &rng);
-        }
-        {
-            static long think_budget_value = -2; static int forced_opening_tokens[64]; static int forced_opening_count = 0, forced_opening_cursor = -1;
-            if (think_budget_value == -2) { const char *e = getenv("LLMS_DS4_THINK_BUDGET"); think_budget_value = (e && *e) ? atol(e) : -1; }
-            llms_think_switches_init();
-            if (llms_cli_inside < 0) llms_cli_inside = ds4_think_mode_enabled(think_mode) ? 1 : 0;
-            const int te = ds4_token_think_end(engine);
-            if (forced_opening_cursor >= 0 && forced_opening_cursor < forced_opening_count) token = forced_opening_tokens[forced_opening_cursor++];
-            else if (llms_calc_cur >= 0 && llms_calc_cur < llms_calc_n && llms_cli_inside > 0) { token = llms_calc_tok[llms_calc_cur++]; llms_wrap_forced_now = true; if (llms_calc_cur >= llms_calc_n) llms_calc_cur = -1; }
-            else if ((llms_calc_init(), llms_calc_on > 0) && llms_cli_inside > 0 && token != te && llms_calc_start(engine)) { token = llms_calc_tok[llms_calc_cur++]; llms_wrap_forced_now = true; if (llms_calc_cur >= llms_calc_n) llms_calc_cur = -1; }
-            else if (llms_fl_fired && !llms_fl_done && llms_fl_mode == 2 && llms_cli_inside <= 0) { if (llms_fl_cur == -1) llms_fl_start(engine); if (llms_fl_cur >= 0 && llms_fl_cur < llms_fl_n) { token = llms_fl_tok[llms_fl_cur++]; llms_wrap_forced_now = true; llms_fl_forced++; if (llms_fl_cur >= llms_fl_n) llms_fl_done = 1; } else llms_fl_done = 1; }
-            else if (llms_cov_nudge_cur >= 0 && llms_cov_nudge_cur < llms_cov_nudge_n && llms_cli_inside) { token = llms_cov_nudge_tok[llms_cov_nudge_cur++]; llms_wrap_forced_now = true; if (llms_cov_nudge_cur >= llms_cov_nudge_n) { llms_cov_nudge_cur = -1; llms_cov_nudges++; llms_loop_fired = 0; tlb_reset(); } }
-            else if (llms_cov_nudge_ok() && (llms_loop_fired || llms_cov_pace_due()) && !llms_budget_hit(think_budget_value, generated) && llms_cli_inside && te >= 0 && token != te && llms_cov_nudge_start(engine)) { token = llms_cov_nudge_tok[llms_cov_nudge_cur++]; llms_wrap_forced_now = true; if (llms_cov_nudge_cur >= llms_cov_nudge_n) { llms_cov_nudge_cur = -1; llms_cov_nudges++; llms_loop_fired = 0; tlb_reset(); } }
-            else if (llms_ck_cur >= 0 && llms_ck_cur < llms_ck_n && llms_cli_inside) { token = llms_ck_tok[llms_ck_cur++]; llms_wrap_forced_now = true; if (llms_ck_cur >= llms_ck_n) { llms_ck_cur = -1; llms_ck_used++; tlb_reset(); } }
-            else if (llms_hold_set >= 0 && llms_ck_on() && llms_ck_cur == -1 && llms_cli_inside > 0 && te >= 0 && token != te && ds4_llms_ban_take_wanted()) {
-                if (llms_ck_used < llms_ck_max && llms_ck_start(engine, generated)) { token = llms_ck_tok[llms_ck_cur++]; llms_wrap_forced_now = true; if (llms_ck_cur >= llms_ck_n) { llms_ck_cur = -1; llms_ck_used++; tlb_reset(); } }
-                else if (llms_ck_used >= llms_ck_max && !llms_ck_released) { llms_ck_released = 1; ((void)0); }
-            }
-            else if (llms_rd_cur >= 0 && llms_rd_cur < llms_rd_n && llms_cli_inside) { token = llms_rd_tok[llms_rd_cur++]; llms_wrap_forced_now = true; if (llms_rd_cur >= llms_rd_n) { llms_rd_cur = -1; llms_rd_used++; llms_loop_fired = 0; llms_tlb_fired_now = 0; tlb_reset(); } }
-            else if (llms_loop_fired && llms_rd_ok() && !llms_budget_hit(think_budget_value, generated) && llms_cli_inside && te >= 0 && token != te && llms_rd_start(engine)) { token = llms_rd_tok[llms_rd_cur++]; llms_wrap_forced_now = true; if (llms_rd_cur >= llms_rd_n) { llms_rd_cur = -1; llms_rd_used++; llms_loop_fired = 0; llms_tlb_fired_now = 0; tlb_reset(); } }
-            else if (llms_wrap_cur >= 0 && llms_wrap_cur < llms_wrap_n && llms_cli_inside) { token = llms_wrap_tok[llms_wrap_cur++]; llms_wrap_forced_now = true; llms_wrap_forced_total++; }
-            else if (llms_wrap_cur == -1 && (llms_budget_hit(think_budget_value, generated) || llms_loop_fired) && llms_cli_inside && te >= 0 && token != te && llms_wrap_start(engine)) { token = llms_wrap_tok[llms_wrap_cur++]; llms_wrap_forced_now = true; llms_wrap_forced_total++; }
-            else if ((llms_budget_hit(think_budget_value, generated) || llms_loop_fired) && llms_cli_inside && te >= 0 && token != te) {
-                token = te;
-                if (llms_loop_fired && !llms_budget_hit(think_budget_value, generated)) ((void)0);
-                else ((void)0);
-                const char *fp = getenv("LLMS_DS4_THINK_FORCE_PREFIX");
-                if (fp && *fp && forced_opening_cursor < 0) {
-                    char buf[256]; size_t n = 0;
-                    for (const char *q = fp; *q && n + 1 < sizeof buf; q++) { if (q[0] == '\\' && q[1] == 'n') { buf[n++] = '\n'; q++; } else buf[n++] = *q; }
-                    buf[n] = 0;
-                    ds4_tokens tv = {0}; ds4_tokenize_text(engine, buf, &tv);
-                    forced_opening_count = 0; for (int k = 0; k < tv.len && k < 64; k++) forced_opening_tokens[forced_opening_count++] = tv.v[k];
-                    ds4_tokens_free(&tv); forced_opening_cursor = 0;
-                }
-            }
-            if (token == te) { if (llms_ew_on) { ds4_session_escalate(session, 0); llms_ew_on = 0; llms_ew_done = 1; ((void)0); } if (llms_cli_inside && llms_reread_on) llms_think_reread_pending = 1; if (llms_cli_inside && llms_cg_n > 0) llms_cg_left = llms_cg_n; if (llms_cli_inside && llms_cx_n > 0) { ds4_session_escalate(session, 1); llms_cx_end = generated + llms_cx_n; } if (llms_cli_inside && (llms_reread_on || llms_cg_n > 0 || llms_cx_n > 0 || llms_probe_k > 0)) llms_isolate_now = 1; llms_cli_inside = 0; }
-        }
-        if (!llms_force_through_stop() && ds4_token_is_stop_for_think_mode(engine, token, think_mode)) break;
-        if (llms_isolate_now) {
-            llms_isolate_now = 0;
-            size_t piece_len = 0; char *piece = ds4_token_text(engine, token, &piece_len);
-            token_printer_write_text(&printer, piece, piece_len); fflush(stdout); free(piece);
-            generated++;
-            if (generated >= max_tokens || cli_interrupt_requested()) continue;
-            cli_dist_busy_set(cfg, true);
-            const int iso_rc = ds4_session_eval(session, token, err, sizeof(err));
-            cli_dist_busy_set(cfg, false);
-            if (iso_rc != 0) { fprintf(stderr, "ds4: decode failed: %s\n", err); ds4_session_free(session); return 1; }
-            if (llms_probe_k > 0) llms_probe_print(engine, session, "decode-built");
-            llms_snap_dump(session, "dec");
-            continue;
-        }
-        {
-            static int spec_copy_state = -1; static int *hist; static int copy_history_count, hcap; static float *rows; static int vocab; static long vsteps, vacc, osteps;
-            if (spec_copy_state < 0) { const char *e2 = getenv("LLMS_DS4_SPEC_COPY"); spec_copy_state = e2 && *e2 && *e2 != '0' && cfg->gen.temperature <= 0.0f;
-                          if (spec_copy_state) { ((void)0);
-                                    hcap = prompt->len + max_tokens + 16; hist = malloc((size_t)hcap * sizeof(int)); memcpy(hist, prompt->v, (size_t)prompt->len * sizeof(int)); copy_history_count = prompt->len;
-                                    float probe[1]; (void)probe; vocab = 1 << 17; while (vocab <= (1 << 22)) { float *t = malloc((size_t)vocab * sizeof(float)); const int n = ds4_session_copy_logits(session, t, vocab); free(t); if (n > 0) { vocab = n; break; } vocab *= 2; }
-                                    rows = malloc((size_t)2 * vocab * sizeof(float));
-                                    atexit_b(^{ ((void)0); }); } }
-            if (spec_copy_state) {
-                size_t piece_len = 0; char *piece = ds4_token_text(engine, token, &piece_len);
-                token_printer_write_text(&printer, piece, piece_len); fflush(stdout); free(piece);
-                generated++; hist[copy_history_count++] = token;
-                if (generated >= max_tokens || cli_interrupt_requested()) continue;
-                int prop = -1;
-                static const int copy_ngram_sizes[4] = { 8, 6, 4, 3 };
-                for (int q = 0; q < 4 && prop < 0; q++) {
-                    const int n = copy_ngram_sizes[q]; if (copy_history_count < n + 1) continue;
-                    for (int jj = copy_history_count - 1; jj >= n; jj--) {
-                        if (jj == copy_history_count) continue;
-                        if (memcmp(&hist[jj - n], &hist[copy_history_count - n], (size_t)n * sizeof(int)) == 0 && jj < copy_history_count) { prop = hist[jj]; break; }
-                    }
-                }
-                cli_dist_busy_set(cfg, true);
-                if (prop < 0 || generated + 1 > max_tokens) {
-                    const int rc2 = ds4_session_eval(session, token, err, sizeof(err)); osteps++;
-                    cli_dist_busy_set(cfg, false);
-                    if (rc2 != 0) { fprintf(stderr, "ds4: decode failed: %s\n", err); ds4_session_free(session); return 1; }
-                    continue;
-                }
-                const int vt[2] = { token, prop };
-                const int rc3 = ds4_session_eval_rows(session, vt, 2, rows, err, sizeof(err)); vsteps++;
-                cli_dist_busy_set(cfg, false);
-                if (rc3 != 0) { fprintf(stderr, "ds4: verify failed: %s\n", err); ds4_session_free(session); return 1; }
-                int a0 = 0; for (int v = 1; v < vocab; v++) if (rows[v] > rows[a0]) a0 = v;
-                if (a0 == prop) {
-                    vacc++;
-                    if (!llms_force_through_stop() && ds4_token_is_stop_for_think_mode(engine, prop, think_mode)) break;
-                    piece_len = 0; piece = ds4_token_text(engine, prop, &piece_len);
-                    token_printer_write_text(&printer, piece, piece_len); fflush(stdout); free(piece);
-                    generated++; hist[copy_history_count++] = prop;
-                } else {
-                    if (ds4_session_rollback_rows(session, 1, 2) != 0) { fprintf(stderr, "ds4: rollback failed\n"); ds4_session_free(session); return 1; }
-                    ds4_session_set_logits(session, rows, vocab);
-                }
-                continue;
-            }
-        }
+        if (ds4_token_is_stop_for_think_mode(engine, token, think_mode)) break;
 
         int toks[17];
         int ntok = 0;
@@ -1295,13 +617,12 @@ static int run_sampled_generation(ds4_engine *engine, const cli_config *cfg, con
             getenv("DS4_MTP_SPEC_DISABLE") == NULL) {
             cli_dist_busy_set(cfg, true);
             ntok = ds4_session_eval_speculative(
-                session, token, ((llms_wrap_forced_now && !llms_wrap_uncap) || (llms_cli_inside > 0 && llms_calc_hold())) ? 1 : max_tokens - generated,
-                (llms_force_through_stop() ? -1 : ds4_token_eos(engine)), cfg->gen.temperature, 0,
-                cfg->gen.top_p, cfg->gen.min_p, &rng,
+                session, token, max_tokens - generated,
+                ds4_token_eos(engine), cfg->gen.sampling.temperature, cfg->gen.sampling.top_k,
+                cfg->gen.sampling.top_p, cfg->gen.sampling.min_p, &rng,
                 toks, (int)(sizeof(toks) / sizeof(toks[0])),
                 err, sizeof(err));
             cli_dist_busy_set(cfg, false);
-            if (llms_wrap_forced_now && ntok > 1) llms_wrap_extra += (unsigned long long)(ntok - 1);
             if (ntok < 0) {
                 fprintf(stderr, "ds4: decode failed: %s\n", err);
                 ds4_session_free(session);
@@ -1309,22 +630,12 @@ static int run_sampled_generation(ds4_engine *engine, const cli_config *cfg, con
             }
         } else {
             size_t piece_len = 0;
+            ds4_session_note_output(session, token);
             char *piece = ds4_token_text(engine, token, &piece_len);
             token_printer_write_text(&printer, piece, piece_len);
             fflush(stdout);
-            const int llms_hit = llms_stop_on > 0 && llms_cli_inside <= 0 && llms_stop_feed(piece, piece_len);
-            if (piece_len > 0 && memchr(piece, '\n', piece_len)) llms_nl_count++;
-            if (llms_fl_mode > 0 && llms_fp_n != 0 && llms_cli_inside <= 0 && !llms_fl_done && !llms_fl_fired) llms_fp_feed(piece, piece_len);
-            if (llms_cov_g >= 0 && llms_cli_inside > 0) llms_cov_feed(piece, piece_len);
-            if (llms_calc_on > 0 && llms_cli_inside > 0) llms_calc_feed(piece, piece_len);
             free(piece);
             generated++;
-            if (ind_pen > 0.0f) ind_feed(token);
-            ds4_session_dry_feed(token, llms_cli_inside > 0);
-            if (llms_loop_on > 0 && llms_cli_inside > 0 && token != ds4_token_think_end(engine) && tlb_feed(token)) { llms_loop_fired = 1; llms_tlb_fired_now = 1; }
-            if (llms_cov_g >= 0 && llms_cli_inside > 0 && token != ds4_token_think_end(engine) && llms_cov_hit(generated, llms_nl_count)) llms_loop_fired = 1;
-            if (llms_fl_mode > 0 && llms_cli_inside <= 0 && !llms_fl_done && !llms_fl_fired && (llms_fl_feed(token) | llms_fp_hit())) { llms_fl_fired = 1; if (llms_fl_mode == 1) { ((void)0); break; } ((void)0); }
-            if (llms_hit) break;
             if (generated >= max_tokens || cli_interrupt_requested()) {
                 continue;
             }
@@ -1342,36 +653,21 @@ static int run_sampled_generation(ds4_engine *engine, const cli_config *cfg, con
 
         bool stop = false;
         for (int j = 0; j < ntok; j++) {
-            if (!llms_force_through_stop() && ds4_token_is_stop_for_think_mode(engine, toks[j], think_mode)) {
+            if (ds4_token_is_stop_for_think_mode(engine, toks[j], think_mode)) {
                 stop = true;
                 break;
             }
             size_t piece_len = 0;
+            ds4_session_note_output(session, toks[j]);
             char *piece = ds4_token_text(engine, toks[j], &piece_len);
             token_printer_write_text(&printer, piece, piece_len);
             fflush(stdout);
-            const int llms_hit = llms_stop_on > 0 && llms_cli_inside <= 0 && llms_stop_feed(piece, piece_len);
-            if (piece_len > 0 && memchr(piece, '\n', piece_len)) llms_nl_count++;
-            if (llms_fl_mode > 0 && llms_fp_n != 0 && llms_cli_inside <= 0 && !llms_fl_done && !llms_fl_fired) llms_fp_feed(piece, piece_len);
-            if (llms_cov_g >= 0 && llms_cli_inside > 0) llms_cov_feed(piece, piece_len);
-            if (llms_calc_on > 0 && llms_cli_inside > 0) llms_calc_feed(piece, piece_len);
             free(piece);
-            ds4_session_dry_feed(toks[j], llms_cli_inside > 0);
             generated++;
-            if (ind_pen > 0.0f) ind_feed(toks[j]);
-            if (llms_hit) { stop = true; break; }
-            {
-                const int te2 = ds4_token_think_end(engine);
-                if (toks[j] == te2 && te2 >= 0) { if (llms_ew_on) { ds4_session_escalate(session, 0); llms_ew_on = 0; llms_ew_done = 1; ((void)0); } if (llms_cli_inside > 0 && llms_reread_on) llms_think_reread_pending = 1; if (llms_cli_inside > 0 && llms_cg_n > 0) llms_cg_left = llms_cg_n; if (llms_cli_inside > 0 && llms_cx_n > 0) { ds4_session_escalate(session, 1); llms_cx_end = generated + llms_cx_n; } llms_cli_inside = 0; }
-                else if (llms_loop_on > 0 && llms_cli_inside > 0 && tlb_feed(toks[j])) { llms_loop_fired = 1; llms_tlb_fired_now = 1; }
-                if (llms_cov_g >= 0 && llms_cli_inside > 0 && toks[j] != te2 && llms_cov_hit(generated, llms_nl_count)) llms_loop_fired = 1;
-            }
-            if (llms_fl_mode > 0 && llms_cli_inside <= 0 && !llms_fl_done && !llms_fl_fired && (llms_fl_feed(toks[j]) | llms_fp_hit())) { llms_fl_fired = 1; if (llms_fl_mode == 1) { ((void)0); stop = true; break; } ((void)0); }
             if (generated >= max_tokens) break;
         }
         if (stop) break;
     }
-    if (ind_pen > 0.0f) ((void)0);
     const double t_decode1 = cli_now_sec();
     generation_done(&printer);
     if (cli_interrupt_requested()) cli_interrupt_clear();
@@ -1803,154 +1099,15 @@ static int run_decode_consistency(ds4_engine *engine, const cli_config *cfg,
     return live_top_n > 0 && fresh_top_n > 0 && live_top[0].id == fresh_top[0].id ? 0 : 1;
 }
 
-extern int ds4_session_copy_head_input(ds4_session *s, float *out, int cap, uint32_t *position, uint64_t *serial);
-static FILE *llms_hd_file; static int llms_hd_state = -1, llms_hd_tok = 128822; static uint64_t llms_hd_rows, llms_hd_miss; static float llms_hd_buf[5120];
-static void llms_hd_print(void) { ((void)0); if (llms_hd_file) fclose(llms_hd_file); }
-static void llms_hd_row(ds4_session *session, int position) {
-    if (llms_hd_state < 0) {
-        const char *e = getenv("LLMS_DS4_PPL_HEAD_DUMP"), *t = getenv("LLMS_DS4_PPL_HEAD_TOK"); llms_hd_state = 0;
-        if (t && *t) llms_hd_tok = atoi(t);
-        if (e && *e) { llms_hd_file = fopen(e, "wb"); llms_hd_state = llms_hd_file != NULL; if (llms_hd_state) { atexit(llms_hd_print); ((void)0); } }
-    }
-    if (llms_hd_state != 1) return;
-    ds4_token_score ts; memset(&ts, 0, sizeof ts); uint32_t hp = 0; uint64_t ser = 0;
-    if (!ds4_session_token_logprob(session, llms_hd_tok, &ts)) { ts.logit = NAN; ts.logprob = NAN; }
-    int n = ds4_session_copy_head_input(session, llms_hd_buf, 5120, &hp, &ser);
-    if (n != 5120) { n = 0; memset(llms_hd_buf, 0, sizeof llms_hd_buf); llms_hd_miss++; }
-    const int32_t hdr[2] = { position, n ? (int32_t)hp : -1 }; const float lv[2] = { ts.logit, ts.logprob }; const int32_t nn = n;
-    fwrite(hdr, sizeof hdr, 1, llms_hd_file); fwrite(lv, sizeof lv, 1, llms_hd_file); fwrite(&nn, sizeof nn, 1, llms_hd_file); fwrite(llms_hd_buf, sizeof llms_hd_buf, 1, llms_hd_file);
-    llms_hd_rows++;
-}
-static FILE *llms_pg_in, *llms_pg_out; static int llms_pg_state = -1; static float *llms_pg_row; static uint64_t llms_pg_rows;
-static void llms_pg_print(void) { ((void)0); if (llms_pg_out) fclose(llms_pg_out); if (llms_pg_in) fclose(llms_pg_in); }
-static void llms_pg_row_dump(ds4_session *session, int position, int token) {
-    if (llms_pg_state < 0) {
-        const char *gi = getenv("LLMS_DS4_PPL_GATHER"), *go = getenv("LLMS_DS4_PPL_GATHER_OUT"); llms_pg_state = 0;
-        if (gi && *gi) {
-            llms_pg_in = fopen(gi, "rb"); llms_pg_out = go && *go ? fopen(go, "wb") : NULL; llms_pg_row = malloc(sizeof(float) * 262144u);
-            if (!llms_pg_in || !llms_pg_out || !llms_pg_row) { fprintf(stderr, "llms FATAL: LLMS_DS4_PPL_GATHER=%s needs a readable ids file and a writable LLMS_DS4_PPL_GATHER_OUT\n", gi); exit(3); }
-            llms_pg_state = 1; atexit(llms_pg_print); ((void)0);
-        }
-    }
-    if (llms_pg_state != 1) return;
-    int32_t ids[256];
-    if (fread(ids, sizeof ids, 1, llms_pg_in) != 1) { fprintf(stderr, "llms FATAL: LLMS_DS4_PPL_GATHER: the ids file ended at scored row %llu (position %d)\n", (unsigned long long)llms_pg_rows, position); exit(3); }
-    const int V = ds4_session_copy_logits(session, llms_pg_row, 262144);
-    if (V <= 0) { fprintf(stderr, "llms FATAL: LLMS_DS4_PPL_GATHER: no logit row at position %d\n", position); exit(3); }
-    float mx = llms_pg_row[0]; for (int i = 1; i < V; i++) if (llms_pg_row[i] > mx) mx = llms_pg_row[i];
-    double se = 0.0; for (int i = 0; i < V; i++) se += exp((double)llms_pg_row[i] - (double)mx);
-    const double lse = (double)mx + log(se); float out[257];
-    for (int q = 0; q < 256; q++) out[q] = (ids[q] >= 0 && ids[q] < V) ? (float)((double)llms_pg_row[ids[q]] - lse) : NAN;
-    out[256] = (token >= 0 && token < V) ? (float)((double)llms_pg_row[token] - lse) : NAN;
-    const int32_t pos = position; fwrite(&pos, sizeof pos, 1, llms_pg_out); fwrite(out, sizeof out, 1, llms_pg_out); llms_pg_rows++;
-}
-static int ppl_score_row(ds4_session *session, int token, ds4_token_score *score,
-                         FILE *dump, int position, int topk) {
-    ds4_token_score top[256];
-    int n = 0;
-    llms_hd_row(session, position);
-    llms_pg_row_dump(session, position, token);
-    if (dump && topk) {
-        n = ds4_session_top_logprobs_and_token(session, top, topk, token, score);
-        if (!n) return 0;
-    } else if (!ds4_session_token_logprob(session, token, score)) return 0;
-    if (dump) {
-        fprintf(dump, "%d %d %.9f\n", position, token, (double)score->logprob);
-        if (n) {
-            fprintf(dump, "K %d", position);
-            for (int q = 0; q < n; q++) fprintf(dump, " %d %.6f", top[q].id, (double)top[q].logprob);
-            fputc('\n', dump);
-        }
-    }
-    return 1;
-}
-
-static int run_score_pairs(ds4_engine *engine, const cli_config *cfg) {
-    FILE *input = fopen(cfg->gen.perplexity_file_path, "r");
-    if (!input) return 1;
-    const int vocab = ds4_engine_vocab_size(engine);
-    float *logits = vocab > 0 ? malloc((size_t)vocab * sizeof(*logits)) : NULL;
-    char *line = NULL;
-    size_t cap = 0;
-    unsigned int row = 0;
-    int rc = logits ? 0 : 1;
-    while (!rc && getline(&line, &cap, input) >= 0) {
-        ds4_tokens prompt = {0};
-        ds4_session *session = NULL;
-        char *p = line, *end;
-        int labels[2] = {0}, n = 0;
-        for (;;) {
-            errno = 0;
-            const long id = strtol(p, &end, 10);
-            if (end == p) {
-                while (*p && isspace((unsigned char)*p)) p++;
-                if (*p) rc = 1;
-                break;
-            }
-            if (errno || (*end && !isspace((unsigned char)*end)) || id < 0 || id >= vocab ||
-                (n >= 2 && prompt.len >= cfg->gen.ctx_size)) {
-                rc = 1;
-                break;
-            }
-            if (n < 2) labels[n++] = (int)id;
-            else ds4_tokens_push(&prompt, (int)id);
-            p = end;
-        }
-        char err[256] = {0};
-        if (!rc && (n != 2 || labels[0] == labels[1] || !prompt.len ||
-                    ds4_session_create(&session, engine, cfg->gen.ctx_size) ||
-                    ds4_session_sync(session, &prompt, err, sizeof(err)) ||
-                    ds4_session_copy_logits(session, logits, vocab) != vocab)) rc = 1;
-        if (!rc) {
-            float mx = -INFINITY;
-            for (int i = 0; i < vocab; i++) {
-                if (isnan(logits[i]) || logits[i] == INFINITY) { rc = 1; break; }
-                if (logits[i] > mx) mx = logits[i];
-            }
-            const double a = logits[labels[0]], b = logits[labels[1]];
-            if (!isfinite(a) || !isfinite(b)) rc = 1;
-            if (!rc) {
-                double total = 0;
-                for (int i = 0; i < vocab; i++) total += exp((double)logits[i] - mx);
-                const double den = mx + log(total);
-                printf("pair %u %d %d %d %.12g %.12g\n", row, prompt.len, labels[0], labels[1], a-den, b-den);
-                fflush(stdout);
-            }
-        }
-        if (rc) fprintf(stderr, "ds4: score-pairs row %u failed: %s\n", row, err);
-        if (session) ds4_session_free(session);
-        ds4_tokens_free(&prompt);
-        row++;
-    }
-    if (ferror(input) || !row) rc = 1;
-    fclose(input);
-    free(line);
-    free(logits);
-    return rc;
-}
-
 static int run_perplexity_file(ds4_engine *engine, const cli_config *cfg) {
     char *text = read_prompt_file(cfg->gen.perplexity_file_path, true);
     ds4_tokens tokens = {0};
-    {
-        const char *e = getenv("LLMS_DS4_PPL_IDS");
-        if (e && *e && *e != '0') {
-            char *s = text, *end = NULL;
-            for (long v = strtol(s, &end, 10); end != s; s = end, v = strtol(s, &end, 10)) ds4_tokens_push(&tokens, (int)v);
-        } else ds4_tokenize_text(engine, text, &tokens);
-    }
+    ds4_tokenize_text(engine, text, &tokens);
     free(text);
 
     /* Seed the graph with enough real context to stay on the normal Metal
      * prefill path; scoring starts immediately after this fixed prefix. */
-    int prefix_len = 32;
-    { const char *e = getenv("LLMS_DS4_PPL_PREFIX"); if (e && *e && atoi(e) >= 32) { prefix_len = atoi(e); ((void)0); } }
-    {
-        const char *pf = getenv("LLMS_DS4_PPL_PREFIX_FILE");
-        if (pf && *pf) { char *t2 = read_prompt_file(pf, true); ds4_tokens tp = {0}; ds4_tokenize_text(engine, t2, &tp); free(t2);
-                         if (tp.len >= 32) prefix_len = tp.len;
-                         ((void)0); ds4_tokens_free(&tp); }
-    }
+    const int prefix_len = 32;
     if (tokens.len <= prefix_len) {
         fprintf(stderr, "ds4: --perplexity-file needs more than %d tokens\n", prefix_len);
         ds4_tokens_free(&tokens);
@@ -1964,6 +1121,12 @@ static int run_perplexity_file(ds4_engine *engine, const cli_config *cfg) {
         fprintf(stderr, "ds4: context too small for perplexity scoring\n");
         ds4_tokens_free(&tokens);
         return 1;
+    }
+
+    if (scored < tokens.len - prefix_len) {
+        fprintf(stderr, "ds4: scoring %d of %d tokens after the %d-token prefix "
+                        "(limited by -n or --ctx)\n",
+                scored, tokens.len - prefix_len, prefix_len);
     }
 
     ds4_session *session = NULL;
@@ -1990,252 +1153,23 @@ static int run_perplexity_file(ds4_engine *engine, const cli_config *cfg) {
     }
     ds4_tokens_free(&prefix);
 
-    const char *topk_env = getenv("LLMS_DS4_PPL_TOPK");
-    int topk = topk_env ? atoi(topk_env) : 0;
-    if (topk < 0) topk = 0;
-    if (topk > 256) topk = 256;
     double nll = 0.0;
-    {
-        const char *mf = getenv("LLMS_DS4_PPL_MASKS"), *pr = getenv("LLMS_DS4_PPL_ROWS"); const int K = pr ? atoi(pr) : 0;
-        if (mf && *mf) {
-            extern void ds4_llms_dims_zero_set(const uint32_t *lanes, uint32_t n);
-            FILE *fm = fopen(mf, "r"); if (!fm || K < 2) { fprintf(stderr, "ds4: PPL_MASKS needs a readable file and LLMS_DS4_PPL_ROWS >= 2\n"); return 1; }
-            const int sc_n = (scored / K) * K; if (sc_n < K) { fprintf(stderr, "ds4: PPL_MASKS: fewer than %d scored tokens\n", K); return 1; }
-            const char *lpp = getenv("LLMS_DS4_PPL_MASKS_LP"); FILE *flp = lpp && *lpp ? fopen(lpp, "wb") : NULL;
-            float *held = NULL; int vocab = 0; while (!ds4_session_copy_logits(session, held, vocab)) { vocab = vocab ? vocab * 2 : 65536; held = realloc(held, (size_t)vocab * sizeof(float)); if (vocab > (1 << 22)) break; }
-            vocab = ds4_session_copy_logits(session, held, vocab); free(held);
-            float *rows = malloc((size_t)K * (size_t)vocab * sizeof(float)), *lp = malloc((size_t)sc_n * sizeof(float));
-            char line[65536]; int mi = 0; static uint32_t lanes[8192];
-            extern int ds4_gpu_llms_route_record(const char *path); extern int ds4_gpu_llms_route_replay(const char *path, int ids_only);
-            extern void ds4_gpu_llms_route_counters(uint64_t *replayed, uint64_t *mismatched, uint64_t *short_reads, uint64_t *logged);
-            const char *fz = getenv("LLMS_DS4_PPL_MASKS_FREEZE"); const char *fzw = getenv("LLMS_DS4_PPL_MASKS_FREEZE_W"); const int fz_ids = !(fzw && !strcmp(fzw, "pin"));
-            if (fz && *fz) ((void)0);
-            while (fgets(line, sizeof line, fm)) {
-                uint32_t n = 0;
-                for (char *p = line; *p && n < 8192u; ) { char *q; const long v = strtol(p, &q, 10); if (q == p) { p++; continue; } if (v >= 0) lanes[n++] = (uint32_t)v; p = q; }
-                ds4_llms_dims_zero_set(lanes, n);
-                uint64_t c0[4] = {0}; if (fz && *fz) { if (mi == 0) ds4_gpu_llms_route_record(fz); else ds4_gpu_llms_route_replay(fz, fz_ids); ds4_gpu_llms_route_counters(&c0[0], &c0[1], &c0[2], &c0[3]); }
-                ds4_session_invalidate(session);
-                ds4_tokens pfx = {0}; for (int q2 = 0; q2 < prefix_len; q2++) ds4_tokens_push(&pfx, tokens.v[q2]);
-                if (ds4_session_sync(session, &pfx, err, sizeof(err)) != 0) { fprintf(stderr, "ds4: PPL_MASKS: prefix sync failed (mask %d): %s\n", mi, err); return 1; }
-                ds4_tokens_free(&pfx);
-                double mnll = 0.0; ds4_token_score sc;
-                for (int j = 0; j < sc_n; j += K) {
-                    const int i = prefix_len + j;
-                    if (!ppl_score_row(session, tokens.v[i], &sc, NULL, i, 0)) { fprintf(stderr, "ds4: PPL_MASKS: scoring failed at %d\n", i); return 1; }
-                    mnll -= (double)sc.logprob; lp[j] = sc.logprob;
-                    if (ds4_session_eval_rows(session, &tokens.v[i], K, rows, err, sizeof(err)) != 0) { fprintf(stderr, "ds4: PPL_MASKS: rows failed at %d: %s\n", i, err); return 1; }
-                    for (int r = 0; r + 1 < K; r++) {
-                        ds4_session_set_logits(session, rows + (size_t)r * vocab, vocab);
-                        if (!ppl_score_row(session, tokens.v[i + r + 1], &sc, NULL, i + r + 1, 0)) { fprintf(stderr, "ds4: PPL_MASKS: scoring failed at %d\n", i + r + 1); return 1; }
-                        mnll -= (double)sc.logprob; lp[j + r + 1] = sc.logprob;
-                    }
-                    ds4_session_set_logits(session, rows + (size_t)(K - 1) * vocab, vocab);
-                }
-                if (fz && *fz) { uint64_t c1[4]; ds4_gpu_llms_route_counters(&c1[0], &c1[1], &c1[2], &c1[3]);
-                    if (mi == 0) ds4_gpu_llms_route_record(NULL); }
-                printf("mask %d lanes %u nll %.9f avg %.9f\n", mi, n, mnll, mnll / (double)sc_n); fflush(stdout);
-                if (flp) { fwrite(lp, sizeof(float), (size_t)sc_n, flp); fflush(flp); }
-                mi++;
-            }
-            fclose(fm); if (flp) fclose(flp); free(rows); free(lp);
-            ds4_session_free(session); ds4_tokens_free(&tokens);
-            return 0;
-        }
-    }
-    {
-        const char *pr = getenv("LLMS_DS4_PPL_ROWS"); const int K = pr ? atoi(pr) : 0;
-        if (K >= 2 || (K == 1 && getenv("LLMS_DS4_VERIFY_ONE"))) {
-            const char *lp = getenv("LLMS_DS4_PPL_ROWS_LOG"); FILE *lf = lp && *lp ? fopen(lp, "w") : NULL;
-            const char *pp = getenv("LLMS_DS4_PPL_LOGPROB_DUMP"); FILE *pd = pp && *pp ? fopen(pp, "w") : NULL;
-            const int nv = ds4_session_copy_logits(session, NULL, 0) ;
-            (void)nv;
-            float *held = malloc((size_t)1 << 20), *rows = NULL; int vocab = 0;
-            { float probe[1]; (void)probe; }
-            vocab = 0; while (!ds4_session_copy_logits(session, held, vocab)) { vocab = vocab ? vocab * 2 : 65536; held = realloc(held, (size_t)vocab * sizeof(float)); if (vocab > (1 << 22)) break; }
-            vocab = ds4_session_copy_logits(session, held, vocab);
-            rows = malloc((size_t)K * (size_t)vocab * sizeof(float));
-            int j = 0;
-            while (j < scored) {
-                const int i = prefix_len + j;
-                ds4_token_score sc;
-                if (!ppl_score_row(session, tokens.v[i], &sc, pd, i, topk)) { fprintf(stderr, "ds4: failed to score token %d\n", i); return 1; }
-                nll -= (double)sc.logprob;
-                int c = scored - j; if (c > K) c = K;
-                if (j + c >= scored) c = scored - j;
-                if (c < (K == 1 ? 1 : 2)) { j += 1; if (j < scored && ds4_session_eval(session, tokens.v[i], err, sizeof(err)) != 0) { fprintf(stderr, "\nds4: eval failed at %d: %s\n", i, err); return 1; } continue; }
-                {
-                    static int ppl_junk_state = -1; if (ppl_junk_state < 0) { ppl_junk_state = getenv("LLMS_DS4_PPL_JUNK") != NULL; if (ppl_junk_state) ((void)0); }
-                    if (ppl_junk_state && K == 2) {
-                        const int jt[2] = { tokens.v[i], tokens.v[i] == 13 ? 14 : 13 };
-                        if (ds4_session_eval_rows(session, jt, 2, rows, err, sizeof(err)) != 0 || ds4_session_rollback_rows(session, 1, 2) != 0) {
-                            fprintf(stderr, "\nds4: junk step failed at %d: %s\n", i, err); return 1; }
-                        ds4_session_set_logits(session, rows, vocab);
-                        j += 1;
-                        continue;
-                    }
-                }
-                struct timespec t0, t1; clock_gettime(CLOCK_MONOTONIC, &t0);
-                if (ds4_session_eval_rows(session, &tokens.v[i], c, rows, err, sizeof(err)) != 0) { fprintf(stderr, "\nds4: verify rows failed at %d: %s\n", i, err); return 1; }
-                clock_gettime(CLOCK_MONOTONIC, &t1);
-                if (lf) { fprintf(lf, "%.3f %d %d\n", (t1.tv_sec - t0.tv_sec) * 1e3 + (t1.tv_nsec - t0.tv_nsec) / 1e6, c, i); fflush(lf); }
-                {
-#define llms_rep_am(nm) ({ int _am = -1; if (nm) { _am = 0; char _nb[256]; snprintf(_nb, sizeof _nb, "%s", nm); int _bi = 0; char *_sv = NULL; \
-    for (char *_t = strtok_r(_nb, ",", &_sv); _t && _bi < 8; _t = strtok_r(NULL, ",", &_sv), _bi++) _am |= ds4_gpu_llms_alt_off(_t) << _bi; } _am; })
-                    static int ppl_random_state = -1; static FILE *ppl_random_file; static const char *rname; static float *ppl_random_held_logits; static size_t ppl_random_held_floats;
-                    extern void ds4_gpu_llms_alt_force(const char *names);
-                    static int randrep = -1;
-                    if (randrep < 0) { const char *e = getenv("LLMS_DS4_PPL_RANDOM"); randrep = e && *e && *e != '0'; }
-                    if (ppl_random_state < 0) { const char *e = getenv("LLMS_DS4_PPL_REPEAT"); ppl_random_state = e && atoi(e) > 1 ? atoi(e) : 0; const char *p = getenv("LLMS_DS4_PPL_REP_LOG");
-                                   ppl_random_file = p && *p ? fopen(p, "w") : NULL; rname = getenv("LLMS_DS4_PPL_REP_NAME"); if (rname && !*rname) rname = NULL;
-                                   if (ppl_random_state) ((void)0); }
-                    if (ppl_random_state && c == K) {
-                        int phase = 0;
-                        if (randrep) {
-                            const char *a = getenv("LLMS_DS4_ALTW"), *b = getenv("LLMS_DS4_ALT");
-                            if (ppl_random_state != 5 || !ppl_random_file || !rname || strchr(rname, ',') || (a && *a) || (b && *b)) {
-                                ((void)0); return 1;
-                            }
-                            phase = arc4random_uniform(2) ? 1 : -1;
-                            fprintf(ppl_random_file, "R %d %d\n", i, phase); fflush(ppl_random_file);
-                        }
-                        const size_t nf = (size_t)c * (size_t)vocab;
-                        if (ppl_random_held_floats < nf) { free(ppl_random_held_logits); ppl_random_held_logits = malloc(nf * sizeof(float)); ppl_random_held_floats = ppl_random_held_logits ? nf : 0; }
-                        if (ppl_random_held_logits) memcpy(ppl_random_held_logits, rows, nf * sizeof(float));
-                        if (ppl_random_file) fprintf(ppl_random_file, "%d 0 %.3f 0 %d\n", i, (t1.tv_sec - t0.tv_sec) * 1e3 + (t1.tv_nsec - t0.tv_nsec) / 1e6, llms_rep_am(rname));
-                        for (int q = 1; q < ppl_random_state; q++) {
-                            if (randrep) {
-                                const int off = (q == 1 || q == 4) ? phase == 1 : phase == -1;
-                                ds4_gpu_llms_alt_force(off ? rname : "");
-                            }
-                            struct timespec r0, r1; clock_gettime(CLOCK_MONOTONIC, &r0);
-                            const int rr = ds4_session_llms_rerun_rows(session, &tokens.v[i], c, rows);
-                            clock_gettime(CLOCK_MONOTONIC, &r1);
-                            if (randrep && rr != 0) ds4_gpu_llms_alt_force("");
-                            if (rr != 0) { fprintf(stderr, "\nds4: ppl repeat failed at %d (repeat %d, code %d)\n", i, q, rr); return 1; }
-                            double mx = 0.0; if (ppl_random_held_logits) for (size_t z = 0; z < nf; z++) { const double dd = fabs((double)rows[z] - (double)ppl_random_held_logits[z]); if (dd > mx) mx = dd; }
-                            if (ppl_random_file) fprintf(ppl_random_file, "%d %d %.3f %.3g %d\n", i, q, (r1.tv_sec - r0.tv_sec) * 1e3 + (r1.tv_nsec - r0.tv_nsec) / 1e6, mx, llms_rep_am(rname));
-                        }
-                        if (randrep) ds4_gpu_llms_alt_force("");
-                        if (ppl_random_file) fflush(ppl_random_file);
-                    }
-                }
-                {
-                    static int sw_state = -1; static unsigned long long sw_mask; static FILE *sw_log; static float *sw_held; static size_t sw_held_n;
-                    if (sw_state < 0) { const char *e = getenv("LLMS_DS4_ELIDE_SWEEP"); sw_mask = e && *e ? strtoull(e, NULL, 16) : 0ull; const char *p = getenv("LLMS_DS4_ELIDE_SWEEP_LOG");
-                                        sw_log = sw_mask && p && *p ? fopen(p, "w") : NULL; sw_state = sw_mask && sw_log ? 1 : 0;
-                                        if (sw_mask) ((void)0); }
-                    if (sw_state && c == K) {
-                        const size_t nf = (size_t)c * (size_t)vocab;
-                        if (sw_held_n < nf) { free(sw_held); sw_held = malloc(nf * sizeof(float)); sw_held_n = sw_held ? nf : 0; }
-                        if (!sw_held) { fprintf(stderr, "ds4: sweep allocation failed\n"); return 1; }
-                        memcpy(sw_held, rows, nf * sizeof(float));
-                        for (int L = 0; L < 64; L++) {
-                            if (!((sw_mask >> L) & 1ull)) continue;
-                            ds4_llms_elide_sweep_set(L);
-                            const int rr = ds4_session_llms_rerun_rows(session, &tokens.v[i], c, rows);
-                            ds4_llms_elide_sweep_set(-1);
-                            if (rr != 0) { fprintf(stderr, "\nds4: sweep re-run failed at %d layer %d (code %d)\n", i, L, rr); return 1; }
-                            for (int r = 0; r < c; r++) {
-                                const float *hp = sw_held + (size_t)r * vocab, *qp = rows + (size_t)r * vocab;
-                                float hm = -INFINITY, qm = -INFINITY; int ha = 0, qa = 0;
-                                for (int v = 0; v < vocab; v++) { if (hp[v] > hm) { hm = hp[v]; ha = v; } if (qp[v] > qm) { qm = qp[v]; qa = v; } }
-                                double hz = 0.0, qz = 0.0; for (int v = 0; v < vocab; v++) { hz += exp((double)hp[v] - hm); qz += exp((double)qp[v] - qm); }
-                                const double hl = log(hz) + hm, ql = log(qz) + qm; double kl = 0.0;
-                                for (int v = 0; v < vocab; v++) { const double lp = (double)hp[v] - hl; const double pr = exp(lp); if (pr > 0.0) kl += pr * (lp - ((double)qp[v] - ql)); }
-                                fprintf(sw_log, "%d %d %d %.6g %d\n", i, L, r, kl, ha == qa);
-                            }
-                        }
-                        const int rr = ds4_session_llms_rerun_rows(session, &tokens.v[i], c, rows);
-                        if (rr != 0) { fprintf(stderr, "\nds4: sweep restore failed at %d (code %d)\n", i, rr); return 1; }
-                        double mx = 0.0; for (size_t z = 0; z < nf; z++) { const double dd = fabs((double)rows[z] - (double)sw_held[z]); if (dd > mx) mx = dd; }
-                        fprintf(sw_log, "%d -1 restore %.3g\n", i, mx); fflush(sw_log);
-                        memcpy(rows, sw_held, nf * sizeof(float));
-                    }
-                }
-                for (int r = 0; r + 1 < c; r++) {
-                    ds4_session_set_logits(session, rows + (size_t)r * vocab, vocab);
-                    if (!ppl_score_row(session, tokens.v[i + r + 1], &sc, pd, i + r + 1, topk)) { fprintf(stderr, "ds4: failed to score token %d\n", i + r + 1); return 1; }
-                    nll -= (double)sc.logprob;
-                }
-                ds4_session_set_logits(session, rows + (size_t)(c - 1) * vocab, vocab);
-                j += c;
-                if ((j % 256) < c || j >= scored) { fprintf(stderr, "ds4: perplexity (rows %d) scored %d/%d\r", K, j, scored); fflush(stderr); }
-            }
-            if (pd) fclose(pd); if (lf) fclose(lf); free(rows); free(held);
-            fputc('\n', stderr);
-            const double avg_nll = nll / (double)scored;
-            printf("tokens=%d scored=%d nll=%.9f avg_nll=%.9f ppl=%.9f (verify rows %d)\n", tokens.len, scored, nll, avg_nll, exp(avg_nll), K);
-            ds4_session_free(session); ds4_tokens_free(&tokens);
-            return 0;
-        }
-    }
-    int evaluated = 0;
     for (int j = 0; j < scored; j++) {
         const int i = prefix_len + j;
-        static FILE *llms_pd = NULL;
-        static int llms_pd_init = 0;
-        if (!llms_pd_init) {
-            const char *pp = getenv("LLMS_DS4_PPL_LOGPROB_DUMP");
-            llms_pd = pp && *pp ? fopen(pp, "w") : NULL;
-            llms_pd_init = 1;
-        }
         ds4_token_score score;
-        if (!ppl_score_row(session, tokens.v[i], &score, llms_pd, i, topk)) {
+        if (!ds4_session_token_logprob(session, tokens.v[i], &score)) {
             fprintf(stderr, "ds4: failed to score token %d\n", i);
             ds4_session_free(session);
             ds4_tokens_free(&tokens);
             return 1;
         }
         nll -= (double)score.logprob;
-        evaluated++;
-        if (llms_pd) fflush(llms_pd);
 
         if (((j + 1) % 256) == 0 || j + 1 == scored) {
             fprintf(stderr, "ds4: perplexity scored %d/%d\r", j + 1, scored);
             fflush(stderr);
         }
 
-        {
-            static int app_s = -1, app_a = 0; static long app_n = 0;
-            if (app_s < 0) { app_s = 0; const char *e = getenv("LLMS_DS4_PPL_APPEND");
-                             if (e && *e && strchr(e, ':')) { app_s = atoi(e); app_a = atoi(strchr(e, ':') + 1); if (app_s < 1 || app_a < 2) app_s = 0; }
-                             if (app_s) ((void)0); }
-            if (app_s && j + 1 < scored && ((j + 1) % app_s) == 0 && j + app_a < scored) {
-                ds4_tokens pr = {0};
-                for (int q = 0; q < i + app_a; q++) ds4_tokens_push(&pr, tokens.v[q]);
-                const int rc = ds4_session_sync(session, &pr, err, sizeof(err)); ds4_tokens_free(&pr);
-                if (rc != 0) { fprintf(stderr, "\nds4: perplexity append failed at token %d: %s\n", i, err); ds4_session_free(session); ds4_tokens_free(&tokens); return 1; }
-                app_n++; if (app_n == 1) atexit_b(^{ ((void)0); });
-                j += app_a - 1;
-                continue;
-            }
-        }
-        {
-            static int sg_state = -1; static int *sg_a, *sg_b; static int sg_n, sg_k; static long sg_tok;
-            if (sg_state < 0) {
-                sg_state = 0; const char *e = getenv("LLMS_DS4_PPL_SEGMENTS");
-                if (e && *e) {
-                    FILE *f = fopen(e, "r"); if (!f) { fprintf(stderr, "llms FATAL: LLMS_DS4_PPL_SEGMENTS=%s is not readable\n", e); exit(3); }
-                    int a, b, cap = 0; while (fscanf(f, "%d %d", &a, &b) == 2) {
-                        if (b <= a || (sg_n && a < sg_b[sg_n - 1])) { fprintf(stderr, "llms FATAL: LLMS_DS4_PPL_SEGMENTS: segment %d %d is empty or out of order\n", a, b); exit(3); }
-                        if (sg_n == cap) { cap = cap ? cap * 2 : 64; sg_a = realloc(sg_a, sizeof(int) * cap); sg_b = realloc(sg_b, sizeof(int) * cap); }
-                        sg_a[sg_n] = a; sg_b[sg_n] = b; sg_n++; }
-                    fclose(f); sg_state = 1;
-                    atexit_b(^{ ((void)0); });
-                }
-            }
-            while (sg_state == 1 && sg_k < sg_n && sg_a[sg_k] < i) sg_k++;
-            if (sg_state == 1 && sg_k < sg_n && sg_a[sg_k] == i && sg_b[sg_k] < prefix_len + scored) {
-                const int b = sg_b[sg_k]; ds4_tokens pr = {0};
-                for (int q = 0; q < b; q++) ds4_tokens_push(&pr, tokens.v[q]);
-                const int rc = ds4_session_sync(session, &pr, err, sizeof(err)); ds4_tokens_free(&pr);
-                if (rc != 0) { fprintf(stderr, "\nds4: perplexity segment append failed at token %d: %s\n", i, err); ds4_session_free(session); ds4_tokens_free(&tokens); return 1; }
-                sg_tok += b - i; sg_k++;
-                j += b - i - 1;
-                continue;
-            }
-        }
         if (j + 1 < scored && ds4_session_eval(session, tokens.v[i], err, sizeof(err)) != 0) {
             fprintf(stderr, "\nds4: perplexity decode failed at token %d: %s\n", i, err);
             ds4_session_free(session);
@@ -2245,9 +1179,9 @@ static int run_perplexity_file(ds4_engine *engine, const cli_config *cfg) {
     }
     fputc('\n', stderr);
 
-    const double avg_nll = nll / (double)evaluated;
+    const double avg_nll = nll / (double)scored;
     printf("tokens=%d scored=%d nll=%.9f avg_nll=%.9f ppl=%.9f\n",
-           tokens.len, evaluated, nll, avg_nll, exp(avg_nll));
+           tokens.len, scored, nll, avg_nll, exp(avg_nll));
 
     ds4_session_free(session);
     ds4_tokens_free(&tokens);
@@ -2312,7 +1246,7 @@ static int run_generation(ds4_engine *engine, const cli_config *cfg) {
         if (cfg->engine.distributed.role == DS4_DISTRIBUTED_COORDINATOR ||
             cfg->engine.tp.role == DS4_TP_LEADER ||
             getenv("DS4_CLI_FORCE_SESSION") != NULL ||
-            cfg->gen.temperature > 0.0f ||
+            cfg->gen.sampling.temperature > 0.0f || cfg->gen.sampling.presence_penalty != 0.0f ||
             ds4_engine_mtp_draft_tokens(engine) > 1) {
             /* TP leaders always drive the session path: the sync/eval
              * mirroring that keeps the worker in lockstep lives there.
@@ -2631,39 +1565,12 @@ static int run_chat_turn(ds4_engine *engine, cli_config *cfg, repl_chat *chat,
                                      progress.use_color ? cli_prefill_progress_cb : NULL,
                                      progress.use_color ? &progress : NULL);
     cli_dist_busy_set(cfg, true);
-    int sync_rc;
-    {
-        static const char *pf_name = (const char *)1; static int pf_turn;
-        if (pf_name == (const char *)1) { pf_name = getenv("LLMS_DS4_PFPAIR"); if (pf_name && !*pf_name) pf_name = NULL;
-                                          if (pf_name) ((void)0); }
-        ds4_session_snapshot pf_snap = {0}; char pf_err[160] = {0};
-        if (pf_name && cached > 0 && suffix > 0 && chat->image_count == 0 && ds4_session_save_snapshot(chat->session, &pf_snap, pf_err, sizeof pf_err) == 0) {
-            extern void ds4_gpu_llms_alt_force(const char *names);
-            const int off_first = (pf_turn & 1) == 0; double ms_off = -1.0, ms_on = -1.0; sync_rc = 0;
-            static int pf_warm = -1; if (pf_warm < 0) { const char *e = getenv("LLMS_DS4_PFPAIR_WARM"); pf_warm = e && *e ? atoi(e) : 0; if (pf_warm < 0 || pf_warm > 4) pf_warm = 0;
-                                                          if (pf_warm) ((void)0); }
-            for (int k = 0; k < pf_warm + 2 && sync_rc == 0; k++) {
-                const int m = k - pf_warm;
-                const int off = m < 0 ? (k & 1) == 0 : (m == 0 ? off_first : !off_first);
-                ds4_gpu_llms_alt_force(off ? pf_name : "");
-                const double t0 = cli_now_sec();
-                sync_rc = ds4_session_sync_multimodal(chat->session, &chat->transcript, chat->images, chat->image_count, err, sizeof(err));
-                const double dt = (cli_now_sec() - t0) * 1000.0; if (m >= 0) { if (off) ms_off = dt; else ms_on = dt; }
-                if (k < pf_warm + 1 && sync_rc == 0 && ds4_session_load_snapshot(chat->session, &pf_snap, pf_err, sizeof pf_err) != 0) { ((void)0); break; }
-            }
-            ds4_gpu_llms_alt_force("");
-            if (sync_rc == 0 && ms_off >= 0.0 && ms_on >= 0.0) ((void)0);
-            ds4_session_snapshot_free(&pf_snap); pf_turn++;
-        } else {
-            if (pf_name && pf_snap.ptr) ds4_session_snapshot_free(&pf_snap);
-            sync_rc = ds4_session_sync_multimodal(chat->session,
+    int sync_rc = ds4_session_sync_multimodal(chat->session,
                                               &chat->transcript,
                                               chat->images,
                                               chat->image_count,
                                               err,
                                               sizeof(err));
-        }
-    }
     cli_dist_busy_set(cfg, false);
     if (sync_rc != 0) {
         ds4_session_set_progress(chat->session, NULL, NULL);
@@ -2686,6 +1593,7 @@ static int run_chat_turn(ds4_engine *engine, cli_config *cfg, repl_chat *chat,
         .last_output_newline = true,
     };
 
+    ds4_session_begin_sampling(chat->session, cfg->gen.sampling.presence_penalty);
     int max_tokens = cfg->gen.n_predict;
     int room = ds4_session_ctx(chat->session) - ds4_session_pos(chat->session);
     if (room <= 1) max_tokens = 0;
@@ -2694,11 +1602,11 @@ static int run_chat_turn(ds4_engine *engine, cli_config *cfg, repl_chat *chat,
     uint64_t rng = cfg->gen.seed ? cfg->gen.seed :
         ((uint64_t)time(NULL) ^ ((uint64_t)getpid() << 32) ^ (uint64_t)clock());
     int generated = 0;
-    const bool speculative_argmax = cfg->gen.temperature <= 0.0f &&
+    const bool speculative_argmax = cfg->gen.sampling.temperature <= 0.0f &&
         ((ds4_engine_mtp_draft_tokens(engine) > 1 &&
           getenv("DS4_MTP_SPEC_DISABLE") == NULL) ||
          cli_splitkv_spec_requested());
-    const bool greedy_argmax = cfg->gen.temperature <= 0.0f &&
+    const bool greedy_argmax = cfg->gen.sampling.temperature <= 0.0f &&
         cli_greedy_argmax_requested(speculative_argmax);
     bool have_greedy_next = false;
     int greedy_next = -1;
@@ -2710,10 +1618,10 @@ static int run_chat_turn(ds4_engine *engine, cli_config *cfg, repl_chat *chat,
             have_greedy_next = false;
         } else {
             token = ds4_session_sample(chat->session,
-                                       cfg->gen.temperature,
-                                       0,
-                                       cfg->gen.top_p,
-                                       cfg->gen.min_p,
+                                       cfg->gen.sampling.temperature,
+                                       cfg->gen.sampling.top_k,
+                                       cfg->gen.sampling.top_p,
+                                       cfg->gen.sampling.min_p,
                                        &rng);
         }
         if (ds4_token_is_stop_for_think_mode(engine, token, think_mode)) break;
@@ -2725,8 +1633,8 @@ static int run_chat_turn(ds4_engine *engine, cli_config *cfg, repl_chat *chat,
             cli_dist_busy_set(cfg, true);
             ntok = ds4_session_eval_speculative(
                 chat->session, token, max_tokens - generated,
-                ds4_token_eos(engine), cfg->gen.temperature, 0,
-                cfg->gen.top_p, cfg->gen.min_p, &rng,
+                ds4_token_eos(engine), cfg->gen.sampling.temperature, cfg->gen.sampling.top_k,
+                cfg->gen.sampling.top_p, cfg->gen.sampling.min_p, &rng,
                 toks, (int)(sizeof(toks) / sizeof(toks[0])),
                 err, sizeof(err));
             cli_dist_busy_set(cfg, false);
@@ -2736,6 +1644,7 @@ static int run_chat_turn(ds4_engine *engine, cli_config *cfg, repl_chat *chat,
             }
         } else {
             size_t piece_len = 0;
+            ds4_session_note_output(chat->session, token);
             char *piece = ds4_token_text(engine, token, &piece_len);
             ds4_tokens_push(&chat->transcript, token);
             token_printer_write_text(&printer, piece, piece_len);
@@ -2762,6 +1671,7 @@ static int run_chat_turn(ds4_engine *engine, cli_config *cfg, repl_chat *chat,
                 break;
             }
             size_t piece_len = 0;
+            ds4_session_note_output(chat->session, toks[j]);
             char *piece = ds4_token_text(engine, toks[j], &piece_len);
             ds4_tokens_push(&chat->transcript, toks[j]);
             token_printer_write_text(&printer, piece, piece_len);
@@ -2854,6 +1764,7 @@ static int run_repl(ds4_engine *engine, cli_config *cfg) {
                 fprintf(stderr, "ds4: /think N requires V4.1 and a level from 0 to 100\n");
             } else if (repl_chat_apply_think_prefix(engine, &chat, mode)) {
                 cfg->gen.think_mode = mode;
+                cli_apply_model_sampling_defaults(engine, &cfg->gen);
                 printf("Thinking mode: %s.\n", ds4_think_mode_name(mode));
             }
         } else if (!strcmp(cmd, "/think-max")) {
@@ -2862,12 +1773,14 @@ static int run_repl(ds4_engine *engine, cli_config *cfg) {
             if (repl_chat_apply_think_prefix(engine, &chat,
                                               active ? DS4_THINK_MAX : DS4_THINK_HIGH)) {
                 cfg->gen.think_mode = DS4_THINK_MAX;
+                cli_apply_model_sampling_defaults(engine, &cfg->gen);
                 cli_warn_think_max_downgraded(&cfg->gen, "/think-max");
                 printf("Thinking mode: %s.\n", active ? "max" : "high (ctx below 393216)");
             }
         } else if (!strcmp(cmd, "/nothink")) {
             if (repl_chat_apply_think_prefix(engine, &chat, DS4_THINK_NONE)) {
                 cfg->gen.think_mode = DS4_THINK_NONE;
+                cli_apply_model_sampling_defaults(engine, &cfg->gen);
                 puts("Thinking mode: none.");
             }
         } else if (!strncmp(cmd, "/power", 6) && (cmd[6] == '\0' || isspace((unsigned char)cmd[6]))) {
@@ -3027,12 +1940,12 @@ static cli_config parse_options(int argc, char **argv) {
         },
         .gen = {
             .prompt = NULL,
-            .system = "You are a helpful assistant",
+            .system = NULL,
             .n_predict = 50000,
             .ctx_size = 32768,
-            .temperature = DS4_DEFAULT_TEMPERATURE,
-            .top_p = DS4_DEFAULT_TOP_P,
-            .min_p = DS4_DEFAULT_MIN_P,
+            .sampling.temperature = DS4_DEFAULT_TEMPERATURE,
+            .sampling.top_p = DS4_DEFAULT_TOP_P,
+            .sampling.min_p = DS4_DEFAULT_MIN_P,
             .dump_logprobs_top_k = 20,
             .think_mode = DS4_THINK_HIGH,
         },
@@ -3143,18 +2056,26 @@ static cli_config parse_options(int argc, char **argv) {
         } else if (!strcmp(arg, "-c") || !strcmp(arg, "--ctx")) {
             c.gen.ctx_size = parse_int(need_arg(&i, argc, argv, arg), arg);
         } else if (!strcmp(arg, "--temp")) {
-            c.gen.temperature = parse_float_range(need_arg(&i, argc, argv, arg), arg, 0.0f, 100.0f);
-            c.gen.temperature_set = true;
+            c.gen.sampling.temperature = parse_float_range(need_arg(&i, argc, argv, arg), arg, 0.0f, 100.0f);
+            c.gen.sampling.temperature_set = true;
+        } else if (!strcmp(arg, "--top-k")) {
+            c.gen.sampling.top_k = parse_nonnegative_int(need_arg(&i, argc, argv, arg), arg);
+            c.gen.sampling.top_k_set = true;
+        } else if (!strcmp(arg, "--presence-penalty")) {
+            c.gen.sampling.presence_penalty = parse_float_range(need_arg(&i, argc, argv, arg), arg, -2.0f, 2.0f);
+            c.gen.sampling.presence_penalty_set = true;
         } else if (!strcmp(arg, "--top-p")) {
-            c.gen.top_p = parse_float_range(need_arg(&i, argc, argv, arg), arg, 0.0f, 1.0f);
-            c.gen.top_p_set = true;
+            c.gen.sampling.top_p = parse_float_range(need_arg(&i, argc, argv, arg), arg, 0.0f, 1.0f);
+            c.gen.sampling.top_p_set = true;
         } else if (!strcmp(arg, "--min-p")) {
-            c.gen.min_p = parse_float_range(need_arg(&i, argc, argv, arg), arg, 0.0f, 1.0f);
-            c.gen.min_p_set = true;
+            c.gen.sampling.min_p = parse_float_range(need_arg(&i, argc, argv, arg), arg, 0.0f, 1.0f);
+            c.gen.sampling.min_p_set = true;
         } else if (!strcmp(arg, "--seed")) {
             c.gen.seed = parse_u64(need_arg(&i, argc, argv, arg), arg);
         } else if (!strcmp(arg, "--quality")) {
             c.engine.quality = true;
+        } else if (!strcmp(arg, "--ngrams-in-ram")) {
+            c.engine.ngrams_in_ram = true;
         } else if (!strcmp(arg, "--ssd-streaming")) {
             c.engine.ssd_streaming = true;
         } else if (!strcmp(arg, "--ssd-streaming-cold")) {
@@ -3397,6 +2318,7 @@ int main(int argc, char **argv) {
     cfg.engine.context_size = cfg.gen.ctx_size;
     cfg.engine.placement_ctx_hint = cfg.gen.ctx_size;
     ds4_engine *engine = NULL;
+    int open_rc;
     if (cfg.gpu_vram_arg || cfg.gpu_devices_arg) {
         ds4_gpu_config gpu_cfg = {0};
         bool skip_cuda = false;
@@ -3411,11 +2333,7 @@ int main(int argc, char **argv) {
         }
         cfg.engine.backend = skip_cuda ? DS4_BACKEND_CPU : DS4_BACKEND_CUDA;
         if (skip_cuda) {
-            if ((llms_adopted_engine_defaults(&cfg.engine), ds4_engine_open(&engine, &cfg.engine)) != 0) {
-                ds4_dist_options_free(cfg.dist);
-                free(cfg.prompt_owned);
-                return 1;
-            }
+            open_rc = ds4_engine_open(&engine, &cfg.engine);
         } else {
             const bool was_auto =
                 (cfg.gpu_vram_arg && !strcmp(cfg.gpu_vram_arg, "auto")) ||
@@ -3426,17 +2344,15 @@ int main(int argc, char **argv) {
                 fprintf(stdout, "%s\n", layout);
                 fflush(stdout);
             }
-            if (ds4_engine_create_with_gpu_config(&engine, &cfg.engine,
-                                                   &gpu_cfg) != 0) {
-                ds4_dist_options_free(cfg.dist);
-                free(cfg.prompt_owned);
-                return 1;
-            }
+            open_rc = ds4_engine_create_with_gpu_config(&engine, &cfg.engine, &gpu_cfg);
         }
-    } else if ((llms_adopted_engine_defaults(&cfg.engine), ds4_engine_open(&engine, &cfg.engine)) != 0) {
+    } else {
+        open_rc = ds4_engine_open(&engine, &cfg.engine);
+    }
+    if (open_rc != 0) {
         ds4_dist_options_free(cfg.dist);
         free(cfg.prompt_owned);
-        return 1;
+        return open_rc == DS4_ENGINE_COMMAND_COMPLETE ? 0 : 1;
     }
     if (ds4_think_mode_level(cfg.gen.think_mode) >= 0 && !ds4_engine_is_deepseek41(engine)) {
         fprintf(stderr, "ds4: --think-level requires a DeepSeek V4.1 model\n");
@@ -3446,6 +2362,7 @@ int main(int argc, char **argv) {
         free(cfg.prompt_owned);
         return 2;
     }
+    if (!cfg.gen.system && !ds4_engine_is_qwen4_35b(engine)) cfg.gen.system = "You are a helpful assistant";
     cli_apply_model_sampling_defaults(engine, &cfg.gen);
     if (cfg.engine.tp.role == DS4_TP_WORKER) {
         int rc = ds4_tp_worker_run(engine, &cfg.engine.tp);
@@ -3490,9 +2407,9 @@ int main(int argc, char **argv) {
             .dump_logprobs_top_k = cfg.gen.dump_logprobs_top_k,
             .n_predict = cfg.gen.n_predict,
             .ctx_size = cfg.gen.ctx_size,
-            .temperature = cfg.gen.temperature,
-            .top_p = cfg.gen.top_p,
-            .min_p = cfg.gen.min_p,
+            .temperature = cfg.gen.sampling.temperature,
+            .top_p = cfg.gen.sampling.top_p,
+            .min_p = cfg.gen.sampling.min_p,
             .seed = cfg.gen.seed,
             .think_mode = cfg.gen.think_mode,
         };
@@ -3521,8 +2438,7 @@ int main(int argc, char **argv) {
                                         cfg.gen.imatrix_max_tokens,
                                         cfg.gen.imatrix_min_expert_samples);
     } else if (cfg.gen.perplexity_file_path) {
-        const char *pairs = getenv("LLMS_DS4_SCORE_PAIRS");
-        rc = pairs && !strcmp(pairs, "1") ? run_score_pairs(engine, &cfg) : run_perplexity_file(engine, &cfg);
+        rc = run_perplexity_file(engine, &cfg);
     } else if (cfg.gen.prompt == NULL) {
         rc = run_repl(engine, &cfg);
     } else {

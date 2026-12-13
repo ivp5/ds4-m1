@@ -1,0 +1,89 @@
+--- a/ds4.c
++++ b/ds4.c
+@@ -74,9 +74,12 @@
+ #define MEMGUARD_RESERVE_GIB 4.0        /* admission: what must stay free after the plan */
+-#define MEMGUARD_SWAP_GIB 5.0           /* llms MG_SWAP: swap used at or above it refuses the start, fires the watchdog, makes the guardian drop the cache */
++#define MEMGUARD_SWAP_GIB 3.25           /* llms MG_SWAP: swap used at or above it refuses the start, fires the watchdog, makes the guardian drop the cache */
+ #define ENGINE_FIXED_GIB 4.6          /* engine memory beside the slabs: static buffers 2.61 + DSP bank 1.19 + DSP support 0.63 + 0.17 */
+ #define FILE_HOT_GIB 5.9       /* file-backed weights read every step: Q4L copies 4.19 + static tensors 1.72 */
+-#define OTHER_APPS_FACTOR 0.5        /* other processes' anonymous memory, counted at 2x compression */
++/* Captured by the constructor before starting the sole monitor. */
++static uint64_t initial_swapouts, compression_history[4];
++static double initial_swap_bytes, initial_compressions;
++static int watch_static;
+ static int memguard_test_mode;
+ static int engine_lock_fd = -1;
+-typedef struct { double phys, free, spec, inact, wired, purg, ext, intl, comp, seg_frac, reus, swap, comps; int level; } vm_snapshot;
++typedef struct { double phys, free, spec, inact, wired, purg, ext, intl, comp, seg_frac, reus, swap, comps; int level; uint64_t swapouts; } vm_snapshot;
+ static uint64_t sysctl_u64(const char *name) {
+@@ -89,3 +92,7 @@
+     vm_statistics64_data_t vs; mach_msg_type_number_t n = HOST_VM_INFO64_COUNT;
+-    if (host_statistics64(mach_host_self(), HOST_VM_INFO64, (host_info64_t)&vs, &n) != KERN_SUCCESS) return -1;
++    mach_port_t host = mach_host_self();
++    kern_return_t rc = host_statistics64(host, HOST_VM_INFO64, (host_info64_t)&vs, &n);
++    mach_port_deallocate(mach_task_self(), host);
++    if (rc != KERN_SUCCESS || n < HOST_VM_INFO64_COUNT) return -1;
++    o->swapouts = vs.swapouts;
+     const double pg = (double)vm_kernel_page_size;
+@@ -95,3 +102,4 @@
+     o->comps = (double)vs.compressions;
+-    { struct xsw_usage xs; size_t xz = sizeof xs; o->swap = sysctlbyname("vm.swapusage", &xs, &xz, NULL, 0) == 0 ? (double)xs.xsu_used : 0.0; }
++    { struct xsw_usage xs; size_t xz = sizeof xs; if (sysctlbyname("vm.swapusage", &xs, &xz, NULL, 0)) return -1;
++      o->swap = (double)xs.xsu_used; }
+     o->reus = (double)sysctl_u64("vm.page_reusable_count") * pg;
+@@ -128,3 +136,3 @@
+ static const char *wired_swap_rule(const vm_snapshot *v) {
+-    if (v->swap >= (memguard_test_mode == 5 ? 0.0 : MEMGUARD_SWAP_GIB * BYTES_PER_GIB)) return memguard_test_mode == 5 ? "TEST swap" : "swap used >= 5 GiB";
++    if (memguard_test_mode == 5 || (watch_static ? v->swap > initial_swap_bytes : v->swap >= MEMGUARD_SWAP_GIB * BYTES_PER_GIB)) return memguard_test_mode == 5 ? "TEST swap" : "swap exceeded admission limit";
+     if (v->wired >= v->phys - (memguard_test_mode == 6 ? v->phys : MEMGUARD_RESERVE_GIB * BYTES_PER_GIB)) return memguard_test_mode == 6 ? "TEST wired" : "wired >= physical memory - 4 GiB";
+@@ -143,8 +151,20 @@
+     (void)arg;
++    unsigned next = 0;
+     for (;;) {
+-        vm_snapshot v;
+-        if (sample_vm(&v) == 0) {
+-            const char *why = NULL;
+-            if (memguard_test_mode == 3) why = "TEST watch";
+-            else why = wired_swap_rule(&v);
++        vm_snapshot v = {0};
++        {
++            const char *why = "cannot read VM counters";
++            if (sample_vm(&v) == 0) {
++                uint64_t now = (uint64_t)v.comps, first = compression_history[next];
++                compression_history[next] = now;
++                next = (next + 1) & 3;
++                if (memguard_test_mode == 3) why = "TEST watch";
++                else if (watch_static && (v.comps - initial_compressions) * vm_kernel_page_size >= 16 * 1024 * 1024)
++                    why = "16 MiB compressed during quiet-swap run";
++                else if (v.swapouts != initial_swapouts) why = "new swapout";
++                else if (v.swap - initial_swap_bytes >= 1.5 * BYTES_PER_GIB) why = "swap grew by 1.5 GiB";
++                else if (now < first || now - first >= (64 * 1024 * 1024) / vm_kernel_page_size)
++                    why = "compression burst";
++                else why = wired_swap_rule(&v);
++            }
+             if (why) {
+@@ -189,5 +209,4 @@
+     const double apps = intl > ours + reus ? intl - ours - reus : 0.0;
+-    const double factor = 0.0; (void)ours;
+-    (void)comp;
+-    return phys - (wired + slabs + ENGINE_FIXED_GIB * BYTES_PER_GIB) - FILE_HOT_GIB * BYTES_PER_GIB - factor * apps;
++    return phys - (wired + slabs + ENGINE_FIXED_GIB * BYTES_PER_GIB)
++                - FILE_HOT_GIB * BYTES_PER_GIB - apps - comp;
+ }
+@@ -314,3 +333,16 @@
+     vm_snapshot v; if (sample_vm(&v) != 0) memguard_refuse("cannot read the VM statistics", NULL, 77);
++    const char *quiet = getenv("DS4_M1_QUIET_SWAP");
++    if (quiet && !strcmp(quiet, "1")) {
++        vm_snapshot a = v;
++        if (usleep(500000) || sample_vm(&v) || a.swapouts != v.swapouts ||
++            a.comps != v.comps || v.swap > a.swap)
++            memguard_refuse("system is not quiet", NULL, 77);
++        initial_swap_bytes = v.swap;
++        watch_static = 1;
++    }
+     const char *why = memory_scarce_now(&v); if (why) memguard_refuse(why, &v, 77);
++    initial_swapouts = v.swapouts;
++    initial_compressions = v.comps;
++    initial_swap_bytes = v.swap;
++    for (int i = 0; i < 4; ++i) compression_history[i] = (uint64_t)v.comps;
+     {
