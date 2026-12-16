@@ -1634,7 +1634,7 @@ clean:
 	rm -f tests/test_metal_qwen4_mxfp4_stage
 
 # The active tokenizer includes generated Unicode classes.
-ds4.o ds4_cpu.o ds4_cpu_test_hooks.o: ds4_qwen4_unicode.inc
+ds4.o ds4_cpu.o ds4_cpu_test_hooks.o: ds4_qwen4_unicode.inc ds4_streaming_hotlist.inc ds4_streaming_hotlist_glm52.inc
 
 ds4_verify_test_hooks.o: ds4.c ds4.h ds4_deepseek41_dspark.h ds4_gpu.h
 	$(CC) $(filter-out -ffast-math,$(CFLAGS)) -DDS4_TEST_HOOKS -Wno-unused-function -c -o $@ $<
@@ -1707,7 +1707,7 @@ hy4-demo: hy4
 
 ds4_agent.o ds4_agent_test.o: ds4_gpu_args.h ds4_gpu_mgpu.h ds4_tool_text.h agent_check.h agent_trial_options.h agent_workspace.h agent_workspace.inc agent_file_tools.h
 ds4_agent.o: hy4/agent.inc hy4/agent.h hy4/chat.h
-ds4_server.o ds4_test.o: hy4/agent.h hy4/chat.h hy4/server.inc
+ds4_server.o ds4_test.o: hy4/agent.h hy4/chat.h hy4/server.inc ds4_gpu_args.h ds4_tool_text.h
 
 hy4dsserve: ds4
 	ln -f ds4 $@
