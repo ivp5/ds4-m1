@@ -11,6 +11,7 @@
 
 #include <ctype.h>
 #include <dirent.h>
+#include <limits.h>
 #include <errno.h>
 #include <math.h>
 #include <stdarg.h>
@@ -55,12 +56,6 @@
  * density to evict them. */
 #define KV_CACHE_ANCHOR_REASON_SCORE_FACTOR 2.0
 
-typedef struct {
-    char *ptr;
-    size_t len;
-    size_t cap;
-} kv_buf;
-
 static void kv_die(const char *msg) {
     fprintf(stderr, "ds4-kvstore: %s\n", msg);
     exit(1);
@@ -82,52 +77,6 @@ static char *kv_xstrdup(const char *s) {
     size_t n = strlen(s);
     char *p = kv_xmalloc(n + 1);
     memcpy(p, s, n + 1);
-    return p;
-}
-
-static void kv_buf_reserve(kv_buf *b, size_t add) {
-    if (add > SIZE_MAX - b->len - 1) kv_die("buffer overflow");
-    size_t need = b->len + add + 1;
-    if (need <= b->cap) return;
-    size_t cap = b->cap ? b->cap * 2 : 256;
-    while (cap < need) cap *= 2;
-    b->ptr = kv_xrealloc(b->ptr, cap);
-    b->cap = cap;
-}
-
-static void kv_buf_append(kv_buf *b, const void *p, size_t n) {
-    kv_buf_reserve(b, n);
-    memcpy(b->ptr + b->len, p, n);
-    b->len += n;
-    b->ptr[b->len] = '\0';
-}
-
-static void kv_buf_putc(kv_buf *b, char c) {
-    kv_buf_append(b, &c, 1);
-}
-
-static void kv_buf_puts(kv_buf *b, const char *s) {
-    kv_buf_append(b, s, strlen(s));
-}
-
-static void kv_buf_printf(kv_buf *b, const char *fmt, ...) {
-    va_list ap;
-    va_start(ap, fmt);
-    va_list ap2;
-    va_copy(ap2, ap);
-    int n = vsnprintf(NULL, 0, fmt, ap);
-    va_end(ap);
-    if (n < 0) kv_die("vsnprintf failed");
-    kv_buf_reserve(b, (size_t)n);
-    vsnprintf(b->ptr + b->len, b->cap - b->len, fmt, ap2);
-    va_end(ap2);
-    b->len += (size_t)n;
-}
-
-static char *kv_buf_take(kv_buf *b) {
-    if (!b->ptr) return kv_xstrdup("");
-    char *p = b->ptr;
-    memset(b, 0, sizeof(*b));
     return p;
 }
 
@@ -279,6 +228,12 @@ static void sha1_update(sha1_ctx *c, const void *ptr, size_t len) {
     const uint8_t *p = ptr;
     c->bytes += len;
     while (len != 0) {
+        if (!c->used && len >= 64) {
+            sha1_transform(c, p);
+            p += 64;
+            len -= 64;
+            continue;
+        }
         size_t n = 64 - c->used;
         if (n > len) n = len;
         memcpy(c->block + c->used, p, n);
@@ -294,10 +249,8 @@ static void sha1_update(sha1_ctx *c, const void *ptr, size_t len) {
 
 static void sha1_final(sha1_ctx *c, uint8_t out[20]) {
     uint64_t bits = c->bytes * 8;
-    uint8_t one = 0x80;
-    uint8_t zero = 0;
-    sha1_update(c, &one, 1);
-    while (c->used != 56) sha1_update(c, &zero, 1);
+    static const uint8_t pad[64] = {0x80};
+    sha1_update(c, pad, (c->used < 56 ? 56 : 120) - c->used);
     uint8_t len[8];
     for (int i = 0; i < 8; i++) len[7 - i] = (uint8_t)(bits >> (8 * i));
     sha1_update(c, len, sizeof(len));
@@ -338,11 +291,12 @@ bool ds4_kvstore_sha_hex_name(const char *name, char sha[41]) {
 }
 
 char *ds4_kvstore_path_join(const char *dir, const char *name) {
-    kv_buf b = {0};
-    kv_buf_puts(&b, dir);
-    if (b.len == 0 || b.ptr[b.len - 1] != '/') kv_buf_putc(&b, '/');
-    kv_buf_puts(&b, name);
-    return kv_buf_take(&b);
+    size_t n = strlen(dir), m = strlen(name)+1;
+    char *path = kv_xmalloc(n+1+m);
+    memcpy(path,dir,n);
+    if (!n || dir[n-1] != '/') path[n++] = '/';
+    memcpy(path+n,name,m);
+    return path;
 }
 
 char *ds4_kvstore_path_for_sha(ds4_kvstore *kc, const char sha[41]) {
@@ -445,28 +399,26 @@ bool ds4_kvstore_read_header(FILE *fp, ds4_kvstore_entry *e,
     return e->tokens != 0 && ds4_kvstore_quant_bits_supported(e->quant_bits);
 }
 
+bool ds4_kvstore_read_sized(FILE *fp, ds4_kvstore_entry *e) {
+    struct stat st;
+    uint32_t n;
+    if (fstat(fileno(fp), &st) || !S_ISREG(st.st_mode) ||
+        !ds4_kvstore_read_header(fp,e,&n)) return false;
+    e->file_size = (uint64_t)st.st_size;
+    uint64_t pos = DS4_KVSTORE_FIXED_HEADER + 4ull + n;
+    return pos <= e->file_size && e->payload_bytes <= e->file_size-pos;
+}
+
 bool ds4_kvstore_read_entry_file(const char *path, const char sha[41],
                                  ds4_kvstore_entry *out) {
-    struct stat st;
-    if (stat(path, &st) != 0 ||
-        st.st_size < (off_t)(DS4_KVSTORE_FIXED_HEADER + 4))
-        return false;
     FILE *fp = fopen(path, "rb");
     if (!fp) return false;
     ds4_kvstore_entry e = {0};
-    uint32_t text_bytes = 0;
-    bool ok = ds4_kvstore_read_header(fp, &e, &text_bytes);
+    bool ok = ds4_kvstore_read_sized(fp,&e);
     fclose(fp);
     if (!ok) return false;
-    const uint64_t fixed = DS4_KVSTORE_FIXED_HEADER + 4ull;
-    if (UINT64_MAX - fixed < (uint64_t)text_bytes ||
-        UINT64_MAX - fixed - (uint64_t)text_bytes < e.payload_bytes)
-        return false;
-    const uint64_t expected = fixed + (uint64_t)text_bytes + e.payload_bytes;
-    if ((uint64_t)st.st_size < expected) return false;
     memcpy(e.sha, sha, 41);
     e.path = kv_xstrdup(path);
-    e.file_size = (uint64_t)st.st_size;
     *out = e;
     return true;
 }
@@ -503,13 +455,38 @@ bool ds4_kvstore_touch_file(const char *path, uint32_t hits) {
         ok = fseek(fp, 0, SEEK_SET) == 0 &&
              fwrite(h, 1, sizeof(h), fp) == sizeof(h);
     }
-    fclose(fp);
-    return ok;
+    return fclose(fp) == 0 && ok;
 }
 
-static bool kv_cache_incoming_supersedes_continued(
-        const ds4_kvstore_entry *e,
-        const ds4_kvstore_eviction_context *incoming) {
+/* Visit keys by prefix length. One streaming hash plus at most two final
+ * compression blocks per key. No prompt copying or index invalidation. */
+typedef struct { ds4_kvstore_entry *e; double score; } kv_rank;
+
+static int kv_by_length(const void *a, const void *b) {
+    uint64_t x = ((const kv_rank *)a)->e->text_bytes;
+    uint64_t y = ((const kv_rank *)b)->e->text_bytes;
+    return (x > y) - (x < y);
+}
+
+static kv_rank *kv_ranks(ds4_kvstore *kc, bool sort) {
+    kv_rank *r = kv_xmalloc((size_t)kc->len * sizeof(*r));
+    for (int i=0; i<kc->len; i++) r[i].e = &kc->entry[i];
+    if (sort && kc->len > 1) qsort(r,kc->len,sizeof(*r),kv_by_length);
+    return r;
+}
+
+static bool kv_prefix_matches(sha1_ctx *h, const char *text, const ds4_kvstore_entry *e) {
+    sha1_update(h,text+h->bytes,e->text_bytes-h->bytes);
+    sha1_ctx end = *h;
+    uint8_t hash[20];
+    char sha[41];
+    sha1_final(&end,hash);
+    hex20(hash,sha);
+    return !strcmp(sha,e->sha);
+}
+
+static bool kv_supersedes(const ds4_kvstore_entry *e,
+        const ds4_kvstore_eviction_context *incoming, sha1_ctx *h) {
     if (!e || !incoming || !incoming->text) return false;
     if (e->reason != DS4_KVSTORE_REASON_CONTINUED) return false;
     if (e->text_bytes == 0 || e->text_bytes > SIZE_MAX) return false;
@@ -522,11 +499,7 @@ static bool kv_cache_incoming_supersedes_continued(
      * the reverse.  The incoming checkpoint dominates this one only if it is at
      * least as widely reusable. */
     if (incoming->ctx_size > e->ctx_size) return false;
-
-    char prefix_sha[41];
-    ds4_kvstore_sha1_bytes_hex(incoming->text, (size_t)e->text_bytes,
-                               prefix_sha);
-    return !strcmp(prefix_sha, e->sha);
+    return kv_prefix_matches(h,incoming->text,e);
 }
 
 static bool kv_cache_reason_is_anchor(uint8_t reason) {
@@ -535,13 +508,9 @@ static bool kv_cache_reason_is_anchor(uint8_t reason) {
            reason == DS4_KVSTORE_REASON_SHUTDOWN;
 }
 
-double ds4_kvstore_entry_eviction_score(
-        const ds4_kvstore_entry *e,
-        const ds4_tokens *live,
-        uint64_t now,
-        const ds4_kvstore_eviction_context *incoming) {
-    if (!e || e->file_size == 0) return 0.0;
-    (void)live;
+static double kv_score(const ds4_kvstore_entry *e, uint64_t now,
+                       const ds4_kvstore_eviction_context *incoming, sha1_ctx *h) {
+    if (!e || !e->file_size) return 0;
     double effective_hits = (double)e->hits;
     uint64_t used_at = e->last_used ? e->last_used : e->created_at;
     if (used_at == 0) {
@@ -555,18 +524,33 @@ double ds4_kvstore_entry_eviction_score(
                    (double)e->tokens / (double)e->file_size;
     if (kv_cache_reason_is_anchor(e->reason))
         score *= KV_CACHE_ANCHOR_REASON_SCORE_FACTOR;
-    if (kv_cache_incoming_supersedes_continued(e, incoming)) {
-        double h = effective_hits > 0.0 ?
-            effective_hits / (effective_hits + 1.0) : 0.0;
+    if (kv_supersedes(e,incoming,h)) {
         score *= KV_CACHE_CONTINUED_PREFIX_MIN_FACTOR +
-                 KV_CACHE_CONTINUED_PREFIX_HIT_FACTOR * h;
+                 KV_CACHE_CONTINUED_PREFIX_HIT_FACTOR * (effective_hits/(effective_hits+1));
     }
     return score;
 }
 
-void ds4_kvstore_evict(ds4_kvstore *kc, const ds4_tokens *live,
-                       uint64_t extra_bytes,
-                       const ds4_kvstore_eviction_context *incoming) {
+double ds4_kvstore_entry_eviction_score(
+        const ds4_kvstore_entry *e,
+        const ds4_tokens *live,
+        uint64_t now,
+        const ds4_kvstore_eviction_context *incoming) {
+    (void)live;
+    sha1_ctx h;
+    sha1_init(&h);
+    return kv_score(e,now,incoming,&h);
+}
+
+static int kv_by_cost(const void *a, const void *b) {
+    const kv_rank *x=a, *y=b;
+    if (x->score != y->score) return x->score < y->score ? -1 : 1;
+    if (x->e->last_used != y->e->last_used) return x->e->last_used < y->e->last_used ? -1 : 1;
+    return (x->e > y->e) - (x->e < y->e);
+}
+
+static void kv_evict_except(ds4_kvstore *kc, const char *keep, uint64_t extra_bytes,
+                            const ds4_kvstore_eviction_context *incoming) {
     if (!kc->enabled || kc->budget_bytes == 0) return;
     if (extra_bytes > kc->budget_bytes) return;
     kv_cache_refresh(kc);
@@ -574,42 +558,39 @@ void ds4_kvstore_evict(ds4_kvstore *kc, const ds4_tokens *live,
     uint64_t total = 0;
     for (int i = 0; i < kc->len; i++) total += kc->entry[i].file_size;
     const uint64_t target = kc->budget_bytes - extra_bytes;
-    while (total > target && kc->len > 0) {
-        int victim = 0;
-        double victim_score =
-            ds4_kvstore_entry_eviction_score(&kc->entry[0], live, now,
-                                             incoming);
-        for (int i = 1; i < kc->len; i++) {
-            double score =
-                ds4_kvstore_entry_eviction_score(&kc->entry[i], live, now,
-                                                 incoming);
-            if (score < victim_score ||
-                (score == victim_score &&
-                 kc->entry[i].last_used < kc->entry[victim].last_used))
-            {
-                victim = i;
-                victim_score = score;
-            }
+    if (total <= target) return;
+    sha1_ctx h;
+    sha1_init(&h);
+    kv_rank *order = kv_ranks(kc,incoming && incoming->text);
+    for (int i = 0; i < kc->len; i++)
+        order[i].score = kv_score(order[i].e,now,incoming,&h);
+    qsort(order,kc->len,sizeof(*order),kv_by_cost);
+    for (int i = 0; i < kc->len && total > target; i++) {
+        ds4_kvstore_entry *e = order[i].e;
+        if (keep && !strcmp(e->path,keep)) continue;
+        if (unlink(e->path) && errno != ENOENT) {
+            kv_logf(kc,DS4_KVSTORE_LOG_WARNING,"%s: cannot evict %s: %s",
+                    kv_log_name(kc),e->path,strerror(errno));
+            continue;
         }
-        ds4_kvstore_entry e = kc->entry[victim];
-        if (unlink(e.path) == 0) {
-            kv_logf(kc, DS4_KVSTORE_LOG_KVCACHE,
-                    "%s: kv cache evicted reason=disk-cache-full tokens=%u hits=%u size=%.2f MiB file=%s",
-                    kv_log_name(kc),
-                    e.tokens,
-                    e.hits,
-                    (double)e.file_size / (1024.0 * 1024.0),
-                    e.path ? e.path : "?");
-            if (total >= e.file_size) total -= e.file_size;
-            else total = 0;
-        } else {
-            total = 0;
-        }
-        ds4_kvstore_entry_free(&e);
-        memmove(kc->entry + victim, kc->entry + victim + 1,
-                (size_t)(kc->len - victim - 1) * sizeof(kc->entry[0]));
-        kc->len--;
+        kv_logf(kc,DS4_KVSTORE_LOG_KVCACHE,
+                "%s: kv cache evicted reason=disk-cache-full tokens=%u hits=%u size=%.2f MiB file=%s",
+                kv_log_name(kc),e->tokens,e->hits,(double)e->file_size/(1024*1024),e->path);
+        total -= e->file_size;
+        ds4_kvstore_entry_free(e);
     }
+    free(order);
+    int n = 0;
+    for (int i = 0; i < kc->len; i++)
+        if (kc->entry[i].path) kc->entry[n++] = kc->entry[i];
+    kc->len = n;
+}
+
+void ds4_kvstore_evict(ds4_kvstore *kc, const ds4_tokens *live,
+                       uint64_t extra_bytes,
+                       const ds4_kvstore_eviction_context *incoming) {
+    (void)live;
+    kv_evict_except(kc,NULL,extra_bytes,incoming);
 }
 
 bool ds4_kvstore_open(ds4_kvstore *kc, const char *dir, uint64_t budget_mb,
@@ -618,7 +599,7 @@ bool ds4_kvstore_open(ds4_kvstore *kc, const char *dir, uint64_t budget_mb,
                       void (*log)(void *ud, ds4_kvstore_log_type type, const char *msg),
                       void *log_ud) {
     memset(kc, 0, sizeof(*kc));
-    if (!dir) return false;
+    if (!dir || budget_mb > (UINT64_MAX>>20)) return false;
     kc->log_name = log_name;
     kc->log = log;
     kc->log_ud = log_ud;
@@ -659,15 +640,7 @@ void ds4_kvstore_close(ds4_kvstore *kc) {
 char *ds4_kvstore_render_tokens_text(ds4_engine *engine,
                                      const ds4_tokens *tokens,
                                      size_t *out_len) {
-    kv_buf b = {0};
-    for (int i = 0; i < tokens->len; i++) {
-        size_t len = 0;
-        char *piece = ds4_token_text(engine, tokens->v[i], &len);
-        kv_buf_append(&b, piece, len);
-        free(piece);
-    }
-    if (out_len) *out_len = b.len;
-    return kv_buf_take(&b);
+    return ds4_decode_span(engine,tokens->v,tokens->len,out_len);
 }
 
 bool ds4_kvstore_byte_prefix_match(const char *text, size_t text_len,
@@ -677,15 +650,11 @@ bool ds4_kvstore_byte_prefix_match(const char *text, size_t text_len,
 }
 
 void ds4_kvstore_tokens_copy_prefix(ds4_tokens *dst, const ds4_tokens *src, int n) {
-    dst->len = 0;
-    if (!src) return;
-    if (n > src->len) n = src->len;
-    for (int i = 0; i < n; i++) ds4_tokens_push(dst, src->v[i]);
-}
-
-static void tokens_append(ds4_tokens *dst, const ds4_tokens *src) {
-    if (!dst || !src) return;
-    for (int i = 0; i < src->len; i++) ds4_tokens_push(dst, src->v[i]);
+    ds4_tokens slice = src ? *src : (ds4_tokens){0};
+    if (n < 0) n = 0;
+    if (slice.len > n) slice.len = n;
+    if (src == dst || !slice.len) dst->len = slice.len;
+    else ds4_tokens_copy(dst,&slice);
 }
 
 void ds4_kvstore_build_prompt_from_exact_prefix_and_text_suffix(
@@ -695,18 +664,15 @@ void ds4_kvstore_build_prompt_from_exact_prefix_and_text_suffix(
         ds4_tokens *out) {
     ds4_tokens_copy(out, exact_prefix);
 
-    ds4_tokens suffix = {0};
     /* The suffix may start with DS4 chat markers such as <｜User｜> or
      * </think>, so use the rendered-chat tokenizer, not plain text BPE. */
-    ds4_tokenize_rendered_chat(engine, suffix_text ? suffix_text : "", &suffix);
-    tokens_append(out, &suffix);
-    ds4_tokens_free(&suffix);
+    ds4_tokenize_rendered_chat(engine, suffix_text, out);
 }
 
 int ds4_kvstore_store_len(const ds4_kvstore *kc, int tokens) {
     const int trim = kc->opt.boundary_trim_tokens;
     const int align = kc->opt.boundary_align_tokens;
-    if (tokens > kc->opt.min_tokens + trim) {
+    if (trim >= 0 && (int64_t)tokens > (int64_t)kc->opt.min_tokens + trim) {
         int stable = tokens - trim;
         if (align > 0) stable -= stable % align;
         if (stable >= kc->opt.min_tokens) return stable;
@@ -735,13 +701,10 @@ int ds4_kvstore_chat_anchor_pos(const ds4_kvstore *kc,
 
 static int kv_cache_continued_step(const ds4_kvstore *kc) {
     if (!kc->enabled || kc->opt.continued_interval_tokens <= 0) return 0;
-    int step = kc->opt.continued_interval_tokens;
+    int64_t step = kc->opt.continued_interval_tokens;
     const int align = kc->opt.boundary_align_tokens;
-    if (align > 0) {
-        step = ((step + align - 1) / align) * align;
-        if (step <= 0) step = align;
-    }
-    return step;
+    if (align > 0) step = ((step+align-1)/align)*align;
+    return step <= INT_MAX ? (int)step : 0;
 }
 
 int ds4_kvstore_continued_store_target(const ds4_kvstore *kc, int live_tokens) {
@@ -760,7 +723,7 @@ void ds4_kvstore_note_store(ds4_kvstore *kc, int tokens) {
 }
 
 int ds4_kvstore_suppress_continued_store(ds4_kvstore *kc, int tokens) {
-    if (ds4_kvstore_continued_store_target(kc, tokens) != tokens) return -1;
+    if (tokens <= 0 || ds4_kvstore_continued_store_target(kc,tokens) != tokens) return -1;
     int old = kc->continued_last_store_tokens;
     ds4_kvstore_note_store(kc, tokens);
     return old;
@@ -779,23 +742,11 @@ static bool kv_cache_file_size_bytes(uint64_t text_bytes,
                                      uint64_t trailer_bytes,
                                      uint64_t *file_bytes) {
     const uint64_t fixed = DS4_KVSTORE_FIXED_HEADER + 4ull;
-    if (UINT64_MAX - fixed < text_bytes ||
+    if (text_bytes > UINT32_MAX ||
         UINT64_MAX - fixed - text_bytes < payload_bytes ||
         UINT64_MAX - fixed - text_bytes - payload_bytes < trailer_bytes)
         return false;
     if (file_bytes) *file_bytes = fixed + text_bytes + payload_bytes + trailer_bytes;
-    return true;
-}
-
-static bool kv_cache_budget_required(uint64_t file_bytes,
-                                     uint64_t *required_bytes) {
-    /* The serialized size is deterministic for one snapshot, including the
-     * optional trailer.  Reserve 1% headroom so filesystem/accounting surprises
-     * cannot produce a file that is immediately removed by the budget pass. */
-    uint64_t slack = file_bytes / 100u;
-    if (file_bytes % 100u) slack++;
-    if (UINT64_MAX - file_bytes < slack) return false;
-    if (required_bytes) *required_bytes = file_bytes + slack;
     return true;
 }
 
@@ -810,62 +761,19 @@ bool ds4_kvstore_file_size_fits(const ds4_kvstore *kc,
                                   &file_bytes))
         return false;
     if (file_bytes_out) *file_bytes_out = file_bytes;
-    if (!kc || kc->budget_bytes == 0) return true;
-    uint64_t required = 0;
-    if (!kv_cache_budget_required(file_bytes, &required)) return false;
-    if (required_bytes_out) *required_bytes_out = required;
-    return required <= kc->budget_bytes;
+    if (required_bytes_out) *required_bytes_out = file_bytes;
+    return !kc || !kc->budget_bytes || file_bytes <= kc->budget_bytes;
 }
 
-static bool kv_cache_file_text_matches(const char *path, const char sha[41],
-                                       const char *text, size_t text_len) {
-    if (text_len > UINT32_MAX) return false;
-    FILE *fp = fopen(path, "rb");
-    if (!fp) return false;
-
-    ds4_kvstore_entry hdr = {0};
-    uint32_t text_bytes = 0;
-    bool ok = ds4_kvstore_read_header(fp, &hdr, &text_bytes) &&
-              text_bytes == (uint32_t)text_len;
-    char *stored = NULL;
-    if (ok) {
-        stored = kv_xmalloc((size_t)text_bytes + 1);
-        ok = fread(stored, 1, text_bytes, fp) == text_bytes;
-    }
-    fclose(fp);
-    if (!ok) {
-        free(stored);
-        return false;
-    }
-
-    char stored_sha[41];
-    ds4_kvstore_sha1_bytes_hex(stored, text_bytes, stored_sha);
-    ok = !strcmp(stored_sha, sha) &&
-         (text_len == 0 || memcmp(stored, text, text_len) == 0);
-    free(stored);
-    return ok;
-}
-
-static bool kv_cache_existing_compatible(ds4_kvstore *kc, const char *path,
-                                         const char sha[41],
-                                         const char *text, size_t text_len,
-                                         int model_id, int quant_bits, int ctx_size) {
-    if (access(path, F_OK) != 0) return false;
-    ds4_kvstore_entry e = {0};
-    if (!ds4_kvstore_read_entry_file(path, sha, &e)) return false;
-    bool compatible = e.model_id == (uint8_t)model_id &&
-                      (!kc->reject_different_quant ||
-                       e.quant_bits == (uint8_t)quant_bits) &&
-                      e.ctx_size <= (uint32_t)ctx_size &&
-                      kv_cache_file_text_matches(path, sha, text, text_len);
-    ds4_kvstore_entry_free(&e);
-    if (!compatible) {
-        if (unlink(path) == 0) {
-            kv_logf(kc, DS4_KVSTORE_LOG_KVCACHE,
-                    "%s: kv cache replaced incompatible file %s",
-                    kv_log_name(kc), path);
-        }
-        return false;
+/* The caller derived the filename from these exact bytes. Comparing them
+ * directly also rejects a same-digest collision. Leave the file at payload. */
+static bool kv_match_text(FILE *fp, const char *text, size_t len) {
+    char chunk[8192];
+    while (len) {
+        size_t n = len < sizeof(chunk) ? len : sizeof(chunk);
+        if (fread(chunk,1,n,fp) != n || memcmp(chunk,text,n)) return false;
+        text += n;
+        len -= n;
     }
     return true;
 }
@@ -886,44 +794,33 @@ static bool kv_trailer_write(const ds4_kvstore_trailer_hooks *hooks,
     return hooks->write(hooks->ud, fp, text, written_bytes);
 }
 
-static void kv_cache_rewrite_trailer(ds4_kvstore *kc, const char *path,
-                                     const char *text,
-                                     const ds4_kvstore_trailer_hooks *hooks) {
-    uint64_t trailer_est = 0;
-    if (!hooks || !hooks->write || !hooks->serialized_size ||
-        !kv_trailer_serialized_size(hooks, text, &trailer_est) ||
-        trailer_est == 0)
-    {
-        return;
+/* Compare, update and commit on the same inode. A failed writer must
+ * never leave a partial trailer advertised by the header. */
+static bool kv_existing(ds4_kvstore *kc, const char *path, const char *text,
+                        size_t len, int model, int bits, int ctx, uint64_t extra,
+                        const ds4_kvstore_trailer_hooks *hooks) {
+    FILE *fp = fopen(path,extra ? "r+b" : "rb");
+    if (!fp) return false;
+    ds4_kvstore_entry e = {0};
+    bool ok = ds4_kvstore_read_sized(fp,&e) && e.text_bytes == len &&
+              e.model_id == model && e.ctx_size <= (uint32_t)ctx &&
+              (!kc->reject_different_quant || e.quant_bits == bits) &&
+              kv_match_text(fp,text,len);
+    if (ok && extra) {
+        uint64_t bytes, wrote = 0;
+        uint8_t flag = hooks->ext_flag;
+        ok = hooks->write &&
+             ds4_kvstore_file_size_fits(kc,len,e.payload_bytes,extra,&bytes,NULL) &&
+             bytes <= INT64_MAX &&
+             fseeko(fp,6,SEEK_SET) == 0 &&
+             fputc(e.ext_flags & ~flag,fp) != EOF && fflush(fp) == 0 &&
+             fseeko(fp,(off_t)(bytes-extra),SEEK_SET) == 0 &&
+             kv_trailer_write(hooks,fp,text,&wrote) && wrote == extra &&
+             ftello(fp) == (off_t)bytes && fflush(fp) == 0 &&
+             ftruncate(fileno(fp),(off_t)bytes) == 0 &&
+             fseeko(fp,6,SEEK_SET) == 0 && fputc(e.ext_flags|flag,fp) != EOF;
     }
-    FILE *fp = fopen(path, "r+b");
-    if (!fp) return;
-    ds4_kvstore_entry hdr = {0};
-    uint32_t text_bytes = 0;
-    bool ok = ds4_kvstore_read_header(fp, &hdr, &text_bytes);
-    uint64_t end = DS4_KVSTORE_FIXED_HEADER + 4ull +
-                   (uint64_t)text_bytes + hdr.payload_bytes;
-    if (ok && end <= (uint64_t)INT64_MAX &&
-        fseeko(fp, (off_t)end, SEEK_SET) == 0 &&
-        ftruncate(fileno(fp), (off_t)end) == 0)
-    {
-        uint64_t ignored = 0;
-        ok = kv_trailer_write(hooks, fp, text, &ignored) && fflush(fp) == 0;
-        if (ok && ignored > 0) {
-            uint8_t h[DS4_KVSTORE_FIXED_HEADER];
-            uint64_t now = (uint64_t)time(NULL);
-            ds4_kvstore_fill_header(h, hdr.model_id, hdr.quant_bits, hdr.reason,
-                                    (uint8_t)(hdr.ext_flags | hooks->ext_flag),
-                                    hdr.tokens, hdr.hits, hdr.ctx_size,
-                                    hdr.created_at, now, hdr.payload_bytes);
-            ok = fseeko(fp, 0, SEEK_SET) == 0 &&
-                 fwrite(h, 1, sizeof(h), fp) == sizeof(h) &&
-                 fflush(fp) == 0;
-        }
-    }
-    fclose(fp);
-    (void)kc;
-    (void)ok;
+    return fclose(fp) == 0 && ok;
 }
 
 bool ds4_kvstore_store_live_prefix_text(ds4_kvstore *kc,
@@ -939,15 +836,14 @@ bool ds4_kvstore_store_live_prefix_text(ds4_kvstore *kc,
                                         char *err,
                                         size_t err_len) {
     if (!kc->enabled) return false;
-    if (!tokens || store_len < kc->opt.min_tokens) return false;
+    if (!tokens || store_len <= 0 || store_len > tokens->len || store_len < kc->opt.min_tokens) return false;
     const int original_len = tokens->len;
 
-    ds4_tokens store_tokens = {0};
-    ds4_kvstore_tokens_copy_prefix(&store_tokens, tokens, store_len);
+    ds4_tokens store_tokens = *tokens;
+    store_tokens.len = store_len;
 
     const int quant_bits = ds4_engine_routed_quant_bits(engine);
     if (!ds4_kvstore_quant_bits_supported(quant_bits)) {
-        ds4_tokens_free(&store_tokens);
         return false;
     }
     const int model_id = ds4_engine_model_id(engine);
@@ -964,7 +860,6 @@ bool ds4_kvstore_store_live_prefix_text(ds4_kvstore *kc,
                 store_tokens.len,
                 reason,
                 live_tokens ? live_tokens->len : -1);
-        ds4_tokens_free(&store_tokens);
         return false;
     }
 
@@ -982,7 +877,6 @@ bool ds4_kvstore_store_live_prefix_text(ds4_kvstore *kc,
                 "%s: kv cache skipped tokens=%d because rendered text is too large",
                 kv_log_name(kc), store_tokens.len);
         free(text);
-        ds4_tokens_free(&store_tokens);
         return false;
     }
 
@@ -992,7 +886,6 @@ bool ds4_kvstore_store_live_prefix_text(ds4_kvstore *kc,
                 "%s: kv cache skipped tokens=%d reason=%s because tool map size overflowed",
                 kv_log_name(kc), store_tokens.len, reason);
         free(text);
-        ds4_tokens_free(&store_tokens);
         return false;
     }
     char sha[41];
@@ -1000,13 +893,11 @@ bool ds4_kvstore_store_live_prefix_text(ds4_kvstore *kc,
     char *path = ds4_kvstore_path_for_sha(kc, sha);
     const uint8_t reason_code = ds4_kvstore_reason_code(reason);
 
-    if (kv_cache_existing_compatible(kc, path, sha, text, text_len,
-                                     model_id,
-                                     quant_bits, ds4_session_ctx(session))) {
-        kv_cache_rewrite_trailer(kc, path, text, hooks);
+    if (kv_existing(kc,path,text,text_len,model_id,quant_bits,
+                    ds4_session_ctx(session),trailer_est_bytes,hooks)) {
+        if (trailer_est_bytes) kv_evict_except(kc,path,0,NULL);
         free(text);
         free(path);
-        ds4_tokens_free(&store_tokens);
         return true;
     }
 
@@ -1023,27 +914,24 @@ bool ds4_kvstore_store_live_prefix_text(ds4_kvstore *kc,
                                      save_err[0] ? save_err : "unknown error");
         free(text);
         free(path);
-        ds4_tokens_free(&store_tokens);
         return false;
     }
     uint64_t payload_bytes = staged.bytes;
 
-    uint64_t est_file_bytes = 0, est_required_bytes = 0;
+    uint64_t est_file_bytes = 0;
     if (!ds4_kvstore_file_size_fits(kc, (uint64_t)text_len, payload_bytes,
                                     trailer_est_bytes,
-                                    &est_file_bytes, &est_required_bytes)) {
+                                    &est_file_bytes, NULL)) {
         kv_logf(kc, DS4_KVSTORE_LOG_KVCACHE,
-                "%s: kv cache skipped tokens=%d reason=%s because estimated file size %.2f MiB (%.2f MiB with safety) exceeds budget %.2f MiB",
+                "%s: kv cache skipped tokens=%d reason=%s because estimated file size %.2f MiB exceeds budget %.2f MiB",
                 kv_log_name(kc),
                 store_tokens.len,
                 reason,
                 (double)est_file_bytes / (1024.0 * 1024.0),
-                (double)est_required_bytes / (1024.0 * 1024.0),
                 (double)kc->budget_bytes / (1024.0 * 1024.0));
         ds4_session_payload_file_free(&staged);
         free(text);
         free(path);
-        ds4_tokens_free(&store_tokens);
         return false;
     }
 
@@ -1055,14 +943,18 @@ bool ds4_kvstore_store_live_prefix_text(ds4_kvstore *kc,
         .ctx_size = (uint32_t)ds4_session_ctx(session),
         .reject_different_quant = kc->reject_different_quant,
     };
-    ds4_kvstore_evict(kc, live_tokens, est_file_bytes, &incoming);
 
-    kv_buf tmpb = {0};
-    kv_buf_printf(&tmpb, "%s.tmp.%ld", path, (long)getpid());
-    char *tmp = kv_buf_take(&tmpb);
+    const size_t base = strlen(path);
+    char *tmp = kv_xmalloc(base + sizeof(".tmp.XXXXXX"));
+    memcpy(tmp, path, base);
+    memcpy(tmp+base, ".tmp.XXXXXX", sizeof(".tmp.XXXXXX"));
     const double save_t0 = kv_now_sec();
-    FILE *fp = fopen(tmp, "wb");
+    int fd = mkstemp(tmp);
+    FILE *fp = fd < 0 ? NULL : fdopen(fd,"wb");
     if (!fp) {
+        int code = errno;
+        if (fd >= 0) { close(fd); unlink(tmp); }
+        errno = code;
         kv_logf(kc, DS4_KVSTORE_LOG_KVCACHE,
                 "%s: kv cache failed to create %s: %s save=%.1f ms",
                 kv_log_name(kc), tmp, strerror(errno),
@@ -1071,7 +963,6 @@ bool ds4_kvstore_store_live_prefix_text(ds4_kvstore *kc,
         free(tmp);
         free(text);
         free(path);
-        ds4_tokens_free(&store_tokens);
         return false;
     }
 
@@ -1094,20 +985,11 @@ bool ds4_kvstore_store_live_prefix_text(ds4_kvstore *kc,
               ds4_session_write_staged_payload(&staged, fp,
                                                save_err, sizeof(save_err)) == 0 &&
               kv_trailer_write(hooks, fp, text, &trailer_bytes) &&
+              trailer_bytes == trailer_est_bytes && ftello(fp) == (off_t)est_file_bytes &&
               fflush(fp) == 0;
     int saved_errno = errno;
     if (fclose(fp) != 0) {
         if (!saved_errno) saved_errno = errno;
-        ok = false;
-    }
-    uint64_t final_file_bytes = 0, final_required_bytes = 0;
-    bool final_size_over_budget = false;
-    if (ok && !ds4_kvstore_file_size_fits(kc, (uint64_t)text_len, payload_bytes,
-                                          trailer_bytes,
-                                          &final_file_bytes,
-                                          &final_required_bytes))
-    {
-        final_size_over_budget = true;
         ok = false;
     }
     if (ok && rename(tmp, path) != 0) {
@@ -1116,25 +998,10 @@ bool ds4_kvstore_store_live_prefix_text(ds4_kvstore *kc,
     }
     const double save_ms = (kv_now_sec() - save_t0) * 1000.0;
     if (!ok) {
-        if (final_size_over_budget) {
-            kv_logf(kc, DS4_KVSTORE_LOG_KVCACHE,
-                    "%s: kv cache skipped tokens=%d reason=%s because final file size %.2f MiB (%.2f MiB with safety) exceeds budget %.2f MiB save=%.1f ms",
-                    kv_log_name(kc),
-                    store_tokens.len,
-                    reason,
-                    (double)final_file_bytes / (1024.0 * 1024.0),
-                    (double)final_required_bytes / (1024.0 * 1024.0),
-                    (double)kc->budget_bytes / (1024.0 * 1024.0),
-                    save_ms);
-        } else {
-            kv_logf(kc, DS4_KVSTORE_LOG_KVCACHE,
-                    "%s: kv cache store failed (%s): %s save=%.1f ms",
-                    kv_log_name(kc),
-                    reason,
-                    saved_errno ? strerror(saved_errno) :
-                    (save_err[0] ? save_err : "unknown error"),
-                    save_ms);
-        }
+        kv_logf(kc, DS4_KVSTORE_LOG_KVCACHE,
+                "%s: kv cache store failed (%s): %s save=%.1f ms",
+                kv_log_name(kc),reason,saved_errno ? strerror(saved_errno) :
+                (save_err[0] ? save_err : "short payload or trailer"),save_ms);
         if (err && err_len) {
             snprintf(err, err_len, "%s",
                      saved_errno ? strerror(saved_errno) :
@@ -1142,6 +1009,7 @@ bool ds4_kvstore_store_live_prefix_text(ds4_kvstore *kc,
         }
         unlink(tmp);
     } else {
+        kv_evict_except(kc,path,0,&incoming);
         kv_logf(kc, DS4_KVSTORE_LOG_KVCACHE,
                 "%s: kv cache stored tokens=%d trimmed=%d reason=%s key=%s size=%.2f MiB save=%.1f ms",
                 kv_log_name(kc),
@@ -1156,7 +1024,6 @@ bool ds4_kvstore_store_live_prefix_text(ds4_kvstore *kc,
     free(tmp);
     free(text);
     free(path);
-    ds4_tokens_free(&store_tokens);
     return ok;
 }
 
@@ -1198,23 +1065,22 @@ int ds4_kvstore_find_text_prefix(ds4_kvstore *kc, const char *prompt_text,
     if (!prompt_text) return -1;
     const size_t prompt_bytes = strlen(prompt_text);
     kv_cache_refresh(kc);
+    sha1_ctx h;
+    sha1_init(&h);
+    kv_rank *order = kv_ranks(kc,true);
     int best = -1;
-    for (int i = 0; i < kc->len; i++) {
-        ds4_kvstore_entry *e = &kc->entry[i];
-        if (e->text_bytes > prompt_bytes || e->text_bytes > SIZE_MAX) continue;
+    for (int i=0; i<kc->len; i++) {
+        ds4_kvstore_entry *e = order[i].e;
+        if (e->text_bytes > prompt_bytes) break;
         if ((int)e->tokens < kc->opt.min_tokens) continue;
         if (e->model_id != (uint8_t)model_id) continue;
         if ((uint32_t)ctx_size < e->ctx_size) continue;
         if (kc->reject_different_quant && e->quant_bits != (uint8_t)quant_bits) continue;
-        if (best >= 0) {
-            ds4_kvstore_entry *b = &kc->entry[best];
-            if (e->text_bytes < b->text_bytes) continue;
-            if (e->text_bytes == b->text_bytes && e->tokens <= b->tokens) continue;
-        }
-        char sha[41];
-        ds4_kvstore_sha1_bytes_hex(prompt_text, (size_t)e->text_bytes, sha);
-        if (!strcmp(sha, e->sha)) best = i;
+        if (best >= 0 && e->text_bytes == kc->entry[best].text_bytes &&
+            e->tokens <= kc->entry[best].tokens) continue;
+        if (kv_prefix_matches(&h,prompt_text,e)) best = (int)(e-kc->entry);
     }
+    free(order);
     return best;
 }
 
@@ -1248,34 +1114,14 @@ int ds4_kvstore_try_load_text(ds4_kvstore *kc,
     uint32_t text_bytes = 0;
     ds4_kvstore_entry hdr = {0};
     const char *fail_reason = "invalid header";
-    bool header_ok = ds4_kvstore_read_header(fp, &hdr, &text_bytes);
-    char *cached_text = NULL;
+    bool header_ok = ds4_kvstore_read_sized(fp,&hdr);
     if (header_ok) {
-        if (hdr.model_id != (uint8_t)model_id) {
-            header_ok = false;
-            fail_reason = "cached checkpoint was written for a different model";
-        } else if ((uint64_t)text_bytes > prompt_bytes) {
-            header_ok = false;
-            fail_reason = "cached text is longer than prompt";
-        } else {
-            cached_text = kv_xmalloc((size_t)text_bytes + 1);
-            if (fread(cached_text, 1, text_bytes, fp) != text_bytes) {
-                header_ok = false;
-                fail_reason = "truncated cached text";
-            } else {
-                cached_text[text_bytes] = '\0';
-                char text_sha[41];
-                ds4_kvstore_sha1_bytes_hex(cached_text, text_bytes, text_sha);
-                if (strcmp(text_sha, e.sha)) {
-                    header_ok = false;
-                    fail_reason = "cached text hash mismatch";
-                } else if (!ds4_kvstore_byte_prefix_match(prompt_text, prompt_bytes,
-                                                          cached_text, text_bytes)) {
-                    header_ok = false;
-                    fail_reason = "cached text prefix mismatch";
-                }
-            }
-        }
+        text_bytes = (uint32_t)hdr.text_bytes;
+        header_ok = hdr.model_id == e.model_id && hdr.ctx_size == e.ctx_size &&
+                    hdr.tokens == e.tokens && hdr.quant_bits == e.quant_bits &&
+                    hdr.text_bytes == e.text_bytes && text_bytes <= prompt_bytes &&
+                    kv_match_text(fp,prompt_text,text_bytes);
+        fail_reason = "cached text or checkpoint identity changed";
     }
     char err[160] = {0};
     int loaded = 0;
@@ -1340,7 +1186,6 @@ int ds4_kvstore_try_load_text(ds4_kvstore *kc,
             result->path = kv_xstrdup(path);
         }
     }
-    free(cached_text);
     free(path);
     return loaded;
 }

@@ -79,6 +79,9 @@ all: ds4 ds4-server ds4-bench ds4-eval ds4-agent
 
 help:
 	@echo "DS4 build targets:"
+	@echo "  make hy4-setup      Build the agent and server and fetch Hy4 Flash"
+	@echo "  make hy4            Build the native Hy4 Flash commands without downloading"
+	@echo "  make hy4-demo       Check a live Hy4 Flash file edit"
 	@echo "  make              Build Metal ./ds4, ./ds4-server, ./ds4-bench, ./ds4-eval, and ./ds4-agent"
 	@echo "  make cpu          Build CPU-only ./ds4, ./ds4-server, ./ds4-bench, ./ds4-eval, and ./ds4-agent"
 	@echo "  make test         Build and run tests"
@@ -1464,11 +1467,11 @@ else
 	$(DS4_LINK) -o $@ ds4_test.o ds4_help.o ds4_kvstore.o rax.o $(CORE_OBJS) $(DS4_LINK_LIBS)
 endif
 
-ds4_agent_test: ds4_agent_test.o ds4_help.o ds4_prompt_prefix.o ds4_web.o ds4_kvstore.o linenoise.o $(CORE_OBJS)
+ds4_agent_test: ds4_agent_test.o ds4_help.o ds4_prompt_prefix.o ds4_web.o ds4_kvstore.o linenoise.o ds4_gpu_args.o $(CORE_OBJS)
 ifeq ($(UNAME_S),Darwin)
-	$(CC) $(CFLAGS) -o $@ ds4_agent_test.o ds4_help.o ds4_prompt_prefix.o ds4_web.o ds4_kvstore.o linenoise.o $(CORE_OBJS) $(METAL_LDLIBS)
+	$(CC) $(CFLAGS) -o $@ $^ $(METAL_LDLIBS)
 else
-	$(DS4_LINK) -o $@ ds4_agent_test.o ds4_help.o ds4_prompt_prefix.o ds4_web.o ds4_kvstore.o linenoise.o $(CORE_OBJS) $(DS4_LINK_LIBS)
+	$(DS4_LINK) -o $@ $^ $(DS4_LINK_LIBS)
 endif
 
 tests/test_prompt_prefix.o: tests/test_prompt_prefix.c ds4_prompt_prefix.h
@@ -1686,14 +1689,31 @@ qwen4-rocm-qa-build:
 # Hy4 uses this checkout. Keep the DeepSeek M1 engine and its matched
 # Metal sources together at the published revision in this repository.
 DS4_M1_REV := 6c165638bcdccf4f9fd29f4e9adaced0c8e064c4
-.PHONY: hy4 deepseek test-hy4
-hy4: hy4dsserve
+.PHONY: hy4 deepseek test-hy4 hy4-setup hy4-weights hy4-plan hy4-demo
+hy4: DEBUG_FLAGS =
+hy4: hy4dsserve ds4-agent ds4-server
+ds4_agent.o ds4_server.o: hy4/launch.h
+
+# Only setup and weights targets download files. The agent and
+# the installer use the same model directory, including paths with spaces.
+hy4-setup: hy4-weights hy4
+	@echo 'Ready. Run ./ds4-agent --hy4 or ./ds4-server --hy4. Try make hy4-demo for a checked file edit.'
+
+hy4-weights hy4-plan:
+	python3 -B hy4/get_model.py ivp5/Hy4-flash-ds4-m1 "$${HY4_MODEL_DIR:-models/hy4_served}" $(if $(filter hy4-plan,$@),--plan)
+
+hy4-demo: hy4
+	./tests/hy4-agent.sh
+
+ds4_agent.o ds4_agent_test.o: ds4_gpu_args.h ds4_gpu_mgpu.h ds4_tool_text.h agent_check.h agent_trial_options.h agent_workspace.h agent_workspace.inc agent_file_tools.h
+ds4_agent.o: hy4/agent.inc hy4/agent.h hy4/chat.h
+ds4_server.o ds4_test.o: hy4/agent.h hy4/chat.h hy4/server.inc
 
 hy4dsserve: ds4
 	ln -f ds4 $@
 
-ds4.o ds4_cpu.o: ds4_hy4.h hy4/memory_guard.h
-ds4_metal.o: ds4_metal_hy4.inc
+ds4.o ds4_cpu.o: ds4_hy4.h hy4/memory_guard.h hy4/row_mask.h hy4/agent.h hy4/tiles.h hy4/refill.h
+ds4_metal.o: ds4_metal_hy4.inc hy4/tiles.h hy4/refill.h
 
 test-hy4:
 	python3 -B -m unittest discover -s hy4 -p 'test_*.py'
@@ -1709,3 +1729,21 @@ build/deepseek/.revision-$(DS4_M1_REV): docs/deepseek-memory.patch
 
 deepseek: build/deepseek/.revision-$(DS4_M1_REV)
 	$(MAKE) -C build/deepseek LDLIBS="$(LDLIBS) -Wl,-dead_strip" ds4 ds4-agent ds4-server
+
+.PHONY: test-hy4-agent
+test-hy4-agent: ds4-agent test-hy4-row-mask test-hy4-refill
+	mkdir -p build
+	$(CC) $(CFLAGS) -Wno-unused-function -o build/hy4_agent_test tests/hy4_agent_test.c $(CORE_OBJS) ds4_help.o ds4_prompt_prefix.o ds4_web.o ds4_kvstore.o linenoise.o ds4_gpu_args.o $(METAL_LDLIBS)
+	./build/hy4_agent_test
+
+.PHONY: test-hy4-refill
+test-hy4-refill:
+	mkdir -p build
+	$(CC) $(CFLAGS) -UNDEBUG -o build/hy4_refill_test tests/hy4_refill_test.c
+	@dir=$$(mktemp -d build/refill.XXXXXXXX) && cd "$$dir" && ../hy4_refill_test
+
+.PHONY: test-hy4-row-mask
+test-hy4-row-mask:
+	mkdir -p build
+	$(CC) $(CFLAGS) -o build/hy4_row_mask_test tests/hy4_row_mask_test.c
+	./build/hy4_row_mask_test

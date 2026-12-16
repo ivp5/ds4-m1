@@ -13,8 +13,12 @@ def verify(directory, manifest):
             if path.stat().st_size != expected['bytes']:
                 failures.append(f'{name}: incorrect size')
                 continue
+            # The system Python on macOS can predate hashlib.file_digest.
+            digest = hashlib.sha256()
             with path.open('rb') as f:
-                sha = hashlib.file_digest(f, 'sha256').hexdigest()
+                for block in iter(lambda: f.read(4 << 20), b''):
+                    digest.update(block)
+            sha = digest.hexdigest()
             if sha != expected['sha256']:
                 failures.append(f'{name}: incorrect SHA-256')
             else:

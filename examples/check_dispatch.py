@@ -1,4 +1,5 @@
-"""Inspect any proposed code before running this example. This command executes the supplied Python file."""
+#!/usr/bin/env python3
+"""Runs the supplied Python program. Use an isolated test workspace."""
 import argparse
 import itertools
 import runpy
@@ -18,6 +19,27 @@ def answer(events):
     return sorted((start, key) for key, rev, start, active in events
                   if active and not any(k == key and r > rev for k, r, _, _ in events))
 
+def examples(schedule, lowest):
+    # Small public examples, independent of the reference implementation.
+    a = ('room', 10, 9, True)
+    b = ('room', 12, 7, True)
+    c = ('room', 11, 9, False)
+    cases = [
+        ([b, a], [(9 if lowest else 7, 'room')]),
+        ([a, c], [(9, 'room')] if lowest else []),
+        ([c, b], [] if lowest else [(7, 'room')]),
+        ([a, ('desk', 7, 9, True), ('hall', 0, 4, True)],
+         [(4, 'hall'), (9, 'desk'), (9, 'room')]),
+    ]
+    for events, expected in cases:
+        observed = schedule().board(events.copy())
+        if observed != expected:
+            rule = 'lowest' if lowest else 'highest'
+            print(f'Only the {rule} revision per booking counts. For {events!r}, expected {expected!r}, got {observed!r}.')
+            return 1
+    print('Four examples passed. Run the full check on the proposed file.')
+    return 0
+
 def check(schedule, *, lowest=False):
     total = bad = 0
     for case in histories():
@@ -33,7 +55,8 @@ def check(schedule, *, lowest=False):
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('file', help='one reviewed Python file containing Schedule')
+    parser.add_argument('file', nargs='?', help='full check on this file, or four examples on ./dispatch.py if omitted')
     parser.add_argument('--lowest', action='store_true', help='lowest revision controls each booking')
     args = parser.parse_args()
-    sys.exit(check(runpy.run_path(args.file)['Schedule'], lowest=args.lowest))
+    schedule = runpy.run_path(args.file or 'dispatch.py')['Schedule']
+    sys.exit((check if args.file else examples)(schedule, lowest=args.lowest))

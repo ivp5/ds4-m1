@@ -1,9 +1,8 @@
-"""Fetch missing Hy4 preview files with the hf CLI and verify all five SHA-256 digests."""
+"""Plan and resume the pinned Hy4 Flash pack."""
 import argparse
 import json
 from pathlib import Path
 import re
-import shlex
 import shutil
 import subprocess
 import sys
@@ -14,69 +13,74 @@ from verify_files import verify
 def plan(directory, repo, manifest, reuse=None):
     if not re.fullmatch(r'[A-Za-z0-9][\w.-]*/[A-Za-z0-9][\w.-]*', repo):
         raise ValueError('Give the Hugging Face model ID in owner/name form.')
-    first = []
-    total = 0
-    second = next(n for n in manifest['files'] if n.endswith('00002-of-00002.gguf'))
-    for name, expected in manifest['files'].items():
-        path = directory / name
-        if path.exists() or path.is_symlink():
-            if not path.is_file() or path.stat().st_size != expected['bytes']:
-                raise ValueError(f'Check existing file {path}. Its size differs or the link is broken.')
-        elif name != second:
-            first.append(name)
-            total += expected['bytes']
-    commands = []
-    if first:
-        commands.append(['hf', 'download', repo, *first, '--local-dir', str(directory)])
+    downloads = []
     link = None
-    dest = directory / second
-    if not dest.exists():
-        owner, project, filename = manifest['upstream_second_file'].split('/')
-        source = directory / filename if reuse is None else reuse
-        if reuse is not None or source.exists() or source.is_symlink():
-            if not source.is_file() or source.stat().st_size != manifest['files'][second]['bytes']:
-                raise ValueError(f'Expected the pinned AngelSlim second shard at {source}.')
-            source = source.resolve(strict=True)
-        else:
-            commands.append(['hf', 'download', f'{owner}/{project}', filename,
-                             '--revision', manifest['upstream_revision'], '--local-dir', str(directory)])
-            total += manifest['files'][second]['bytes']
-        link = (source.name if source.parent == directory else source, dest)
-    return commands, link, total
+    total = 0
+    for name, expected in manifest['files'].items():
+        dest = directory / name
+        source = dest
+        origin, revision = repo, manifest.get('revision', 'main')
+        if name.endswith('00002-of-00002.gguf') and not (dest.exists() or dest.is_symlink()):
+            origin, filename = manifest['upstream_second_file'].rsplit('/', 1)
+            source = directory / filename if reuse is None else reuse.resolve(strict=True)
+            link = (source.name if source.parent == directory else source, dest)
+            if reuse is None and not source.exists():
+                revision = manifest['upstream_revision']
+        if source.exists() or source.is_symlink():
+            if not source.is_file() or source.stat().st_size != expected['bytes']:
+                raise ValueError(f'Check {source}. Its size differs or the link is broken.')
+            continue
+        downloads.append((origin, revision, source, expected['bytes']))
+        total += expected['bytes']
+    return downloads, link, total
+
+
+def download(origin, revision, path, size):
+    url = f'https://huggingface.co/{origin}/resolve/{revision}/{path.name}'
+    partial = path.with_name(path.name + '.part')
+    if shutil.which('aria2c'):
+        cmd = ['aria2c', '--no-conf', '-c', '-x8', '-s8', '--file-allocation=none',
+               '--auto-file-renaming=false', '-d', str(path.parent), '-o', partial.name, url]
+    else:
+        cmd = ['curl', '-q', '-fL', '--retry', '4', '-C', '-', '-o', str(partial), url]
+    subprocess.run(cmd, check=True)
+    if partial.stat().st_size != size:
+        raise ValueError(f'Incomplete download of {path.name}. Repeat setup to resume.')
+    partial.rename(path)
 
 
 def main():
     args = argparse.ArgumentParser(description=__doc__)
-    args.add_argument('repo', help='Hugging Face ID of the four-file conversion in owner/name form')
+    args.add_argument('repo')
     args.add_argument('directory', type=Path)
     args.add_argument('--reuse-second', type=Path, metavar='PATH', help='link an existing AngelSlim IQ2_AH second shard')
-    args.add_argument('--plan', action='store_true', help='show required downloads without writing or contacting the Hub')
+    args.add_argument('--plan', action='store_true', help='show missing files without writing or contacting the Hub')
     opts = args.parse_args()
-    manifest = json.loads(Path(__file__).with_name('release.json').read_text())
+    here = Path(__file__).resolve().parent
+    manifest = json.loads((here / 'release.json').read_text())
     directory = opts.directory.resolve()
     try:
-        commands, link, total = plan(directory, opts.repo, manifest, opts.reuse_second)
-        print(f'Missing model files total {total:,} bytes.', flush=True)
+        downloads, link, total = plan(directory, opts.repo, manifest, opts.reuse_second)
+        print(f'{directory}\nMissing files total {total:,} bytes.', flush=True)
         volume = next(p for p in (directory, *directory.parents) if p.exists())
-        free = shutil.disk_usage(volume).free
-        print(f'Available space on the destination volume is {free:,} bytes.')
-        if free < total:
-            print(f'The missing files exceed current free space by {total-free:,} bytes. '
-                  'Use another volume or reuse an existing second shard.', file=sys.stderr)
-        for command in commands:
-            print(shlex.join(command), flush=True)
+        print(f'Free space on destination volume {shutil.disk_usage(volume).free:,} bytes.')
+        for origin, rev, path, size in downloads:
+            print(f'{size:>16,}  {origin}/{path.name} @ {rev[:12]}', flush=True)
         if link:
             print(f'Link {link[1]} to {link[0]}', flush=True)
         if opts.plan:
             return 0
         directory.mkdir(parents=True, exist_ok=True)
-        for command in commands:
-            subprocess.run(command, check=True)
+        for item in downloads:
+            download(*item)
         if link:
             link[1].symlink_to(link[0])
+        print('Checking every file against its published SHA-256 digest.', flush=True)
         failures = verify(directory, manifest)
         for failure in failures:
             print(failure, file=sys.stderr)
+        if failures:
+            print('Move the affected files aside and repeat setup.', file=sys.stderr)
         return int(bool(failures))
     except (ValueError, OSError, subprocess.CalledProcessError) as exc:
         args.exit(1, f'Could not prepare the model. {exc}\n')

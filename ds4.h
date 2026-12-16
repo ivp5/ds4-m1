@@ -238,22 +238,7 @@ typedef struct {
 #define DS4_ENGINE_COMMAND_COMPLETE (-2)
 int ds4_engine_open(ds4_engine **out, const ds4_engine_options *opt);
 
-/* Multi-GPU pipeline-parallel entry point (wave 2).
- *
- * Accepts an optional ds4_gpu_config (defined in ds4_gpu_mgpu.h) that
- * lets callers describe a multi-GPU placement target. Passing NULL is
- * back-compatible with ds4_engine_open and produces identical engine
- * state — bit-equivalent execution at runtime.
- *
- * When a non-NULL config is supplied AND the computed placement spans
- * more than one tier (either multiple GPUs or any CPU-spill), this
- * wave-2 implementation prints the layout and refuses to open: full
- * multi-tier execution wiring lands in a follow-up task
- * (mgpu-graph-session-execution). Callers receive a non-zero return
- * and a documented stderr notice. */
-/* ds4_gpu_config is declared in ds4_gpu_mgpu.h, which callers should
- * include separately. We forward-declare it here so this header can be
- * used as-is (callers passing NULL don't need the struct definition). */
+/* NULL uses the default placement. See ds4_gpu_mgpu.h for the layout. */
 struct ds4_gpu_config;
 int ds4_engine_create_with_gpu_config(ds4_engine **out,
                                        const ds4_engine_options *opt,
@@ -298,7 +283,8 @@ int ds4_prompt_append_vision(ds4_engine *e,
                              size_t error_cap);
 /* Append one user or tool message whose text parts alternate with images.
  * text_parts must contain image_count + 1 entries. On success ownership of
- * each embedding is transferred to the corresponding output span. */
+ * each embedding is transferred to the corresponding output span. On failure
+ * the input grids remain usable and the original token prefix is retained. */
 int ds4_chat_append_multimodal_message(ds4_engine *e,
                                        ds4_tokens *tokens,
                                        const char *role,
@@ -373,7 +359,6 @@ int ds4_dump_chat_tokenization(const char *model_path,
                                int ctx_size,
                                FILE *fp);
 int ds4_engine_head_test(ds4_engine *e, const ds4_tokens *prompt);
-bool ds4_engine_is_glm_dsa(ds4_engine *e);
 bool ds4_engine_is_deepseek41(ds4_engine *e);
 const char *ds4_deepseek41_reasoning_effort_text(ds4_think_mode mode);
 int ds4_engine_first_token_test(ds4_engine *e, const ds4_tokens *prompt);
@@ -400,6 +385,8 @@ void ds4_chat_append_think_prefix(ds4_engine *e, ds4_tokens *tokens, ds4_think_m
 void ds4_chat_append_message(ds4_engine *e, ds4_tokens *tokens, const char *role, const char *content);
 void ds4_chat_append_assistant_prefix(ds4_engine *e, ds4_tokens *tokens, ds4_think_mode think_mode);
 
+/* Owned NUL-terminated byte strings. Length includes embedded NULs. */
+char *ds4_decode_span(ds4_engine *e, const int *ids, int count, size_t *len);
 char *ds4_token_text(ds4_engine *e, int token, size_t *len);
 int ds4_token_eos(ds4_engine *e);
 bool ds4_token_is_stop(ds4_engine *e, int token);
@@ -454,7 +441,6 @@ typedef enum {
 /* Synchronize the live session to a full prompt token prefix.  If the current
  * checkpoint is a prefix, only the suffix is evaluated; otherwise the backend
  * state is refilled from scratch. */
-#define DS4_SESSION_SYNC_INTERRUPTED 2
 int ds4_session_sync(ds4_session *s, const ds4_tokens *prompt, char *err, size_t errlen);
 int ds4_session_sync_multimodal(ds4_session *s,
                                 const ds4_tokens *prompt,
@@ -544,6 +530,11 @@ int ds4_test_argmax_excluding_logits(const float *logits, uint32_t n_vocab,
 uint64_t ds4_test_mixed_native_count(void);
 uint64_t ds4_test_ds41_batch_count(void);
 #endif
+/* Score one immutable row. out has k slots, score may request one extra
+ * token in separate storage. Unused slots get id -1. Returns clamped k
+ * (one for score alone) or zero if no finite distribution exists. */
+int ds4_session_score_row(ds4_session *s, ds4_token_score *out, int k,
+                          int token, ds4_token_score *score);
 int ds4_session_top_logprobs(ds4_session *s, ds4_token_score *out, int k);
 int ds4_session_token_logprob(ds4_session *s, int token, ds4_token_score *out);
 int ds4_session_copy_logits(ds4_session *s, float *out, int cap);

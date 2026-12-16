@@ -24,5 +24,6 @@
   "total_bytes": 110688786542,
   "upstream_revision": "c50d4dd30be42f2b91138e5731de0e2f32ad56b2",
   "upstream_second_file": "AngelSlim/Hy4-flash-GGUF/Hy4-flash-IQ2_AH-00002-of-00002.gguf",
-  "matches_upstream": true
+  "matches_upstream": true,
+  "revision": "f2b747687d9d9008dfb9462a777d40ee8c78e8a8"
 }

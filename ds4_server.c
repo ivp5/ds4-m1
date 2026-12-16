@@ -43,6 +43,12 @@
 
 static volatile sig_atomic_t g_stop_requested = 0;
 static volatile sig_atomic_t g_listen_fd = -1;
+#if defined(__APPLE__) && !defined(DS4_NO_GPU)
+#define DS4_HY4_HTTP 1
+static bool hy_http;
+#else
+#define hy_http false
+#endif
 
 #define DS4_SERVER_IO_TIMEOUT_SEC 10
 #define DS4_SERVER_SEND_STALL_TIMEOUT_MS 2000
@@ -1223,6 +1229,7 @@ static server_model_syntax server_model_syntax_for_engine(ds4_engine *engine) {
 }
 
 static const char *server_model_id_from_engine(ds4_engine *engine) {
+    if (hy_http) return "hy4-flash";
     if (ds4_engine_is_deepseek41(engine)) return "deepseek-v4.1-flash";
     if (ds4_engine_is_qwen4(engine)) {
         if (ds4_engine_is_qwen4_35b(engine)) return "qwen4-35b-a3b";
@@ -1235,6 +1242,7 @@ static const char *server_model_id_from_engine(ds4_engine *engine) {
 }
 
 static bool server_model_alias_known(const char *id) {
+    if (hy_http) return id && !strcmp(id, "hy4-flash");
     const char *suffix = qwen4_35b_alias_suffix(id);
     if (suffix) return !*suffix || model_alias_disables_thinking(id) || model_alias_enables_thinking(id);
     return id &&
@@ -4287,6 +4295,10 @@ static bool request_parse_sampling_or_skip(const char **p, const char *key,
  * fields that affect model semantics, rendering, streaming, or cache keys, and
  * skip extension fields.  The output is always a rendered DS4 chat/completion
  * prompt plus the small amount of protocol state needed to translate the reply. */
+#ifdef DS4_HY4_HTTP
+static bool hy_http_render(ds4_engine *e, request *r, chat_msgs *msgs, const char *tools,
+                           char *err, size_t errlen);
+#endif
 static bool parse_chat_request(ds4_engine *e, server *s, const char *body, int def_tokens,
                                int ctx_size, request *r, char *err, size_t errlen) {
     request_init(r, REQ_CHAT, def_tokens);
@@ -4294,7 +4306,7 @@ static bool parse_chat_request(ds4_engine *e, server *s, const char *body, int d
     const char *p = body;
     bool got_messages = false;
     bool tool_choice_none = false;
-    bool got_thinking = false;
+    bool got_thinking = false, got_effort = false;
     bool thinking_enabled = true;
     ds4_think_mode reasoning_effort = DS4_THINK_HIGH;
     chat_msgs msgs = {0};
@@ -4381,6 +4393,7 @@ static bool parse_chat_request(ds4_engine *e, server *s, const char *body, int d
             }
             got_thinking = true;
         } else if (!strcmp(key, "reasoning_effort")) {
+            got_effort = true;
             if (!parse_reasoning_effort_value(&p, &reasoning_effort)) {
                 free(key);
                 goto bad;
@@ -4429,6 +4442,18 @@ static bool parse_chat_request(ds4_engine *e, server *s, const char *body, int d
     if (!got_thinking && model_alias_enables_thinking(r->model)) thinking_enabled = true;
     r->think_mode = ds4_think_mode_for_context(
         think_mode_from_enabled(thinking_enabled, reasoning_effort), ctx_size);
+#ifdef DS4_HY4_HTTP
+    if (hy_http) {
+        r->think_mode = think_mode_from_enabled(thinking_enabled && (got_thinking || got_effort), reasoning_effort);
+        bool ok = hy_http_render(e, r, &msgs, r->has_tools ? tool_schemas : NULL, err, errlen);
+        chat_msgs_free(&msgs);
+        free(tool_schemas);
+        if (!ok) request_free(r);
+        return ok;
+    }
+#else
+    (void)got_effort;
+#endif
     ds4_apply_qwen4_sampling_defaults(e, r->think_mode, &r->sampling);
     kv_cache_restore_tool_memory_for_messages(s, &msgs);
     tool_memory_attach_to_messages(s, &msgs, &r->tool_replay);
@@ -5810,6 +5835,12 @@ static bool parse_completion_request(ds4_engine *e, const char *body, int def_to
     r->think_mode = ds4_think_mode_for_context(
         think_mode_from_enabled(thinking_enabled, reasoning_effort), ctx_size);
     ds4_apply_qwen4_sampling_defaults(e, r->think_mode, &r->sampling);
+    if (hy_http) {
+        r->think_mode = DS4_THINK_NONE;
+        ds4_tokenize_text(e, prompt, &r->prompt);
+        free(prompt);
+        return true;
+    }
     chat_msgs msgs = {0};
     chat_msg sys = {0};
     sys.role = xstrdup("system");
@@ -15218,6 +15249,13 @@ static void append_model_json_values(buf *b, const char *id, const char *name,
 }
 
 static void append_model_json(buf *b, const server *s, const char *id) {
+    if (hy_http) {
+        buf_printf(b, "{\"id\":\"hy4-flash\",\"object\":\"model\",\"owned_by\":\"ds4.c\","
+                   "\"name\":\"Hy4 Flash\",\"context_length\":%d,\"supported_parameters\":"
+                   "[\"tools\",\"max_tokens\",\"temperature\",\"min_p\",\"stop\",\"seed\","
+                   "\"stream\",\"reasoning_effort\"]}", s->ctx_size);
+        return;
+    }
     append_model_json_values(b,
                              id,
                              ds4_engine_model_name(s->engine),
@@ -15238,7 +15276,7 @@ static bool send_model(server *s, int fd, const char *id) {
 static bool send_models(server *s, int fd) {
     buf b = {0};
     buf_puts(&b, "{\"object\":\"list\",\"data\":[");
-    if (ds4_engine_is_deepseek41(s->engine)) {
+    if (hy_http || ds4_engine_is_deepseek41(s->engine)) {
         append_model_json(&b, s, server_model_id_from_engine(s->engine));
     } else if (ds4_engine_is_qwen4(s->engine) || ds4_engine_is_glm_dsa(s->engine)) {
         const char *base = server_model_id_from_engine(s->engine);
@@ -15364,28 +15402,25 @@ static void wait_for_job_or_disconnect(server *s, job *j) {
     pthread_mutex_unlock(&j->mu);
 }
 
-static void *client_main(void *arg) {
-    client_arg *ca = arg;
-    server *s = ca->srv;
-    int fd = ca->fd;
-    free(ca);
-
+/* One parser and error path for both the resident Hy4 worker and the
+ * multi-session server. The caller owns the socket in both cases. */
+static bool client_request(server *s, int fd, request *out) {
     http_request hr = {0};
     if (!read_http_request(fd, &hr)) {
         http_error(fd, s->enable_cors, 400, "bad HTTP request");
-        goto done;
+        return false;
     }
 
     if (!strcmp(hr.method, "OPTIONS")) {
         http_response(fd, s->enable_cors, 204, NULL, "");
         http_request_free(&hr);
-        goto done;
+        return false;
     }
 
     if (!strcmp(hr.method, "GET") && !strcmp(hr.path, "/v1/models")) {
         send_models(s, fd);
         http_request_free(&hr);
-        goto done;
+        return false;
     }
     const char *model_path_prefix = "/v1/models/";
     const size_t model_path_prefix_len = strlen(model_path_prefix);
@@ -15395,20 +15430,20 @@ static void *client_main(void *arg) {
     {
         send_model(s, fd, hr.path + model_path_prefix_len);
         http_request_free(&hr);
-        goto done;
+        return false;
     }
 
     request req;
     char err[160];
     bool ok = false;
     const int ctx_size = s->ctx_size;
-    if (!strcmp(hr.method, "POST") && !strcmp(hr.path, "/v1/messages")) {
+    if (!hy_http && !strcmp(hr.method, "POST") && !strcmp(hr.path, "/v1/messages")) {
         ok = parse_anthropic_request(s->engine, s, hr.body, s->default_tokens,
                                      ctx_size, &req, err, sizeof(err));
     } else if (!strcmp(hr.method, "POST") && !strcmp(hr.path, "/v1/chat/completions")) {
         ok = parse_chat_request(s->engine, s, hr.body, s->default_tokens,
                                 ctx_size, &req, err, sizeof(err));
-    } else if (!strcmp(hr.method, "POST") && !strcmp(hr.path, "/v1/responses")) {
+    } else if (!hy_http && !strcmp(hr.method, "POST") && !strcmp(hr.path, "/v1/responses")) {
         ok = parse_responses_request(s->engine, s, hr.body, s->default_tokens,
                                      ctx_size, &req, err, sizeof(err));
     } else if (!strcmp(hr.method, "POST") && !strcmp(hr.path, "/v1/completions")) {
@@ -15417,13 +15452,18 @@ static void *client_main(void *arg) {
     } else {
         http_error(fd, s->enable_cors, 404, "unknown endpoint");
         http_request_free(&hr);
-        goto done;
+        return false;
     }
-    if (ok) req.raw_body = xstrndup(hr.body, hr.body_len);
+    if (ok && !hy_http) req.raw_body = xstrndup(hr.body, hr.body_len);
     http_request_free(&hr);
     if (!ok) {
         http_error(fd, s->enable_cors, 400, err);
-        goto done;
+        return false;
+    }
+    if (hy_http && req.model_from_request && !server_model_alias_known(req.model)) {
+        http_error(fd, s->enable_cors, 400, "This server is running hy4-flash. See /v1/models.");
+        request_free(&req);
+        return false;
     }
     if (!req.model_from_request) {
         free(req.model);
@@ -15432,9 +15472,21 @@ static void *client_main(void *arg) {
     if (request_exceeds_context(&req, ctx_size)) {
         http_error_context_length_exceeded(fd, s->enable_cors, &req, req.prompt.len, ctx_size);
         request_free(&req);
-        goto done;
+        return false;
     }
 
+    *out = req;
+    return true;
+}
+
+static void *client_main(void *arg) {
+    client_arg *ca = arg;
+    server *s = ca->srv;
+    int fd = ca->fd;
+    free(ca);
+
+    request req;
+    if (!client_request(s, fd, &req)) goto done;
     set_client_socket_nonblocking(fd);
     job j;
     memset(&j, 0, sizeof(j));
@@ -15628,6 +15680,18 @@ static void server_close_resources(server *s) {
 }
 
 static void usage(FILE *fp, const char *topic) {
+#ifdef DS4_HY4_HTTP
+    if (getenv("HY4_SERVE") && !strcmp(getenv("HY4_SERVE"), "agent")) {
+        fputs("Usage: ./ds4-server --hy4 [--host 127.0.0.1] [--port 8000] [-c CTX] [-n TOKENS] [--cors]\n"
+              "Start a local Hy4 Flash server. One request at a time. Stop with Ctrl-C.\n"
+              "  GET  /v1/models                  model id hy4-flash\n"
+              "  POST /v1/chat/completions        chat, tools and streaming\n"
+              "  POST /v1/completions             text and streaming\n"
+              "Default generation is greedy and direct. Use reasoning_effort to enable thinking.\n"
+              "Connect at http://127.0.0.1:8000/v1 with model hy4-flash.\n",fp);
+        return;
+    }
+#endif
     ds4_help_print(fp, DS4_HELP_SERVER, topic);
 }
 
@@ -15914,7 +15978,13 @@ static server_config parse_options(int argc, char **argv) {
     return c;
 }
 
+#ifdef DS4_HY4_HTTP
+#include "hy4/server.inc"
+#endif
 #ifndef DS4_SERVER_TEST
+#if defined(__APPLE__) && !defined(DS4_NO_GPU)
+#include "hy4/launch.h"
+#endif
 static void server_request_worker_stop(server *s) {
     pthread_mutex_lock(&s->mu);
     s->stopping = true;
@@ -15932,6 +16002,9 @@ static void server_request_decode_stop(server *s) {
 }
 
 int main(int argc, char **argv) {
+#if defined(__APPLE__) && !defined(DS4_NO_GPU)
+    hy4_launch(argc, argv, true);
+#endif
     signal(SIGPIPE, SIG_IGN);
     struct sigaction sa;
     memset(&sa, 0, sizeof(sa));
@@ -15941,6 +16014,13 @@ int main(int argc, char **argv) {
     sigaction(SIGTERM, &sa, NULL);
 
     server_config cfg = parse_options(argc, argv);
+#if defined(__APPLE__) && !defined(DS4_NO_GPU)
+    hy_http = hy4_context(cfg.ctx_size);
+    if (hy_http && (cfg.batched_sessions || cfg.kv_disk_dir || cfg.trace_path)) {
+        fprintf(stderr, "Hy4 serves one request at a time without disk KV or trace files.\n");
+        return 2;
+    }
+#endif
     if (cfg.chdir_path && chdir(cfg.chdir_path) != 0) {
         server_log(DS4_LOG_DEFAULT, "ds4-server: failed to chdir to %s: %s",
                    cfg.chdir_path, strerror(errno));
@@ -15983,6 +16063,13 @@ int main(int argc, char **argv) {
         return 1;
     }
 
+#ifdef DS4_HY4_HTTP
+    if (hy_http) {
+        int rc = hy_http_serve(engine, &cfg);
+        ds4_engine_close(engine);
+        return rc;
+    }
+#endif
     if (cfg.engine.distributed.role == DS4_DISTRIBUTED_WORKER) {
         ds4_dist_generation_options gen = {
             .ctx_size = cfg.ctx_size,
@@ -21772,9 +21859,11 @@ static void test_kv_cache_file_size_must_fit_budget(void) {
     kv_disk_cache kc = {0};
     kc.budget_bytes = 1100;
 
-    TEST_ASSERT(kv_cache_file_size_fits(&kc, 100, 930, 0, NULL, NULL));
-    TEST_ASSERT(!kv_cache_file_size_fits(&kc, 100, 938, 0, NULL, NULL));
-    TEST_ASSERT(!kv_cache_file_size_fits(&kc, 100, 900, 40, NULL, NULL));
+    /* Fixed header (48), length (4), text (100), payload and optional trailer. */
+    TEST_ASSERT(kv_cache_file_size_fits(&kc, 100, 948, 0, NULL, NULL));
+    TEST_ASSERT(!kv_cache_file_size_fits(&kc, 100, 949, 0, NULL, NULL));
+    TEST_ASSERT(kv_cache_file_size_fits(&kc, 100, 900, 48, NULL, NULL));
+    TEST_ASSERT(!kv_cache_file_size_fits(&kc, 100, 900, 49, NULL, NULL));
     TEST_ASSERT(!kv_cache_file_size_fits(&kc, UINT64_MAX, 1, 0, NULL, NULL));
 
     kc.budget_bytes = 0;

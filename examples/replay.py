@@ -27,8 +27,8 @@ def appointments():
     oldest = saved_lowest.Schedule().board(events.copy())
     original = dispatch.Schedule().board(events.copy())
     print("Broken board           ", original)
-    print("Asked for the highest  ", latest)
-    print("Asked for the lowest   ", oldest)
+    print("Highest revision wins  ", latest)
+    print("Lowest revision wins   ", oldest)
     require(latest == answer(events) == [] and oldest == earlier(events) == [(7, 'b')]
             and original == oldest, "Could not reproduce the opposing answers.")
     print("Remove either event and the two rules agree.")

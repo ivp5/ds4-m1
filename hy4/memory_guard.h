@@ -1,7 +1,6 @@
-/* macOS Hy4 Metal worker. Count the whole machine, including old swap.
- * Keep half a decimal GB of reaction room below the 4 GB user ceiling. */
+/* The lock and the physical reserve protect the machine. Distinguish
+ * total swap occupancy, growth in use, and page I/O by other processes. */
 #include <mach/mach.h>
-#include <dispatch/dispatch.h>
 #include <sys/sysctl.h>
 #include <pwd.h>
 #include <limits.h>
@@ -9,21 +8,21 @@
 #include <sys/stat.h>
 
 #define HY4_GIB (UINT64_C(1) << 30)
-#define HY4_SWAP_STOP (13 * HY4_GIB / 4)
+#define HY4_SWAP_HIGH (13 * HY4_GIB / 4)
+#define HY4_SWAP_STOP UINT64_C(4000000000)
+#define HY4_SWAP_GROWTH UINT64_C(2000000000)
 
 typedef struct {
-    uint64_t physical, wired, swap, anonymous, compressed, compressions, swapouts;
+    uint64_t physical, wired, swap, anonymous, compressed, available;
+    uint64_t inactive, file;
 } hy4_vm_reading;
 
 typedef struct {
-    dispatch_source_t timer;
-    dispatch_queue_t queue;
     int m1_lock;
-    uint64_t initial_swap, initial_swapouts, history[4];
-    unsigned next;
-    bool test_wired, test_swap, watch_static;
-    uint64_t initial_compressions;
-} hy4_memory_watch;
+    uint64_t initial_swap, resized_at;
+} hy4_memory_state;
+
+static hy4_memory_state g_hy4_memory={.m1_lock=-1};
 
 static bool hy4_vm_sample(hy4_vm_reading *r) {
     vm_statistics64_data_t vm;
@@ -39,10 +38,11 @@ static bool hy4_vm_sample(hy4_vm_reading *r) {
     n = sizeof(sw);
     if (sysctlbyname("vm.swapusage", &sw, &n, NULL, 0)) return false;
     r->wired = (uint64_t)vm.wire_count * vm_kernel_page_size;
+    r->available = (uint64_t)vm.free_count * vm_kernel_page_size;
+    r->inactive = (uint64_t)vm.inactive_count * vm_kernel_page_size;
+    r->file = (uint64_t)vm.external_page_count * vm_kernel_page_size;
     r->anonymous = (uint64_t)vm.internal_page_count * vm_kernel_page_size;
     r->compressed = (uint64_t)vm.compressor_page_count * vm_kernel_page_size;
-    r->compressions = vm.compressions;
-    r->swapouts = vm.swapouts;
     r->swap = sw.xsu_used;
     return true;
 }
@@ -54,38 +54,39 @@ static bool hy4_wired_fits(hy4_vm_reading r, uint64_t planned) {
 }
 
 static bool hy4_swap_grew(uint64_t initial, uint64_t current) {
-    return current >= initial && current - initial >= 3 * HY4_GIB / 2;
+    return current >= initial && current - initial >= HY4_SWAP_GROWTH;
 }
 
 /* Do not budget the SSD table or double charge the file cache. Debit the
  * physical compressor, not the nominal size of its uncompressed pages.
  * At runtime the worker already contributes to the counters. */
+static uint64_t hy4_used(hy4_vm_reading r) {
+    return r.wired + r.anonymous + r.compressed;
+}
+
 static bool hy4_physical_fits(hy4_vm_reading r, uint64_t additional) {
     if (!hy4_wired_fits(r, additional)) return false;
     uint64_t room = r.physical - 4 * HY4_GIB - r.wired - additional;
     return r.anonymous <= room && r.compressed <= room - r.anonymous;
 }
 
-static bool hy4_vm_fits(hy4_vm_reading r, uint64_t additional) {
-    return r.swap < HY4_SWAP_STOP && hy4_physical_fits(r, additional);
+/* Above the high-water mark stop spending RAM on optional expansion.
+ * A file-cache page need not be free at launch to be reclaimable. */
+static bool hy4_can_grow(hy4_vm_reading r, uint64_t unit) {
+    return r.swap < HY4_SWAP_HIGH && r.available >= unit && hy4_physical_fits(r, 2*unit);
 }
 
-/* Old swap can survive a workload for hours. An opt-in trial admits it
- * only after a quiet interval. No new swap or compression budget is borrowed. */
-static bool hy4_quiet(hy4_vm_reading a, hy4_vm_reading b, uint64_t plan) {
-    return a.swapouts == b.swapouts && a.compressions == b.compressions &&
-           b.swap <= a.swap && hy4_physical_fits(a, plan) && hy4_physical_fits(b, plan);
-}
-
-/* The amount currently stored may fall even while pages are being evicted.
- * Compare work counters, using four successive 250 ms ticks. The timer's
- * serial queue is the only writer. Counter resets are unsafe to interpret. */
-static bool hy4_pressure(hy4_memory_watch *w, hy4_vm_reading r) {
-    uint64_t first = w->history[w->next];
-    w->history[w->next] = r.compressions;
-    w->next = (w->next+1) & 3;
-    return r.swapouts != w->initial_swapouts || r.compressions < first ||
-           r.compressions-first >= (64*1024*1024)/vm_kernel_page_size;
+static const char *hy4_vm_violation(const hy4_memory_state *w, hy4_vm_reading r) {
+    /* VM swapouts counts writes by every process, including churn at
+     * constant occupancy. Bound net growth from admission, independently
+     * of the absolute ceiling and of the physical RAM reserve. */
+    if (r.swap >= HY4_SWAP_STOP)
+        return "hy4 memory: total system swap reached 4 GB\n";
+    if (hy4_swap_grew(w->initial_swap, r.swap))
+        return "hy4 memory: swap grew by at least 2 GB since admission\n";
+    if (!hy4_physical_fits(r, 0))
+        return "hy4 memory: physical reserve exhausted after cache relief\n";
+    return NULL;
 }
 
 /* A full diagnostic pipe must never delay releasing the model. */
@@ -97,27 +98,19 @@ static void hy4_memory_exit(const char *message, int code) {
     _exit(code);
 }
 
-static void hy4_memory_tick(void *context) {
-    hy4_memory_watch *watch = context;
-    hy4_vm_reading r;
-    if (!hy4_vm_sample(&r))
-        hy4_memory_exit("hy4 memory: cannot read runtime VM counters\n", 76);
-    /* Canaries only add pressure to an actual successful reading. */
-    if (watch->test_wired) r.wired = r.physical;
-    if (watch->test_swap && r.swap < watch->initial_swap + 2 * HY4_GIB)
-        r.swap = watch->initial_swap + 2 * HY4_GIB;
-    if (!hy4_wired_fits(r, 0))
-        hy4_memory_exit("hy4 memory: wired memory reached the 4 GiB reserve\n", 76);
-    if (hy4_swap_grew(watch->initial_swap, r.swap))
-        hy4_memory_exit("hy4 memory: swap grew by at least 1.5 GiB since admission\n", 76);
-    if (watch->watch_static && (r.swap > watch->initial_swap ||
-        r.compressions < watch->initial_compressions ||
-        r.compressions - watch->initial_compressions >= (16*1024*1024)/vm_kernel_page_size))
-        hy4_memory_exit("hy4 memory: swap rose or 16 MiB compressed during quiet-swap run\n", 76);
-    if (watch->watch_static ? !hy4_physical_fits(r, 0) : !hy4_vm_fits(r, 0))
-        hy4_memory_exit("hy4 memory: system reserve exhausted or swap >= 3.25 GiB\n", 76);
-    if (hy4_pressure(watch, r))
-        hy4_memory_exit("hy4 memory: active swap-out or compressor burst\n", 76);
+/* Explain a refusal from the sample that caused it. Do not sample again or
+ * subtract a file cache. All counts here are physical bytes, including the
+ * compressor's actual footprint. The policy above still decides admission. */
+static void hy4_plan_refused(hy4_vm_reading r, uint64_t planned, const char *phase) {
+    char msg[384];
+    const double g = (double)HY4_GIB;
+    double room = (r.physical/g) - 4.0 - r.wired/g - r.anonymous/g - r.compressed/g;
+    snprintf(msg, sizeof msg,
+             "hy4 memory: %s plan %.3f GiB, available %.3f GiB "
+             "(physical %.3f, reserve 4, wired %.3f, anonymous %.3f, compressor %.3f), "
+             "swap %.3f GiB\n", phase, planned/g, room < 0 ? 0 : room,
+             r.physical/g, r.wired/g, r.anonymous/g, r.compressed/g, r.swap/g);
+    hy4_memory_exit(msg, 77);
 }
 
 /* Keep the upstream flock. DeepSeek M1 also uses an fcntl record lock,
@@ -141,61 +134,40 @@ static int hy4_take_m1_lock(void) {
     return fd;
 }
 
-static hy4_memory_watch *hy4_memory_start(uint64_t planned) {
+/* Hold the lock while choosing the cache. Price and check that choice
+ * against the same VM reading. A one-page change between two reads used
+ * to reject an entire request instead of selecting one bank less. */
+static int hy4_memory_claim(hy4_vm_reading *r, uint64_t minimum) {
     int lock = hy4_take_m1_lock();
     if (lock < 0)
         hy4_memory_exit("hy4 memory: DeepSeek M1 lock busy or unavailable\n", 75);
-    hy4_vm_reading r;
-    if (!hy4_vm_sample(&r))
-        hy4_memory_exit("hy4 memory: cannot read admission VM counters\n", 77);
-    const char *test = getenv("HY4_MEMGUARD_CANARY");
-    if (test && strcmp(test, "admit") == 0) planned = UINT64_MAX;
-    if (!hy4_wired_fits(r, planned))
-        hy4_memory_exit("hy4 memory: plan would consume the 4 GiB wired reserve\n", 77);
-    const char *trial = getenv("DS4_M1_QUIET_SWAP");
-    const bool quiet = trial && !strcmp(trial, "1");
-    if (quiet) {
-        hy4_vm_reading first = r;
-        if (usleep(500000) || !hy4_vm_sample(&r) || !hy4_quiet(first, r, planned))
-            hy4_memory_exit("hy4 memory: quiet interval failed or physical RAM insufficient\n", 77);
-    } else if (!hy4_vm_fits(r, planned))
-        hy4_memory_exit("hy4 memory: plan exceeds available RAM or swap >= 3.25 GiB\n", 77);
-    hy4_memory_watch *w = calloc(1, sizeof(*w));
-    if (!w || !(w->queue = dispatch_queue_create("ds4.hy4.memory", DISPATCH_QUEUE_SERIAL)) ||
-        !(w->timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, w->queue)))
-        hy4_memory_exit("hy4 memory: cannot start monitor\n", 77);
-    w->m1_lock = lock;
-    w->watch_static = quiet;
-    w->initial_compressions = r.compressions;
-    w->initial_swap = r.swap;
-    w->initial_swapouts = r.swapouts;
-    for (int i=0; i<4; ++i) w->history[i] = r.compressions;
-    w->test_wired = test && strcmp(test, "running-wired") == 0;
-    w->test_swap = test && strcmp(test, "running-swap") == 0;
-    dispatch_set_context(w->timer, w);
-    dispatch_source_set_event_handler_f(w->timer, hy4_memory_tick);
-    dispatch_source_set_cancel_handler_f(w->timer, free);
-    dispatch_source_set_timer(w->timer, dispatch_time(DISPATCH_TIME_NOW, 250 * NSEC_PER_MSEC),
-                              250 * NSEC_PER_MSEC, 10 * NSEC_PER_MSEC);
-    dispatch_resume(w->timer);
+    /* The last worker can exit before its wired pages disappear from
+     * HOST_VM_INFO64. Retry only an unaffordable minimum, never wait
+     * for optional banks. Keep the lock and charge each actual sample. */
+    for (unsigned poll=0;;poll++) {
+        if (!hy4_vm_sample(r))
+            hy4_memory_exit("hy4 memory: cannot read admission VM counters\n", 77);
+        if (r->swap >= HY4_SWAP_STOP || hy4_physical_fits(*r,minimum) || poll==7) {
+            if (poll) fprintf(stderr,"hy4 handoff: %u rechecks, wired %llu MiB\n",poll,
+                              (unsigned long long)(r->wired>>20));
+            return lock;
+        }
+        usleep(12500u<<poll);
+    }
+}
+
+static hy4_memory_state *hy4_memory_start(int lock, hy4_vm_reading r, uint64_t planned) {
+    if (!hy4_physical_fits(r,planned)) hy4_plan_refused(r,planned,"insufficient RAM,");
+    if (r.swap>=HY4_SWAP_STOP)
+        hy4_memory_exit("hy4 memory: total system swap reached 4 GB\n",77);
+    g_hy4_memory=(hy4_memory_state){.m1_lock=lock,.initial_swap=r.swap};
     fprintf(stderr, "hy4 memory: admitted %.2f GiB, %.2f GiB wired, %.2f GiB initial swap\n",
             (double)planned / HY4_GIB, (double)r.wired / HY4_GIB, (double)r.swap / HY4_GIB);
-    return w;
+    return &g_hy4_memory;
 }
 
-static void hy4_memory_cancel(void *context) {
-    hy4_memory_watch *w = context;
-    dispatch_source_cancel(w->timer);
-}
-
-static void hy4_memory_stop(hy4_memory_watch *w) {
+static void hy4_memory_stop(hy4_memory_state *w) {
     if (!w) return;
-    /* Serialize with an in-flight reading. The cancel handler owns the context. */
-    dispatch_source_t timer = w->timer;
-    dispatch_queue_t queue = w->queue;
-    int lock = w->m1_lock;
-    dispatch_sync_f(queue, w, hy4_memory_cancel);
-    close(lock);
-    dispatch_release(timer);
-    dispatch_release(queue);
+    close(w->m1_lock);
+    *w=(hy4_memory_state){.m1_lock=-1};
 }
