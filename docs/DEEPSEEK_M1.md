@@ -2,7 +2,7 @@
 
 From a full clone, run `make -j2 deepseek` at the repository root. Then run `cd build/deepseek`. Reuse your existing files by passing an absolute path to `-m`.
 
-The build applies [a memory monitor update](deepseek-memory.patch) to the pinned source. By default both models refuse to start at 3.25 GiB of system swap and stop on new swapouts or a burst of compression. Admission now budgets other apps and the physical compressor. Close memory-heavy apps if the runner exits with code 77. The models share one engine lock.
+The build applies [a memory monitor update](deepseek-memory.patch) to the pinned source. The [current Hy4 memory policy](../HY4.md#memory-and-timing) differs. These legacy DeepSeek builds refuse to start at 3.25 GiB of system swap and stop on new swapouts or a burst of compression. Admission now budgets other apps and the physical compressor. Close memory-heavy apps if the runner exits with code 77. The models share one engine lock.
 
 If swap remains allocated after a previous task, run a command with `DS4_M1_QUIET_SWAP=1`. This checks that compression and swapouts have stopped for half a second before launch. The 4 GiB reserve still applies. New swapouts, swap growth or 16 MiB of new compression stop the run.
 

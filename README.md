@@ -1,25 +1,57 @@
 # ds4-m1
 
-Run Hy4-flash or DeepSeek V4.1 Flash 1017 locally on a 64 GB Apple Silicon Mac. Both use Metal. Run one model at a time.
+**Give your Mac a local coding agent.** Run [Tencent Hy4-flash](https://huggingface.co/ivp5/Hy4-flash-ds4-m1) on a **64 GB Apple Silicon Mac**. Ask it to edit a file, check a proposed fix against your tests, or serve a streaming chat API. After setup, inference stays on your Mac.
 
-| Choose a model | Build from the repository root | Weights on disk |
-| --- | --- | --- |
-| [Hy4-flash preview](HY4.md) · text and Python edits | `make -j2 hy4` | [110.69 GB](https://huggingface.co/ivp5/Hy4-flash-ds4-m1) including the original n-gram shard |
-| [DeepSeek V4.1 Flash](docs/DEEPSEEK_M1.md) · CLI and coding agent | `make -j2 deepseek` | [291.96 GB](https://huggingface.co/ivp5/DeepSeek-V4.1-Flash-1017-ds4m1) plus about 18 GB unpacked |
+## Start here
 
-Use a full Git clone. The Hy4 target extends [DwarfStar at 68112aaa](https://github.com/antirez/ds4/commit/68112aaa8e8edefd8657d7f7a648c8f98666ed12). The DeepSeek target builds the [published M1 implementation](https://github.com/ivp5/ds4-m1/commit/6c165638bcdccf4f9fd29f4e9adaced0c8e064c4) from this repository’s history in `build/deepseek`. Run its commands there. The DeepSeek server requires the older pair of expert files.
+Use an arm64 macOS terminal with Xcode Command Line Tools and Python 3. Budget **110.69 GB on a local SSD** plus space for the build. `make hy4-plan` shows what’s missing before you download.
 
-Both builds share an engine lock. This checkout tightens the older DeepSeek memory guard to stop on swap pressure. See [the patch](docs/deepseek-memory.patch).
+```sh
+git clone https://github.com/ivp5/ds4-m1.git
+cd ds4-m1
+make -j2 hy4-setup
+make hy4-demo
+```
 
-Try `python3 -B examples/replay.py --all` to see a saved coding repair and a regression without downloading weights. For live tests, follow the guide for your model above.
+The demo creates a fresh ticket, asks the agent to change one setting and checks both the file and the reply. It leaves the result in `build/` for you to inspect.
 
-### Reuse one Hy4 worker
+## Choose one interface
 
-For repeated questions use [batch mode](HY4.md#reuse-one-worker). It starts on the first prompt, keeps frequently used experts in a shared Metal cache and exits at end of input. Each request carries its own prompt. The default streams all 41 routed layers with a 4,096-token context and a memory-dependent cache. Set `DS4_M1_STREAM_LAYERS=0` for the 32,768-token resident configuration if it fits. The [timing examples](HY4.md#reuse-one-worker) separate first answers from follow-ups.
+| To do this | Run this from `ds4-m1` |
+| --- | --- |
+| Work interactively in a project | `./ds4-agent --hy4 --chdir /path/to/project` |
+| Serve a local client at `http://127.0.0.1:8000/v1` | `./ds4-server --hy4` with client model `hy4-flash` |
+
+Put `--hy4` first. Use `/quit` in the agent or Ctrl-C in the server before switching. The agent can edit files directly. Start in a disposable checkout or [ask for a checked proposal](HY4.md#review-a-checked-proposal) and keep your original file.
+
+[Setup, examples and troubleshooting](HY4.md) · [Measurements](docs/PERFORMANCE.md#hy4-on-m1-max) · [Weights and terms](https://huggingface.co/ivp5/Hy4-flash-ds4-m1)
+
+## What ran on a 64 GB M1 Max
+
+| Task on a 64 GB M1 Max | Correctness | Tokens | Elapsed |
+| --- | --- | ---: | ---: |
+| Booking repair | 4/4 visible checks, 157,781/157,781 event histories | 138 | 6.67 s |
+| Subsequence powers · Hard 3345 | 28/28 checks | 1,775 | 69.83 s |
+| Subarray boundaries · Hard 3382 | 28/28 checks | 1,791 | 77.94 s |
+| Staircase paths · Hard 3414, new contest | 27/27 checks | 1,878 | 70.06 s |
+
+Timing starts at process launch and ends at the agent’s result, including the visible checks. We graded each proposed file separately. The booking row tests one business rule. The first two hard problems were regression cases. We drew the third from a separate contest after freezing the code and grader. On the preceding candidate all three ran out of tokens before proposing a change. These examples cover three LiveCodeBench repairs.
+
+The local server also passed 8/8 live checks, including tool calls, stop strings and matching streamed replies. [Full timings and earlier failures](docs/PERFORMANCE.md#hy4-on-m1-max).
+
+The engine keeps dense weights in memory, reads n-grams on demand and reuses routed experts across requests. Metal can start work while missing expert weights arrive from SSD. [How we measured the overlap](docs/PERFORMANCE.md#hy4-route-publication-on-m1-max).
+
+## Earlier DeepSeek release
+
+The [DeepSeek V4.1 Flash 1017 guide](docs/DEEPSEEK_M1.md) and `make -j2 deepseek` still refer to the [original M1 build](https://github.com/ivp5/ds4-m1/commit/6c165638bcdccf4f9fd29f4e9adaced0c8e064c4) in Git history. Use a full clone for that target. The Hy4 commands above use a different model pack.
 
 ## Upstream DwarfStar
 
-The rest of this page describes the upstream targets. Use the M1 commands above for these two conversions.
+Use the M1 commands above for these two conversions. The original [DwarfStar](https://github.com/antirez/ds4) reference below covers the upstream targets.
+
+<details>
+<summary>Show upstream commands, models and benchmarks</summary>
+
 
 <p align="center">
   <img src="logo.svg" alt="DwarfStar logo" width="220">
@@ -359,3 +391,5 @@ Read [CONTRIBUTING.md](CONTRIBUTING.md) before sending a pull request.
 The DwarfStar logo was designed by hand by Salvatore Sanfilippo, made more
 graphical with AI, and manually reworked by Ben Gnomino, whose human touch made
 it rock.
+
+</details>
