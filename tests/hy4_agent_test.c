@@ -1828,6 +1828,14 @@ static void quota_test(void) {
         assert(hy4_trial_reserve(3,n,2560)==2560);
     }
     assert(hy4_trial_reserve(4,1906,2560)==953);
+    const hy4_feedback proposal={.staged=true,.thinking_proposal=true};
+    for (uint32_t n=0;n<=8192;n++) {
+        uint32_t protected=hy4_action_reserve(proposal,0,n,false,0);
+        assert(protected==(n<2816 ? n/2 : 1408));
+        assert(!hy4_action_reserve((hy4_feedback){.staged=true},0,n,false,0));
+        assert(!hy4_action_reserve(proposal,0,n,true,0));
+        assert(hy4_action_reserve(proposal,0,n,true,1024)==1024);
+    }
     int32_t codes[]={9,120029,120030},a[8];
     int probes=0;
     for(uint32_t n=0,k=1;n<=7;n++,k*=3)

@@ -118,7 +118,7 @@ typedef struct {
 } hy4_client;
 typedef struct {
     uint32_t height;
-    bool staged, failed;
+    bool staged, failed, thinking_proposal;
     const hy4_client *client;
 } hy4_feedback;
 typedef const ds4_tokens *(*hy4_turn_fn)(void *, const ds4_tokens *, const char *, uint32_t *, hy4_feedback *);
@@ -130,6 +130,14 @@ static inline uint32_t hy4_trial_reserve(unsigned policy,uint32_t left,uint32_t 
     /* Half the remaining IDs at most, even when a new observation
      * leaves less room than the first answer needed. */
     return (policy & 4u) && left/2<reserve ? left/2 : reserve;
+}
+/* A reasoning proposal still owes the caller a complete edit. Use the
+ * existing 1,408-token action allowance, capped at half the usable reply.
+ * A caller-supplied reserve (including zero) owns its own policy. */
+static inline uint32_t hy4_action_reserve(hy4_feedback state, unsigned policy, uint32_t left,
+                                          bool explicit_budget, uint32_t budget) {
+    if (state.thinking_proposal && !explicit_budget) return hy4_trial_reserve(4, left, 1408);
+    return hy4_trial_reserve(policy, left, budget);
 }
 /* Number of reasoning tokens BEFORE the mandatory close. Zero means
  * close on the first emission. Only the sentinel means no deadline.

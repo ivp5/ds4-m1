@@ -1013,7 +1013,8 @@ static const ds4_tokens *hy_request_step(void *user,const ds4_tokens *reply,
     const ds4_tokens *next=hy_turn(a,reply,finish,reset);
     const agent_trial *t=&a->worker.files.trial;
     const bool staged=next && t->trial_name && a->worker.cfg->finish_on_check;
-    *feedback=(hy4_feedback){ .height=next ? hy_line_height() : 0, .staged=staged, .failed=
+    *feedback=(hy4_feedback){ .height=next ? hy_line_height() : 0, .staged=staged,
+                             .thinking_proposal=staged && agent_review_only && hy_thinking(a), .failed=
                              staged && a->worker.files.revisions && t->witness[0] && !t->passing_copy };
     if (staged && a->proposals) {
         const char *budget=getenv("DS4_M1_CHECK_BUDGET");
@@ -1156,7 +1157,7 @@ static int hy_run(ds4_engine *engine,hy_agent *a){
         setenv("DS4_M1_TOOL_TURN","1",0)) { perror("ds4-agent: tool turn"); return 1; }
     const char *mode=getenv("DS4_M1_LINE_EDITS");
     agent_numbered=agent_focus_file && a->worker.cfg->finish_on_check && a->worker.cfg->gen.prompt &&
-        mode && !strcmp(mode,"1");
+        (mode ? !strcmp(mode,"1") : agent_review_only && hy_thinking(a));
     const char *last=agent_numbered ? getenv("DS4_M1_SOURCE_LAST") : NULL;
     agent_source_last=last && !strcmp(last,"1");
     if (agent_source_last) fprintf(stderr,"ds4-agent: role boundary after source\n");

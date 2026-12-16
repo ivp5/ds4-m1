@@ -6513,9 +6513,9 @@ static int hy4_serve_run(ds4_model *m, const ds4_weights *w, hy4_turn_fn turn, v
         uint32_t q = n_req, made = 0, passes = 0, drafted = 0, accepted = 0;
         uint32_t trail_start=q,full_rows=0,full_calls=0,cold_rows=0;
         const char *why = "length";
-        const uint32_t hold=hy4_trial_reserve(policy,max_new,reserve);
+        const uint32_t hold=hy4_action_reserve(feedback,policy,max_new,hard!=NULL,reserve);
         const uint32_t deadline=hy4_thought_limit(max_new,room,hold,turn!=NULL);
-        if (trial_flags) fprintf(stderr,"hy4 trial: policy %u think %u action %u hold %u limit %u\n",
+        if (trial_flags || feedback.thinking_proposal) fprintf(stderr,"hy4 trial: policy %u think %u action %u hold %u limit %u\n",
                 policy,think_loss,action_loss,hold,deadline);
         bool nt_think=hy4_nt_think_of(s->toks,q);
         if (!deadline && max_new && nt_think) {
