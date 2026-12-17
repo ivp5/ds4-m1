@@ -15,11 +15,12 @@ The [original speed table](DEEPSEEK_M1.md#speed-m1-max-64-gb) uses a separate 16
 
 ## Hy4 on M1 Max
 
-One 64 GB M1 Max under ordinary concurrent load. Native Metal agent from `a6f62cfd158a` with [the public conversion](https://huggingface.co/ivp5/Hy4-flash-ds4-m1) on SSD. The engine selected the resident layers and expert cache at startup. Each row starts a new process. OS file pages may still be warm. The last column includes model startup, file operations, the agent’s own checks and shutdown. Independent grading ran afterwards.
+One 64 GB M1 Max under ordinary concurrent load. Native Metal agent from `a6f62cfd158a` and a follow-up on the shared launcher at `83d883834f8d` with [the public conversion](https://huggingface.co/ivp5/Hy4-flash-ds4-m1) on SSD. The engine selected the resident layers and expert cache at startup. Each row starts a new process. OS file pages may still be warm. The last column includes model startup, file operations, the agent’s own checks and shutdown. Independent grading ran afterwards.
 
 | Task | Independent result | Prefill rows / seconds (rows/s) | Generated IDs / seconds (tokens/s) | Drafts accepted | Verify passes (IDs/pass) | Repeated 8-grams | Wall |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | Booking, release | tests PASS 157,781/157,781 | 464 / 2.35 (197.4) | 138 / 2.44 (56.6) | 114/162 | 24 (5.75) | 10/131 | 6.67 s |
+| Booking, shared launcher | tests PASS 157,781/157,781 | 464 / 2.05 (226.3) | 138 / 2.34 (59.0) | 114/162 | 24 (5.75) | 10/131 | 9.63 s |
 | 3345, earlier | No proposal | 929 / 4.42 (210.2) | 3072 / 108.15 | 1970/4135 | 1101 (2.79) | 10/512 | 114.78 s |
 | 3345, release | tests PASS 28/28 | 948 / 3.95 (240.0) | 1775 / 63.30 (28.0) | 1158/2191 | 617 (2.88) | 83/512 | 69.83 s |
 | 3382, earlier | No proposal | 1054 / 4.75 (221.9) | 3072 / 108.94 | 1967/3899 | 1105 (2.78) | 18/512 | 116.23 s |
@@ -27,7 +28,7 @@ One 64 GB M1 Max under ordinary concurrent load. Native Metal agent from `a6f62c
 | 3414, earlier | No proposal | 979 / 4.29 (228.2) | 3072 / 100.86 | 2018/3891 | 1053 (2.92) | 9/512 | 107.43 s |
 | 3414, release | tests PASS 27/27 | 998 / 3.84 (259.9) | 1878 / 62.67 (30.0) | 1255/2413 | 623 (3.01) | 5/512 | 70.06 s |
 
-A separate `make hy4-demo` run verified the random ticket and exact file edit in 6.22 s. `ds4-server --hy4` passed 8/8 integration checks, including matching streamed and non-streamed output, a stop inside a chunked response, a typed tool argument with leading zeros, a fresh tool result and orderly shutdown.
+Both booking runs produced the same proposed file. The separate `make hy4-demo` runs verified a random ticket and exact file edit in 6.22 s and 28.22 s, respectively. The demo times include startup. On each build, `ds4-server --hy4` passed 8/8 integration checks, including matching streamed and non-streamed output, a stop inside a chunked response, a typed tool argument with leading zeros, a fresh tool result and orderly shutdown.
 
 ### Read the numbers
 

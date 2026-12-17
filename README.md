@@ -20,7 +20,7 @@ Run the setup command for the model you want. Then choose the agent or the serve
 
 **Switch models** by leaving the agent with `/quit` or stopping the server with Ctrl-C, then running the other row’s command. Put the model flag first. Once both are set up, switching needs no rebuild or download.
 
-- **Agent** · Add `--chdir /path/to/project` to work in a project. The agent can edit files. Start with a disposable checkout or use a [checked proposal](HY4.md#review-a-checked-proposal).
+- **Agent** · Add `--chdir /path/to/project` to work in a project. The agent can edit files, so start with a disposable checkout.
 - **Server** · Point your client at `http://127.0.0.1:8000/v1`. Use model ID `deepseek-v4.1-flash` or `hy4-flash`. Check the running model with `curl http://127.0.0.1:8000/v1/models`.
 
 ### Before the download
@@ -44,15 +44,17 @@ The November 19 release cut the average from 822 to **595 tokens per solved task
 | 2026-11-19: 10 freshly generated bug-fix tasks | 10 / 10 | 2,369 | 108.6 |
 | 2026-11-08: the same 15 coding-agent tasks | 15 / 15 | 822 | 20.1 |
 
+On a separate 16-task run, the November 19 build sustained **41.1 tokens/s decode and 312.5 tokens/s prefill** at 1,045 MHz. The guide also gives the estimate at full clock.
+
 [Speed by context and GPU clock](docs/DEEPSEEK_M1.md#speed-m1-max-64-gb) · [Fidelity and perplexity](docs/DEEPSEEK_M1.md#fidelity) · [All DeepSeek results](docs/DEEPSEEK_M1.md#earlier-release)
 
 ### Tencent Hy4-flash
 
-Try `make hy4-demo` after setup. It gives the agent a fresh ticket, then checks its file edit and reply. The agent also solved the following repairs through the same native interface.
+Try `make hy4-demo` after setup. It gives the agent a fresh ticket, then checks its file edit and reply. You can also [review a checked proposal](HY4.md#review-a-checked-proposal) before applying it. The agent also solved the following repairs through the same native interface.
 
 | Task on a 64 GB M1 Max | Correctness | Tokens | Elapsed |
 | --- | --- | ---: | ---: |
-| Booking repair | 4/4 visible checks, 157,781/157,781 event histories | 138 | 6.67 s |
+| Booking repair | 4/4 visible checks, 157,781/157,781 event histories | 138 per run | 6.67 s and 9.63 s |
 | Subsequence powers · Hard 3345 | 28/28 checks | 1,775 | 69.83 s |
 | Subarray boundaries · Hard 3382 | 28/28 checks | 1,791 | 77.94 s |
 | Staircase paths · Hard 3414, new contest | 27/27 checks | 1,878 | 70.06 s |
