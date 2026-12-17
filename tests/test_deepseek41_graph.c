@@ -2150,10 +2150,7 @@ int main(int argc, char **argv) {
     ds4_gpu_set_streaming_expert_cache_expert_bytes(
         2u * gate_row * DS4_N_FF_EXP + down_row * DS4_N_EMBD);
     REQUIRE(ds4_gpu_set_model_fd(model.fd));
-    model_map_span_vec_include_one(&spans, weights.token_embd);
-    model_map_span_vec_include_output(&spans, &weights);
-    for (uint32_t il = 0; il < DS4_N_LAYER; il++)
-        model_map_span_vec_include_layer_decode_static(&spans, &weights.layer[il]);
+    REQUIRE(weights_model_map_decode_runtime_spans(&weights, true, true, &spans));
     offsets = malloc(spans.len * sizeof(*offsets));
     sizes = malloc(spans.len * sizeof(*sizes));
     REQUIRE(offsets && sizes);

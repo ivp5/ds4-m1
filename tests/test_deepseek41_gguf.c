@@ -52,7 +52,7 @@ static int run_fixture(int bad_layout) {
     const uint64_t first = 2 * ALIGN + (bad_layout ? 32 : 0);
     const uint64_t second = align_up(first + table_bytes, ALIGN);
     const uint64_t file_size = second + table_bytes;
-    char path[] = "/tmp/ds41-gguf.XXXXXX";
+    char path[] = "ds41-gguf.XXXXXX";
     int fd = mkstemp(path);
     assert(fd >= 0);
     FILE *fp = fdopen(fd, "w+b");
@@ -122,9 +122,9 @@ static void check_model_layout(const char *path) {
         assert((w.layer[il].attn_compressor_kv != NULL) == ds41_kv_source(il));
         assert((w.layer[il].indexer_attn_q_b != NULL) == ds41_index_source(il));
         assert((w.layer[il].engram_kv != NULL) == ds41_engram_layer(il));
-        model_map_span_vec_include_layer(&all, &w.layer[il]);
-        model_map_span_vec_include_layer_decode_static(&dense, &w.layer[il]);
     }
+    assert(weights_model_map_spans(&w, 0, UINT32_MAX, true, &all));
+    assert(weights_model_map_decode_static_spans(&w, true, true, &dense));
     for (uint32_t i = 0; i < all.len; i++) assert(all.v[i].end <= m.size);
     for (uint32_t i = 0; i < dense.len; i++) assert(dense.v[i].end <= m.size);
     free(all.v);
