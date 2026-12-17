@@ -2,6 +2,16 @@
 
 [README](../README.md)
 
+## Measured speed on a 64 GB M1 Max
+
+| Model and workload | Decode (tok/s) | Prefill (tok/s) | Result |
+| --- | ---: | ---: | --- |
+| [DeepSeek V4.1 Flash 1017](DEEPSEEK_M1.md#speed-m1-max-64-gb) · Nov 19, 1,045 MHz | **41.1** | **312.5** | 15/15 coding tasks · 17.9 s per task |
+| [Hy4-flash](#hy4-on-m1-max) · three LiveCodeBench Hard repairs | **28.3** | **191.2** | 3/3 solved · 69.83–77.94 s per task |
+| [Hy4-flash](../HY4.md#review-a-checked-proposal) · short booking edit, two runs | **57.7** | **210.9** | Both passed 157,781 histories · 6.67 s and 9.63 s |
+
+Decode counts generated tokens. Prefill counts input tokens processed. Each rate divides total tokens by total seconds in that phase, excluding startup and tool checks. The two models ran different workloads.
+
 Compare the same checkpoint, quantization, context, and sampling settings.
 Record the commit and whether weights were resident, streamed, or distributed.
 Run both orders under ordinary load and keep every assigned run, including
@@ -11,9 +21,16 @@ failed or restarted ones. Report cold startup separately.
 
 The November 19 M1 release solved all 15 coding-agent tasks at 595 tokens and 17.9 seconds per solution. The earlier November 8 release solved the same 15 at 822 tokens and 20.1 seconds. The separate November 19 run on 10 fresh bugs solved 10/10 at 2,369 tokens and 108.6 seconds per solution.
 
-The [original speed table](DEEPSEEK_M1.md#speed-m1-max-64-gb) uses a separate 16-task run and reports the measured GPU clock. See the [full release record](DEEPSEEK_M1.md#earlier-release) for prefill and decode by workload, WikiText, router fidelity, perplexity and task results. These figures describe 1017. The Hy4 rows below cover different repairs, with their own prompts and checks.
+The [original speed table](DEEPSEEK_M1.md#speed-m1-max-64-gb) calls this a 16-task session. The first task warmed up the process. The 15 scored tasks generated 8,929 tokens in total and passed all 15 suites. At a mean GPU clock of 1,045 MHz, measured speed was **41.1 tok/s decode and 312.5 tok/s prefill**. See the [full release record](DEEPSEEK_M1.md#earlier-release) for the clock projection, WikiText, router fidelity and perplexity.
 
 ## Hy4 on M1 Max
+
+| Workload | Decode | Prefill | Drafts accepted | Verify passes (tokens/pass) | Repeated 8-grams | Independent checks |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| Three Hard repairs | 5,444 / 192.30 s = **28.3 tok/s** | 3,019 / 15.79 s = **191.2 tok/s** | 3,507/6,831 | 1,937 (2.81) | 100/1,536 | tests PASS 28/28, 28/28, 27/27 |
+| Booking edit, two runs | 276 / 4.78 s = **57.7 tok/s** | 928 / 4.40 s = **210.9 tok/s** | 228/324 | 48 (5.75) | 20/262 | tests PASS 157,781/157,781 twice |
+
+The short edit committed 5.75 tokens per verification pass, compared with 2.81 for the hard repairs. The summary includes all five passing runs below. The three runs marked “earlier” used the preceding version, which exhausted its reply budget on each repair.
 
 One 64 GB M1 Max under ordinary concurrent load. Native Metal agent from `a6f62cfd158a` and a follow-up on the shared launcher at `83d883834f8d` with [the public conversion](https://huggingface.co/ivp5/Hy4-flash-ds4-m1) on SSD. The engine selected the resident layers and expert cache at startup. Each row starts a new process. OS file pages may still be warm. The last column includes model startup, file operations, the agent’s own checks and shutdown. Independent grading ran afterwards.
 

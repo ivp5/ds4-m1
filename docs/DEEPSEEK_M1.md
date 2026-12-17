@@ -1,5 +1,7 @@
 # DeepSeek V4.1 Flash 1017 on Apple Silicon
 
+**41.1 tok/s decode · 312.5 tok/s prefill** on a 64 GB M1 Max at 1,045 MHz. The [November 19 release](#earlier-release) solved 15/15 coding tasks at 595 tokens and 17.9 seconds per solution. [Speed by workload](#speed-m1-max-64-gb)
+
 From a [full clone](../README.md#choose-your-model) on a 64 GB Apple Silicon Mac, run the following commands. Setup prepares the same four files for the agent and the server.
 
 ```sh

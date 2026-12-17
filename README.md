@@ -1,6 +1,16 @@
 # ds4-m1
 
-**Two models, one 64 GB Mac.** Run **DeepSeek V4.1 Flash 1017** or **Tencent Hy4-flash** as a local coding agent or a streaming API. Both use Metal and stream expert weights from your SSD. After setup, inference stays on your Mac.
+**Two models, one 64 GB Mac.** Run **DeepSeek V4.1 Flash 1017** or **Tencent Hy4-flash** as a local coding agent or a streaming API. Both use Metal and stream expert weights from your SSD.
+
+## Measured agent speed on M1 Max
+
+| Model and workload | Decode (tok/s) | Prefill (tok/s) | Result |
+| --- | ---: | ---: | --- |
+| [DeepSeek V4.1 Flash 1017](docs/DEEPSEEK_M1.md#speed-m1-max-64-gb) · Nov 19, 1,045 MHz | **41.1** | **312.5** | 15/15 coding tasks · 17.9 s per task |
+| [Hy4-flash](docs/PERFORMANCE.md#hy4-on-m1-max) · three LiveCodeBench Hard repairs | **28.3** | **191.2** | 3/3 solved · 69.83–77.94 s per task |
+| [Hy4-flash](HY4.md#review-a-checked-proposal) · short booking edit, two runs | **57.7** | **210.9** | Both passed 157,781 histories · 6.67 s and 9.63 s |
+
+**Decode** measures output speed. **Prefill** measures how fast the model reads input. The models ran different workloads. [See token counts, timings and checks](docs/PERFORMANCE.md).
 
 ## Choose your model
 
@@ -44,7 +54,7 @@ The November 19 release cut the average from 822 to **595 tokens per solved task
 | 2026-11-19: 10 freshly generated bug-fix tasks | 10 / 10 | 2,369 | 108.6 |
 | 2026-11-08: the same 15 coding-agent tasks | 15 / 15 | 822 | 20.1 |
 
-On a separate 16-task run, the November 19 build sustained **41.1 tokens/s decode and 312.5 tokens/s prefill** at 1,045 MHz. The guide also gives the estimate at full clock.
+The November 19 build sustained **41.1 tok/s decode and 312.5 tok/s prefill** at 1,045 MHz. The session ran one warm-up followed by 15 scored tasks in one process. At the full 1,296 MHz clock, the [projected rates](docs/DEEPSEEK_M1.md#earlier-release) are about 48 and 378 tok/s.
 
 [Speed by context and GPU clock](docs/DEEPSEEK_M1.md#speed-m1-max-64-gb) · [Fidelity and perplexity](docs/DEEPSEEK_M1.md#fidelity) · [All DeepSeek results](docs/DEEPSEEK_M1.md#earlier-release)
 
@@ -52,12 +62,13 @@ On a separate 16-task run, the November 19 build sustained **41.1 tokens/s decod
 
 Try `make hy4-demo` after setup. It gives the agent a fresh ticket, then checks its file edit and reply. You can also [review a checked proposal](HY4.md#review-a-checked-proposal) before applying it. The agent also solved the following repairs through the same native interface.
 
-| Task on a 64 GB M1 Max | Correctness | Tokens | Elapsed |
-| --- | --- | ---: | ---: |
-| Booking repair | 4/4 visible checks, 157,781/157,781 event histories | 138 per run | 6.67 s and 9.63 s |
-| Subsequence powers · Hard 3345 | 28/28 checks | 1,775 | 69.83 s |
-| Subarray boundaries · Hard 3382 | 28/28 checks | 1,791 | 77.94 s |
-| Staircase paths · Hard 3414, new contest | 27/27 checks | 1,878 | 70.06 s |
+| Task | Correctness | Decode (tok/s) | Prefill (tok/s) | Output tokens | Elapsed |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Booking repair | 4/4 visible, 157,781/157,781 histories | 56.6 | 197.4 | 138 | 6.67 s |
+| Booking, shared launcher | Same file, same checks passed | 59.0 | 226.3 | 138 | 9.63 s |
+| Subsequence powers · Hard 3345 | 28/28 checks | 28.0 | 240.0 | 1,775 | 69.83 s |
+| Subarray boundaries · Hard 3382 | 28/28 checks | 27.0 | 134.1 | 1,791 | 77.94 s |
+| Staircase paths · Hard 3414, new contest | 27/27 checks | 30.0 | 259.9 | 1,878 | 70.06 s |
 
 Elapsed time runs from process launch to the agent’s result, including its visible checks. We graded the proposed files separately. The booking checks cover one business rule. The three hard examples are LiveCodeBench repairs with public test feedback. We fixed the code and grader before drawing 3414 from a separate contest. These examples and the DeepSeek task sets measure different work.
 

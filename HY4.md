@@ -1,5 +1,12 @@
 # Hy4-flash on Apple Silicon
 
+| Workload on a 64 GB M1 Max | Decode (tok/s) | Prefill (tok/s) | Time to a checked edit |
+| --- | ---: | ---: | ---: |
+| 3 LiveCodeBench Hard repairs, all passed | **28.3** | **191.2** | 69.83–77.94 s each |
+| 1 short booking edit, both runs passed | **57.7** | **210.9** | 6.67 s and 9.63 s |
+
+The three hard repairs generated 5,444 tokens. The short edit generated 138 per run. Rates measure model work, while elapsed time includes startup and the agent’s checks. [See each run](docs/PERFORMANCE.md#hy4-on-m1-max).
+
 Run a local coding agent or a streaming server on a **64 GB Apple Silicon Mac**. We tested on an M1 Max. The [model files](https://huggingface.co/ivp5/Hy4-flash-ds4-m1) use **110.69 GB of SSD space**. Allow extra space for the build. Use an arm64 terminal, Xcode Command Line Tools and Python 3.
 
 [Both Mac models](README.md#choose-your-model) · [Switch to DeepSeek V4.1 Flash](docs/DEEPSEEK_M1.md)
