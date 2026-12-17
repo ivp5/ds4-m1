@@ -1,34 +1,31 @@
-# DeepSeek on Apple Silicon
+# DeepSeek V4.1 Flash 1017 on Apple Silicon
 
-From a full clone, run `make -j2 deepseek` at the repository root. Then run `cd build/deepseek`. Reuse your existing files by passing an absolute path to `-m`.
-
-The build applies [a memory monitor update](deepseek-memory.patch) to the pinned source. The [current Hy4 memory policy](../HY4.md#memory-and-timing) differs. These legacy DeepSeek builds refuse to start at 3.25 GiB of system swap and stop on new swapouts or a burst of compression. Admission now budgets other apps and the physical compressor. Close memory-heavy apps if the runner exits with code 77. The models share one engine lock.
-
-If swap remains allocated after a previous task, run a command with `DS4_M1_QUIET_SWAP=1`. This checks that compression and swapouts have stopped for half a second before launch. The 4 GiB reserve still applies. New swapouts, swap growth or 16 MiB of new compression stop the run.
-
-### Resumable CLI and agent download
-
-If you already have the four files, skip this step. Otherwise, from `build/deepseek`, use the following command with aria2c. It requests the four files in parallel and checks each SHA-256 against [the pinned manifest](deepseek-aria2.txt). Allow 292 GB for the download and 18 GB for unpacking. Keep each partial file and its `.aria2` control file together. Rerun the same command to resume.
+From a [full clone](../README.md#choose-your-model) on a 64 GB Apple Silicon Mac, run the following commands. Setup prepares the same four files for the agent and the server.
 
 ```sh
-aria2c --no-conf -c -j4 -x16 -s16 --min-split-size=32M --piece-length=4M \
-  --file-allocation=none --auto-file-renaming=false --check-integrity=true \
-  -d ds4m1 -i ../../docs/deepseek-aria2.txt
+make -j2 deepseek-setup
+./ds4-agent --deepseek
 ```
 
-Once all four checks succeed, go to [Run](#4-run). The older server uses a different pair of expert files.
+Use `/quit` to leave the agent. For a local streaming API, run `./ds4-server --deepseek` and point your client at `http://127.0.0.1:8000/v1` with model ID `deepseek-v4.1-flash`. Stop the server with Ctrl-C before [switching to Hy4-flash](../README.md#choose-your-model).
 
-## Smaller working set on a shared Mac
+### Storage and reuse
 
-For a small question on a busy 64 GB M1 Max, start inside `build/deepseek` with the following command. Point `-m` at the actual first file. Leave the three companion files beside it.
+- Preview the download with `make deepseek-plan`. The [pinned pack](deepseek.json) needs **291.96 GB**. First use unpacks another **18.41 GB** in `~/Library/Caches/ds4m1/`. Allow room for the build.
+- Setup downloads the [four files](https://huggingface.co/ivp5/DeepSeek-V4.1-Flash-1017-ds4m1) into `models/deepseek_m1/`, resumes partial downloads and checks SHA-256. If you used `ds4m1/` or `build/deepseek/ds4m1/` before, the launcher also checks there.
+- To keep weights elsewhere, run `export DEEPSEEK_MODEL_DIR="/path/to/your/pack"` before setup and launch. To build without downloading, run `make -j2 deepseek`.
 
-```sh
-LLMS_DS4_EXPERT_CACHE_EXPERIMENT=1 LLMS_DS4_EXPERT_CACHE_GIB=8 \
-  ./ds4 -m ds4m1/DeepSeek-V4.1-Flash-1017-ds4m1.gguf -c 4096 -n 512 \
-  -p 'Explain how to merge two sorted arrays without losing repeated integers.'
-```
+### What this checkout runs
 
-The smaller cache trades SSD reads for headroom. One launch with 24 GiB of expert cache tripped the compression monitor. With 8 GiB the runner planned 19.12 GiB for resident model, cache and context buffers. This excludes other allocations and file cache. Keep the monitor enabled. Engram data stays on disk.
+The [M1 build](https://github.com/ivp5/ds4-m1/commit/6c165638bcdccf4f9fd29f4e9adaced0c8e064c4) comes from this repository’s history. The build applies patches for the [shared trained experts](deepseek-shared.patch), [short prefill batches](deepseek-prefill.patch), [checked edits](deepseek-check.patch) and [memory handling](deepseek-memory.patch). Both launchers default to an 8,192-token context. Put `--deepseek` first.
+
+The numbers below are the published **1017** results. They cover the original runs and their settings. We checked the new launch paths without downloading the 1017 weights again. The 1214 checkpoint is a separate release.
+
+### Memory on a shared Mac
+
+The 1017 engine keeps a 4 GiB physical reserve and normally refuses to start at 3.25 GiB of system swap. If an earlier job left swap allocated, `DS4_M1_QUIET_SWAP=1 ./ds4-agent --deepseek` checks for half a second of stable counters before starting. New swapouts, swap growth or a 16 MiB compression burst still stop the run. [Hy4 has its own memory policy](../HY4.md#memory-and-timing).
+
+A smaller cache trades SSD reads for memory headroom. One launch with 24 GiB of expert cache tripped the compression monitor. With 8 GiB the runner planned 19.12 GiB for resident model, cache and context buffers. This excludes other allocations and file cache. Keep the monitor enabled. Engram data stays on disk.
 
 Use the default thinking mode for reasoning. On one warehouse task the no-thinking run copied records instead of returning the requested list. Thinking runs found both correct names, but one emitted a second closing delimiter with prose between the two. That response failed strict JSON grading. The CLI prints reasoning as well as the answer, so the combined display is unsuitable as a JSON document.
 
@@ -36,7 +33,7 @@ The engine releases the drafter expert bank, prompt ring, prefill scratch, verif
 
 ## Earlier release
 
-The following release notes and measurements describe the earlier revision `6c165638`.
+The following release notes and measurements describe revision [`6c165638`](https://github.com/ivp5/ds4-m1/commit/6c165638bcdccf4f9fd29f4e9adaced0c8e064c4). The old server used two extra files. The current shared setup needs just the four files above.
 
 **DeepSeek V4.1 Flash 1017 on one 64 GB M1 Max: 41 tok/s decode · 313 tok/s prefill at a 1,045 MHz GPU clock (39 / 299 per GHz) · 595 tokens and 17.9 s per solved coding task.** **At the GPU's full 1,296 MHz clock that is an estimated ~48 tok/s decode and ~378 tok/s prefill** (the measured rates scaled by the clock with the exponents measured inside levels, 0.69 for decode and 0.88 for prefill; a laptop under sustained load settles near 1,000-1,050 MHz, which is where the measured rates were taken).
 
@@ -75,9 +72,12 @@ again. The official weights rank the repeated line first after the second copy i
 repeat in 5 of 8 sampled draws. A requested count is kept exactly by both (20 of 20 lines, 12 of 12). In agent use the loop detector ends
 such a turn. A change to the weights that removes the tendency is being worked on and is not part of this release.
 
-`ds4-server` keeps the 11-08 configuration and files; the two programs read different expert files from the same pack.
+At that time `ds4-server` kept the November 8 configuration and read different expert files from the same pack.
 
 The tables below this section that are dated 2026-11-08 describe the 11-08 files, which are still in the pack.
+
+<details>
+<summary>Original November setup and measurement conditions, including the older server</summary>
 
 ## 1. Download the model (292 GB for the agent and the CLI; 445 GB with the server's files)
 
@@ -114,6 +114,8 @@ make -j8 ds4 ds4-agent ds4-server
 
 `./ds4` (one prompt) and `./ds4-server` (an HTTP API) take the same `-m`. The first start unpacks 18 GB of small parts into
 `~/Library/Caches/ds4m1/` (`DS4M1_CACHE` moves it). Sampling defaults: temperature 1.0, top-p 1.0, min-p 0.2.
+
+</details>
 
 ## How it compares (measured 2026-11-08 unless marked)
 
@@ -218,7 +220,7 @@ identical to the measured engine's, all 818 positions.
 - A reply that already repeats one line with no count requested tends to continue it, as with the official weights; the agent's loop
   detector ends such a turn (see the update section).
 - Outputs are not bit-repeatable run to run: the router prefers experts already in the cache.
-- Only DeepSeek V4.1 Flash 1017 is supported by this fork's Metal path; upstream's other models are not tested here.
+- The November Metal measurements cover DeepSeek V4.1 Flash 1017. See the [Hy4 guide](../HY4.md) for the other Mac preset.
 
 ## License
 

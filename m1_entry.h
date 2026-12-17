@@ -7,6 +7,19 @@ static void m1_launch(int argc, char **argv, bool server) {
     bool hy = !strcmp(argv[1], "--hy4");
     if (!hy && strcmp(argv[1], "--deepseek")) return;
     const char *tool = server ? "ds4-server" : "ds4-agent";
+    /* The historical runtime claims the engine lock before main. Keep
+     * ordinary help in this frontend, where it needs no model or GPU. */
+    if (!hy && argc == 3 && (!strcmp(argv[2], "--help") || !strcmp(argv[2], "-h"))) {
+        puts("DeepSeek V4.1 Flash 1017 on Apple Silicon");
+        puts(server ?
+             "Usage: ./ds4-server --deepseek [--host 127.0.0.1] [--port 8000] [-c CTX]\n"
+             "Use model deepseek-v4.1-flash at http://127.0.0.1:8000/v1. Stop with Ctrl-C." :
+             "Usage: ./ds4-agent --deepseek [--chdir DIR] [-p REQUEST] [-c CTX]\n"
+             "Enter a task or /quit. Add --non-interactive with -p for a single request.");
+        puts("Run make deepseek-setup once, or set DEEPSEEK_MODEL_DIR to an existing pack.\n"
+             "Default context 8192. See docs/DEEPSEEK_M1.md for setup and examples.");
+        exit(0);
+    }
     char root[PATH_MAX], exe[PATH_MAX], model[PATH_MAX];
     uint32_t cap = sizeof exe;
     if (_NSGetExecutablePath(exe, &cap) || !realpath(exe, root)) {

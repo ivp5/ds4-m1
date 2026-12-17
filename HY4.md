@@ -2,6 +2,8 @@
 
 Run a local coding agent or a streaming server on a **64 GB Apple Silicon Mac**. We tested on an M1 Max. The [model files](https://huggingface.co/ivp5/Hy4-flash-ds4-m1) use **110.69 GB of SSD space**. Allow extra space for the build. Use an arm64 terminal, Xcode Command Line Tools and Python 3.
 
+[Both Mac models](README.md#choose-your-model) · [Switch to DeepSeek V4.1 Flash](docs/DEEPSEEK_M1.md)
+
 ## First run
 
 ```sh

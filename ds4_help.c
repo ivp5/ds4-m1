@@ -147,8 +147,10 @@ static void print_model_runtime(FILE *fp, const help_colors *c,
                                 ds4_help_tool tool, bool full) {
     title(fp, c, "Model And Runtime");
 #if defined(__APPLE__) && !defined(DS4_NO_GPU)
-    if (tool == DS4_HELP_AGENT || tool == DS4_HELP_SERVER)
-        opt(fp, c, "--hy4", "Start Hy4 Flash. Use this flag first. Install with make hy4-setup.");
+    if (tool == DS4_HELP_AGENT || tool == DS4_HELP_SERVER) {
+        opt(fp, c, "--deepseek", "DeepSeek V4.1 Flash 1017. Use this flag first. Set up with make deepseek-setup.");
+        opt(fp, c, "--hy4", "Tencent Hy4-flash. Use this flag first. Set up with make hy4-setup.");
+    }
 #endif
     opt(fp, c, "-m, --model FILE", "GGUF model path. Default: ds4flash.gguf");
     if (tool == DS4_HELP_DS4 || tool == DS4_HELP_AGENT || tool == DS4_HELP_SERVER) {

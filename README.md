@@ -1,32 +1,54 @@
 # ds4-m1
 
-**Give your Mac a local coding agent.** Run [Tencent Hy4-flash](https://huggingface.co/ivp5/Hy4-flash-ds4-m1) on a **64 GB Apple Silicon Mac**. Ask it to edit a file, check a proposed fix against your tests, or serve a streaming chat API. After setup, inference stays on your Mac.
+**Two models, one 64 GB Mac.** Run **DeepSeek V4.1 Flash 1017** or **Tencent Hy4-flash** as a local coding agent or a streaming API. Both use Metal and stream expert weights from your SSD. After setup, inference stays on your Mac.
 
-## Start here
+## Choose your model
 
-Use an arm64 macOS terminal with Xcode Command Line Tools and Python 3. Budget **110.69 GB on a local SSD** plus space for the build. `make hy4-plan` shows what’s missing before you download.
+Use an arm64 macOS terminal with Xcode Command Line Tools and Python 3. Clone once, with full history.
 
 ```sh
 git clone https://github.com/ivp5/ds4-m1.git
 cd ds4-m1
-make -j2 hy4-setup
-make hy4-demo
 ```
 
-The demo creates a fresh ticket, asks the agent to change one setting and checks both the file and the reply. It leaves the result in `build/` for you to inspect.
+Run the setup command for the model you want. Then choose the agent or the server in the same row.
 
-## Choose one interface
+| Model | One-time setup | Coding agent | Local API |
+| --- | --- | --- | --- |
+| [DeepSeek V4.1 Flash 1017](docs/DEEPSEEK_M1.md) | `make -j2 deepseek-setup` | `./ds4-agent --deepseek` | `./ds4-server --deepseek` |
+| [Tencent Hy4-flash](HY4.md) | `make -j2 hy4-setup` | `./ds4-agent --hy4` | `./ds4-server --hy4` |
 
-| To do this | Run this from `ds4-m1` |
-| --- | --- |
-| Work interactively in a project | `./ds4-agent --hy4 --chdir /path/to/project` |
-| Serve a local client at `http://127.0.0.1:8000/v1` | `./ds4-server --hy4` with client model `hy4-flash` |
+**Switch models** by leaving the agent with `/quit` or stopping the server with Ctrl-C, then running the other row’s command. Put the model flag first. Once both are set up, switching needs no rebuild or download.
 
-Put `--hy4` first. Use `/quit` in the agent or Ctrl-C in the server before switching. The agent can edit files directly. Start in a disposable checkout or [ask for a checked proposal](HY4.md#review-a-checked-proposal) and keep your original file.
+- **Agent** · Add `--chdir /path/to/project` to work in a project. The agent can edit files. Start with a disposable checkout or use a [checked proposal](HY4.md#review-a-checked-proposal).
+- **Server** · Point your client at `http://127.0.0.1:8000/v1`. Use model ID `deepseek-v4.1-flash` or `hy4-flash`. Check the running model with `curl http://127.0.0.1:8000/v1/models`.
 
-[Setup, examples and troubleshooting](HY4.md) · [Measurements](docs/PERFORMANCE.md#hy4-on-m1-max) · [Weights and terms](https://huggingface.co/ivp5/Hy4-flash-ds4-m1)
+### Before the download
 
-## What ran on a 64 GB M1 Max
+| Weights | Local SSD space | Preview missing files | Reuse an existing folder |
+| --- | --- | --- | --- |
+| [DeepSeek](https://huggingface.co/ivp5/DeepSeek-V4.1-Flash-1017-ds4m1) | 291.96 GB + 18.41 GB on first run | `make deepseek-plan` | `DEEPSEEK_MODEL_DIR` |
+| [Hy4-flash](https://huggingface.co/ivp5/Hy4-flash-ds4-m1) | 110.69 GB including the n-gram shard | `make hy4-plan` | `HY4_MODEL_DIR` |
+
+Setup builds both commands, resumes interrupted downloads and checks SHA-256. Allow extra room for the build. If you keep weights elsewhere, export the corresponding variable before setup and launch. To build without downloading weights, use `make -j2 deepseek`, `make -j2 hy4` or `make -j2 m1` for both.
+
+## Results on a 64 GB M1 Max
+
+### DeepSeek V4.1 Flash 1017
+
+The November 19 release cut the average from 822 to **595 tokens per solved task** on the same 15 coding tasks. The published results below are from that build.
+
+| Task set | Solved | Tokens per solution | Seconds per solution |
+|---|---:|---:|---:|
+| 2026-11-19: 15 coding-agent tasks (Python modules with pytest suites) | 15 / 15 | 595 | 17.9 |
+| 2026-11-19: 10 freshly generated bug-fix tasks | 10 / 10 | 2,369 | 108.6 |
+| 2026-11-08: the same 15 coding-agent tasks | 15 / 15 | 822 | 20.1 |
+
+[Speed by context and GPU clock](docs/DEEPSEEK_M1.md#speed-m1-max-64-gb) · [Fidelity and perplexity](docs/DEEPSEEK_M1.md#fidelity) · [All DeepSeek results](docs/DEEPSEEK_M1.md#earlier-release)
+
+### Tencent Hy4-flash
+
+Try `make hy4-demo` after setup. It gives the agent a fresh ticket, then checks its file edit and reply. The agent also solved the following repairs through the same native interface.
 
 | Task on a 64 GB M1 Max | Correctness | Tokens | Elapsed |
 | --- | --- | ---: | ---: |
@@ -35,19 +57,13 @@ Put `--hy4` first. Use `/quit` in the agent or Ctrl-C in the server before switc
 | Subarray boundaries · Hard 3382 | 28/28 checks | 1,791 | 77.94 s |
 | Staircase paths · Hard 3414, new contest | 27/27 checks | 1,878 | 70.06 s |
 
-Timing starts at process launch and ends at the agent’s result, including the visible checks. We graded each proposed file separately. The booking row tests one business rule. The first two hard problems were regression cases. We drew the third from a separate contest after freezing the code and grader. On the preceding candidate all three ran out of tokens before proposing a change. These examples cover three LiveCodeBench repairs.
+Elapsed time runs from process launch to the agent’s result, including its visible checks. We graded the proposed files separately. The booking checks cover one business rule. The three hard examples are LiveCodeBench repairs with public test feedback. We fixed the code and grader before drawing 3414 from a separate contest. These examples and the DeepSeek task sets measure different work.
 
-The local server also passed 8/8 live checks, including tool calls, stop strings and matching streamed replies. [Full timings and earlier failures](docs/PERFORMANCE.md#hy4-on-m1-max).
-
-The engine keeps dense weights in memory, reads n-grams on demand and reuses routed experts across requests. Metal can start work while missing expert weights arrive from SSD. [How we measured the overlap](docs/PERFORMANCE.md#hy4-route-publication-on-m1-max).
-
-## Earlier DeepSeek release
-
-The [DeepSeek V4.1 Flash 1017 guide](docs/DEEPSEEK_M1.md) and `make -j2 deepseek` still refer to the [original M1 build](https://github.com/ivp5/ds4-m1/commit/6c165638bcdccf4f9fd29f4e9adaced0c8e064c4) in Git history. Use a full clone for that target. The Hy4 commands above use a different model pack.
+The Hy4 server passed 8/8 live checks, including tool calls, stop strings and matching streamed replies. [Prefill, decode and earlier failures](docs/PERFORMANCE.md#hy4-on-m1-max) · [Agent and server examples](HY4.md)
 
 ## Upstream DwarfStar
 
-Use the M1 commands above for these two conversions. The original [DwarfStar](https://github.com/antirez/ds4) reference below covers the upstream targets.
+This fork builds on [antirez/ds4](https://github.com/antirez/ds4). The two Mac presets above pair each model with its own weights and kernels. The upstream reference below covers additional hardware and models.
 
 <details>
 <summary>Show upstream commands, models and benchmarks</summary>

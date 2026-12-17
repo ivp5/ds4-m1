@@ -7,6 +7,12 @@ Record the commit and whether weights were resident, streamed, or distributed.
 Run both orders under ordinary load and keep every assigned run, including
 failed or restarted ones. Report cold startup separately.
 
+## DeepSeek V4.1 Flash 1017 on M1 Max
+
+The November 19 M1 release solved all 15 coding-agent tasks at 595 tokens and 17.9 seconds per solution. The earlier November 8 release solved the same 15 at 822 tokens and 20.1 seconds. The separate November 19 run on 10 fresh bugs solved 10/10 at 2,369 tokens and 108.6 seconds per solution.
+
+The [original speed table](DEEPSEEK_M1.md#speed-m1-max-64-gb) uses a separate 16-task run and reports the measured GPU clock. See the [full release record](DEEPSEEK_M1.md#earlier-release) for prefill and decode by workload, WikiText, router fidelity, perplexity and task results. These figures describe 1017. The Hy4 rows below cover different repairs, with their own prompts and checks.
+
 ## Hy4 on M1 Max
 
 One 64 GB M1 Max under ordinary concurrent load. Native Metal agent from `a6f62cfd158a` with [the public conversion](https://huggingface.co/ivp5/Hy4-flash-ds4-m1) on SSD. The engine selected the resident layers and expert cache at startup. Each row starts a new process. OS file pages may still be warm. The last column includes model startup, file operations, the agent’s own checks and shutdown. Independent grading ran afterwards.
