@@ -294,7 +294,7 @@ static int check_imatrix_inputs(void) {
         REQUIRE(imatrix_collect_tensor_batch(&c, x, mid, selected, false, 3, 1));
     for (uint32_t s = 0; s < DS4_N_EXPERT_USED; s++) {
         const uint32_t expert = (uint32_t)sp[s];
-        REQUIRE(c.gate_up_count[3][expert] == 2 && c.down_count[3][expert] == 2);
+        REQUIRE(c.route_count[3][expert] == 2);
         for (uint32_t i = 0; i < DS4_N_EMBD; i++)
             REQUIRE(imatrix_gate_up_ptr(&c, 3, expert)[i] == 2 * xp[i] * xp[i]);
         for (uint32_t i = 0; i < DS4_N_FF_EXP; i++) {
@@ -302,7 +302,7 @@ static int check_imatrix_inputs(void) {
             REQUIRE(imatrix_down_ptr(&c, 3, expert)[i] == 2 * value * value);
         }
     }
-    REQUIRE(c.gate_up_count[3][0] == 0 && c.observed_routes == 2 * DS4_N_EXPERT_USED);
+    REQUIRE(c.route_count[3][0] == 0 && c.observed_routes == 2 * DS4_N_EXPERT_USED);
     puts("V4.1 imatrix normalized inputs, weighted down rows and expert IDs: PASS");
     rc = 0;
 done:
@@ -1572,7 +1572,8 @@ static int check_attention_batches(const char *path, bool batch_index) {
             }
             REQUIRE(ds4_gpu_end_commands());
             REQUIRE(ds4_gpu_begin_commands());
-            REQUIRE(ds41_attention_batch(fast, &engine->model, &engine->weights.layer[il], il, count));
+            REQUIRE(ds41_attention_batch(fast, &engine->model, &engine->weights.layer[il],
+                                         il, count, start + count));
             REQUIRE(ds4_gpu_end_commands());
             for (uint32_t j = 0; j < spans; j++) {
                 REQUIRE(memcmp(ds4_gpu_tensor_contents(sa[j].tensor),
