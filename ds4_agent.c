@@ -12446,12 +12446,12 @@ static int run_agent(ds4_engine *engine, agent_config *cfg) {
 #ifndef DS4_AGENT_TEST_NO_MAIN
 #if defined(__APPLE__) && !defined(DS4_NO_GPU)
 #include "hy4/agent.inc"
-#include "hy4/launch.h"
+#include "m1_entry.h"
 #endif
 
 int main(int argc, char **argv) {
 #if defined(__APPLE__) && !defined(DS4_NO_GPU)
-    hy4_launch(argc, argv, false);
+    m1_launch(argc, argv, false);
 #endif
     agent_config cfg = parse_options(argc, argv);
     if (cfg.chdir_path) {

@@ -1,4 +1,4 @@
-"""Plan and resume the pinned Hy4 Flash pack."""
+"""Plan and resume the pinned Hy4 Flash or DeepSeek V4.1 Flash pack."""
 import argparse
 import json
 from pathlib import Path
@@ -8,6 +8,8 @@ import subprocess
 import sys
 
 from verify_files import verify
+
+DEEPSEEK = 'ivp5/DeepSeek-V4.1-Flash-1017-ds4m1'
 
 
 def plan(directory, repo, manifest, reuse=None):
@@ -57,13 +59,22 @@ def main():
     args.add_argument('--plan', action='store_true', help='show missing files without writing or contacting the Hub')
     opts = args.parse_args()
     here = Path(__file__).resolve().parent
-    manifest = json.loads((here / 'release.json').read_text())
+    deep = opts.repo == DEEPSEEK
+    manifest = json.loads((here.parent / 'docs/deepseek.json' if deep else here / 'release.json').read_text())
     directory = opts.directory.resolve()
+    first = next(iter(manifest['files']))
+    if deep and directory == here.parent / 'models/deepseek_m1' and not (directory / first).exists():
+        for old in (here.parent / 'ds4m1', here.parent / 'build/deepseek/ds4m1'):
+            if (old / first).is_file():
+                directory = old
+                break
     try:
         downloads, link, total = plan(directory, opts.repo, manifest, opts.reuse_second)
         print(f'{directory}\nMissing files total {total:,} bytes.', flush=True)
         volume = next(p for p in (directory, *directory.parents) if p.exists())
         print(f'Free space on destination volume {shutil.disk_usage(volume).free:,} bytes.')
+        if deep:
+            print('First run also unpacks about 18.4 GB in ~/Library/Caches/ds4m1.')
         for origin, rev, path, size in downloads:
             print(f'{size:>16,}  {origin}/{path.name} @ {rev[:12]}', flush=True)
         if link:

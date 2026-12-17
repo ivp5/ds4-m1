@@ -1,4 +1,4 @@
-"""Verify the five preview assets in a model directory using the Python standard library."""
+"""Verify a release manifest in a model directory using the Python standard library."""
 import argparse
 import hashlib
 import json

@@ -15983,7 +15983,7 @@ static server_config parse_options(int argc, char **argv) {
 #endif
 #ifndef DS4_SERVER_TEST
 #if defined(__APPLE__) && !defined(DS4_NO_GPU)
-#include "hy4/launch.h"
+#include "m1_entry.h"
 #endif
 static void server_request_worker_stop(server *s) {
     pthread_mutex_lock(&s->mu);
@@ -16003,7 +16003,7 @@ static void server_request_decode_stop(server *s) {
 
 int main(int argc, char **argv) {
 #if defined(__APPLE__) && !defined(DS4_NO_GPU)
-    hy4_launch(argc, argv, true);
+    m1_launch(argc, argv, true);
 #endif
     signal(SIGPIPE, SIG_IGN);
     struct sigaction sa;

@@ -518,13 +518,15 @@ static void print_examples(FILE *fp, const help_colors *c, ds4_help_tool tool, c
         opt(fp, c, "steer FFN", "./ds4 -p \"Write tersely\" --dir-steering-file dir.bin --dir-steering-ffn 0.8");
     } else if (tool == DS4_HELP_SERVER || topic_is(topic, "api") || topic_is(topic, "kv-cache")) {
 #if defined(__APPLE__) && !defined(DS4_NO_GPU)
-        opt(fp, c, "Hy4 Flash", "./ds4-server --hy4");
+        opt(fp, c, "DeepSeek V4.1 Flash", "./ds4-server --deepseek");
+        opt(fp, c, "Hy4-flash", "./ds4-server --hy4");
 #endif
         opt(fp, c, "local API", "./ds4-server --ctx 100000 --kv-disk-dir ~/.ds4/server-kv --kv-disk-space-mb 8192");
         opt(fp, c, "curl", "curl http://127.0.0.1:8000/v1/models");
     } else if (tool == DS4_HELP_AGENT || topic_is(topic, "sessions") || topic_is(topic, "tools")) {
 #if defined(__APPLE__) && !defined(DS4_NO_GPU)
-        opt(fp, c, "Hy4 Flash", "./ds4-agent --hy4");
+        opt(fp, c, "DeepSeek V4.1 Flash", "./ds4-agent --deepseek");
+        opt(fp, c, "Hy4-flash", "./ds4-agent --hy4");
 #endif
         opt(fp, c, "interactive", "./ds4-agent");
         opt(fp, c, "one shot", "./ds4-agent --non-interactive -p \"Create /tmp/hello.c\"");

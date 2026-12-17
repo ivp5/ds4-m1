@@ -1690,9 +1690,17 @@ qwen4-rocm-qa-build:
 # Metal sources together at the published revision in this repository.
 DS4_M1_REV := 6c165638bcdccf4f9fd29f4e9adaced0c8e064c4
 .PHONY: hy4 deepseek test-hy4 hy4-setup hy4-weights hy4-plan hy4-demo
-hy4: DEBUG_FLAGS =
+.PHONY: m1 deepseek-setup deepseek-plan deepseek-weights
+hy4 deepseek m1: DEBUG_FLAGS =
 hy4: hy4dsserve ds4-agent ds4-server
-ds4_agent.o ds4_server.o: hy4/launch.h
+m1: hy4 deepseek
+ds4_agent.o ds4_agent_test.o ds4_server.o ds4_test.o: m1_entry.h
+
+deepseek-setup: deepseek deepseek-weights
+	@echo 'Ready. Run ./ds4-agent --deepseek or ./ds4-server --deepseek.'
+
+deepseek-weights deepseek-plan:
+	python3 -B hy4/get_model.py ivp5/DeepSeek-V4.1-Flash-1017-ds4m1 "$${DEEPSEEK_MODEL_DIR:-models/deepseek_m1}" $(if $(filter deepseek-plan,$@),--plan)
 
 # Only setup and weights targets download files. The agent and
 # the installer use the same model directory, including paths with spaces.
@@ -1719,16 +1727,20 @@ test-hy4:
 	python3 -B -m unittest discover -s hy4 -p 'test_*.py'
 	python3 -B examples/replay.py --all
 
-build/deepseek/.revision-$(DS4_M1_REV): docs/deepseek-memory.patch
+# Recreate the matching source set together. Archives preserve old mtimes,
+# so refresh all patched inputs before asking the nested make to rebuild.
+DS4_M1_PATCHES := docs/deepseek-memory.patch docs/deepseek-prefill.patch docs/deepseek-check.patch docs/deepseek-shared.patch
+build/deepseek/.trained-$(DS4_M1_REV): $(DS4_M1_PATCHES)
 	git cat-file -e $(DS4_M1_REV)^{commit} || { echo "Fetch DeepSeek sources with git fetch origin $(DS4_M1_REV)"; exit 1; }
 	mkdir -p build/deepseek
-	git archive --format=tar -o build/deepseek.tar $(DS4_M1_REV)
-	tar -xf build/deepseek.tar -C build/deepseek
-	git apply --directory=build/deepseek docs/deepseek-memory.patch
+	/bin/bash -o pipefail -c 'git archive --format=tar $(DS4_M1_REV) | tar -xf - -C build/deepseek'
+	@for patch in $(DS4_M1_PATCHES); do git apply --directory=build/deepseek "$$patch" || exit 1; done
+	touch build/deepseek/ds4.c build/deepseek/ds4_help.c build/deepseek/ds4_agent.c build/deepseek/ds4_metal.m
 	touch $@
 
-deepseek: build/deepseek/.revision-$(DS4_M1_REV)
-	$(MAKE) -C build/deepseek LDLIBS="$(LDLIBS) -Wl,-dead_strip" ds4 ds4-agent ds4-server
+deepseek: ds4-agent ds4-server build/deepseek/.trained-$(DS4_M1_REV)
+	$(MAKE) -C build/deepseek DEBUG_FLAGS="$(DEBUG_FLAGS)" ds4_agent.o
+	$(MAKE) -C build/deepseek DEBUG_FLAGS="$(DEBUG_FLAGS)" LDLIBS="$(LDLIBS) -Wl,-dead_strip" ds4 ds4-agent ds4-server
 
 .PHONY: test-hy4-agent
 test-hy4-agent: ds4-agent test-hy4-row-mask test-hy4-refill
