@@ -1545,17 +1545,19 @@ static int copy_many(int most, int kind) {
     return best;
 }
 static void copy_learns(int kind, int sent, int stood_) { const double d = exp2(-(stood_ + 1) / 300.); copy_broke[kind] = (float)(copy_broke[kind] * d + (stood_ < sent)); copy_stood[kind] = (float)(copy_stood[kind] * d + stood_); copy_rounds++; copy_words += (uint64_t)stood_; }
+static int judged_again(int at, int r, const cut *p, const cut *q);
 static int wide_round(int at, const int *from, int n, int kind) {
-    int32_t only;float unit=1;cut one={&only,&unit,1,1}; const int rows = n + 1; const double t0 = clock_ms(); int r = 0, next = -1; for (int i = 0; i < n; i++) history[at + 1 + i] = from[i]; wide_rows(at, rows);
+    int32_t only;float unit=1;cut one={&only,&unit,1,1}; const int rows = n + 1; const double t0 = clock_ms(); int r = 0, next = -1; bool again = false; cut *p = &answer_space; for (int i = 0; i < n; i++) history[at + 1 + i] = from[i]; wide_rows(at, rows);
     for (; next < 0; r++) {
         const int g = r % ROWS; if (!g) { odds_out((place){c_streams.b, c_streams.at + (uint64_t)r * STATE * 4}, (place){c_splits.b, c_splits.at + (uint64_t)r * 96}, rows - r < ROWS ? rows - r : ROWS); finish_run(); }
-        const float *z = (const float *)at_(out_odds) + (uint64_t)g * WORDS, *y = shyly(z, at, r); cut *p = &answer_space; cut_behind(y, history[at + r], p); circle_held(at + r + 1, y, p);
+        const float *z = (const float *)at_(out_odds) + (uint64_t)g * WORDS, *y = shyly(z, at, r); cut_behind(y, history[at + r], p); circle_held(at + r + 1, y, p);
         if (r == n) { float x = throw_dice(); next = p->id[p->n - 1]; for (int i = 0; i < p->n; i++) if ((x -= p->p[i]) <= 0) { next = p->id[i]; break; } break; }
-        const int w = history[at + r + 1]; float a = 0; for (int i = 0; i < p->n; i++) if (p->id[i] == w) a = p->p[i]; if (throw_dice() >= a) { one.id[0] = w; next = from_the_rest(p, &one); break; } word_noted(at + r + 1, z);
+        const int w = history[at + r + 1]; float a = 0; for (int i = 0; i < p->n; i++) if (p->id[i] == w) a = p->p[i]; if (throw_dice() >= a) { one.id[0] = w; next = (again = !wait_for_all && a < .05f) ? w : from_the_rest(p, &one); break; } word_noted(at + r + 1, z);
     }
-    if (lag_held && at + r + 1 > lag_held && next != history[at + r + 1 - lag_held]) circles_left++;
     history[at + r + 1] = next; last_row = r % ROWS; open_rows = rows; odds_at = at + r - last_row; odds_n = last_row + 1;
     for (int i = 0; d_on && i <= r; i += ROWS) { int j = i, k = r + 1 - i < ROWS ? r + 1 - i : ROWS; if (k < 2) { if (i) j--; k = 2; } draft_learns(at + j, k, j); } finish_run();
+    if (again) next = history[at + r + 1] = judged_again(at, r, p, &one), last_row = 0, odds_at = at + r, odds_n = 1, open_rows = rows;
+    if (lag_held && at + r + 1 > lag_held && next != history[at + r + 1 - lag_held]) circles_left++;
     copy_learns(kind, n, r); const double took = clock_ms() - t0; wide_ms += .2f * ((float)took / wide_part(rows) - wide_ms); wide_rounds++; wide_words += (uint64_t)r + 1; wide_took += took; rounds++; guessed += (uint64_t)n; stood += (uint64_t)r; ms_check += took; return r + 1;
 }
 static int rows_again(int r, int room_left) {
@@ -1603,7 +1605,7 @@ static int round_of_words(int at, int room_left) {
         if (r == n) { float x = throw_dice(); next = p->id[p->n - 1]; for (int i = 0; i < p->n; i++) if ((x -= p->p[i]) <= 0) { next = p->id[i]; break; } break; }
         if (!copy_n) { float x = 0; for (int i = 0; i < p->n; i++) if (p->id[i] == follows[r].word) x = p->p[i]; follow_learns(r, x); }
         const cut *q = &was_drawn_from[r]; const int32_t w = history[at + r + 1]; float a = 0, b = 1; for (int i = 0; i < p->n; i++) if (p->id[i] == w) a = p->p[i]; for (int i = 0; i < q->n; i++) if (q->id[i] == w) b = q->p[i];
-        if (a >= b || throw_dice() * b < a) stood++; else { if (!wait_for_all && ends_open[history[at + r]] && starts_letter[w] && q->n <= 64 && row_lacks[r] > 0) next = judged_again(at, r, p, q), redone = true; else next = from_the_rest(p, q); break; }
+        if (a >= b || throw_dice() * b < a) stood++; else { if (!wait_for_all && q->n <= 64 && ((row_lacks[r] > .3f && ends_open[history[at + r]] && starts_letter[w]) || (row_lacks[r] > .8f && way_of_writing && !copy_n && b >= .8f && a < .05f))) next = judged_again(at, r, p, q), redone = true; else next = from_the_rest(p, q); break; }
     }
     if (lag_held && at + r + 1 > lag_held && next != history[at + r + 1 - lag_held]) circles_left++;
     history[at + r + 1] = next; last_row = r; odds_at = at; odds_n = r + 1; if (redone) last_row = 0, odds_at = at + r, odds_n = 1, open_rows = r + 2; if (copy_n) copy_learns(kind, copy_n, r); ms_draw += clock_ms() - t0; return r + 1;
