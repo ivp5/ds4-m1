@@ -1121,7 +1121,7 @@ static void cut_of_model(const float *z, cut *c) {
 }
 static bool echo_of(int a, int b) {
     static char both[2048]; static ds4_tokens t; const uint32_t m = word_len[a], n = word_len[b]; if (!n || n > m || m > 512 || memcmp(word_at[a] + m - n, word_at[b], n) || memmem(word_at[b], n, "｜", 3)) return false;
-    size_t x, y; char *p = ds4_token_text(NULL, a, &x), *q = ds4_token_text(NULL, b, &y); memcpy(both, p, x); memcpy(both + x, q, y); bool blank = false, far_ = false, sign = false; for (size_t i = 0; i < x + y; i++) { const uint8_t c = (uint8_t)both[i]; far_ |= c >= 128; sign |= c < 128 && !isalnum(c); blank |= i >= x && isspace(c); } free(p); free(q); if (blank || (far_ && sign)) return false; t.len = 0;
+    size_t x, y; char *p = ds4_token_text(NULL, a, &x), *q = ds4_token_text(NULL, b, &y); memcpy(both, p, x); memcpy(both + x, q, y); bool blank = false, far_ = false, sign = false; for (size_t i = 0; i < x + y; i++) { const uint8_t c = (uint8_t)both[i]; far_ |= c >= 128; sign |= c < 128 && !isalnum(c); blank |= i >= x && isspace(c); } free(p); free(q); if (blank || (far_ && sign)) return false; t.len = 0; words(both, x + y, &t); return t.len != 2 || t.v[0] != a || t.v[1] != b;
 }
 static void cut_behind(const float *z, int before, cut *c) {
     for (bool bad = true; bad;) { cut_of_model(z, c); bad = false; for (int i = 0; before >= 0 && i < c->n; i++) if (echo_of(before, c->id[i])) ((float *)z)[c->id[i]] = -1e30f, bad = true; }
