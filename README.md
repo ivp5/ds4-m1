@@ -20,7 +20,7 @@ The speeds come from real requests to the agent, four for this engine and eight 
 
 ## Start
 
-You need a Mac with an M1 Max and 64 GB (nothing else has been measured), the Xcode Command Line Tools and 270 GB free on the internal SSD.
+You need a Mac with an M1 Max and 64 GB (nothing else has been measured), macOS 27 for its Metal 4.1, Apple's command line tools (`xcode-select --install`) and 270 GB free on the internal SSD.
 
 ```sh
 git clone https://github.com/ivp5/ds4-m1.git
@@ -28,7 +28,11 @@ cd ds4-m1
 make deepseek-setup
 ```
 
-This builds three programs, fetches the [model pack](https://huggingface.co/ivp5/DeepSeek-V4.1-Flash-1214-ds4m1) (260 GB, the image encoder is in it) and checks every file against its SHA-256; then everything is ready, pictures too. Interrupted, it goes on where it stopped. `make deepseek-plan` only says what is missing, `DEEPSEEK_MODEL_DIR=/path make deepseek-setup` puts the pack somewhere else.
+This first looks whether the Mac has what the programs need; if something is missing it says what, shows the command that mends it and offers to run it. Then it builds three programs, fetches the [model pack](https://huggingface.co/ivp5/DeepSeek-V4.1-Flash-1214-ds4m1) (260 GB, the image encoder is in it) and checks every file against its SHA-256; then everything is ready, pictures too. It shows what it runs, what it fetches and where it puts it.
+
+With `aria2c` (`brew install aria2`) it fetches four files at a time over eight connections each, without it `curl` fetches sixteen pieces at a time. Interrupted, it goes on where it stopped. **A download you have begun with an earlier version goes on as well:** Ctrl+C, `git pull`, `make deepseek-setup`; files that are whole stay, the others go on from where they are.
+
+`make deepseek-plan` only says what is missing, `DEEPSEEK_MODEL_DIR=/path make deepseek-setup` puts the pack somewhere else.
 
 **To update,** in the same directory:
 
