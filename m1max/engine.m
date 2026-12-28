@@ -1119,6 +1119,13 @@ static void cut_of_model(const float *z, cut *c) {
             if(c->n==CUT){every_word(z,c);return;}insert(c,CUT,j,z[j]);} }
     if (temperature > 0) settle(c,mass); else { c->n = 1; c->p[0] = 1; }
 }
+static bool echo_of(int a, int b) {
+    static char both[2048]; static ds4_tokens t; const uint32_t m = word_len[a], n = word_len[b]; if (!n || n > m || m > 512 || memcmp(word_at[a] + m - n, word_at[b], n) || memmem(word_at[b], n, "｜", 3)) return false;
+    size_t x, y; char *p = ds4_token_text(NULL, a, &x), *q = ds4_token_text(NULL, b, &y); memcpy(both, p, x); memcpy(both + x, q, y); bool blank = false, far_ = false, sign = false; for (size_t i = 0; i < x + y; i++) { const uint8_t c = (uint8_t)both[i]; far_ |= c >= 128; sign |= c < 128 && !isalnum(c); blank |= i >= x && isspace(c); } free(p); free(q); if (blank || (far_ && sign)) return false; t.len = 0;
+}
+static void cut_behind(const float *z, int before, cut *c) {
+    for (bool bad = true; bad;) { cut_of_model(z, c); bad = false; for (int i = 0; before >= 0 && i < c->n; i++) if (echo_of(before, c->id[i])) ((float *)z)[c->id[i]] = -1e30f, bad = true; }
+}
 static float fits(const uint8_t *a, const uint8_t *b) {
     float all = 0; for (int k = 0; k < 8; k++, a += 34, b += 34) { __fp16 g, h; memcpy(&g, a, 2); memcpy(&h, b, 2); const int8_t *x = (const int8_t *)a + 2, *y = (const int8_t *)b + 2; all += (float)g * (float)h * (float)vaddvq_s32(vdotq_s32(vdotq_s32(vdupq_n_s32(0), vld1q_s8(x), vld1q_s8(y)), vld1q_s8(x + 16), vld1q_s8(y + 16))); }
     return all;
@@ -1542,7 +1549,7 @@ static int wide_round(int at, const int *from, int n, int kind) {
     int32_t only;float unit=1;cut one={&only,&unit,1,1}; const int rows = n + 1; const double t0 = clock_ms(); int r = 0, next = -1; for (int i = 0; i < n; i++) history[at + 1 + i] = from[i]; wide_rows(at, rows);
     for (; next < 0; r++) {
         const int g = r % ROWS; if (!g) { odds_out((place){c_streams.b, c_streams.at + (uint64_t)r * STATE * 4}, (place){c_splits.b, c_splits.at + (uint64_t)r * 96}, rows - r < ROWS ? rows - r : ROWS); finish_run(); }
-        const float *z = (const float *)at_(out_odds) + (uint64_t)g * WORDS, *y = shyly(z, at, r); cut *p = &answer_space; cut_of_model(y, p); circle_held(at + r + 1, y, p);
+        const float *z = (const float *)at_(out_odds) + (uint64_t)g * WORDS, *y = shyly(z, at, r); cut *p = &answer_space; cut_behind(y, history[at + r], p); circle_held(at + r + 1, y, p);
         if (r == n) { float x = throw_dice(); next = p->id[p->n - 1]; for (int i = 0; i < p->n; i++) if ((x -= p->p[i]) <= 0) { next = p->id[i]; break; } break; }
         const int w = history[at + r + 1]; float a = 0; for (int i = 0; i < p->n; i++) if (p->id[i] == w) a = p->p[i]; if (throw_dice() >= a) { one.id[0] = w; next = from_the_rest(p, &one); break; } word_noted(at + r + 1, z);
     }
@@ -1555,10 +1562,18 @@ static int rows_again(int r, int room_left) {
     const int first = r; int next;
     for (;; r++) {
         cut *p = &answer_space; const float *z = (const float *)at_(out_odds) + (uint64_t)r * WORDS; if (r > first) word_noted(odds_at + r, z - WORDS), asked_again++;
-        z = shyly(z, odds_at + first, r - first); cut_of_model(z, p); circle_held(odds_at + r + 1, z, p); float x = throw_dice(); next = p->id[p->n - 1]; for (int i = 0; i < p->n; i++) if ((x -= p->p[i]) <= 0) { next = p->id[i]; break; }
+        z = shyly(z, odds_at + first, r - first); cut_behind(z, history[odds_at + r], p); circle_held(odds_at + r + 1, z, p); float x = throw_dice(); next = p->id[p->n - 1]; for (int i = 0; i < p->n; i++) if ((x -= p->p[i]) <= 0) { next = p->id[i]; break; }
         if (r + 1 == odds_n || r + 1 - first == room_left || next != history[odds_at + r + 1]) break;
     }
     history[odds_at + r + 1] = next; last_row = r; odds_n = r + 1; return r + 1 - first;
+}
+static uint64_t words_redone;
+static int judged_again(int at, int r, const cut *p, const cut *q) {
+    static float let[64]; const int from = inside_from, to = inside_to; const float share = inside_share; for (int j = 0; j < q->n; j++) { let[j] = 0; for (int i = 0; i < p->n; i++) if (p->id[i] == q->id[j]) let[j] = fminf(p->p[i], q->p[j]); }
+    memset(row_spare, 0, sizeof row_spare); memset(row_inside, 0, sizeof row_inside); row_inside[0] = true; row_worth[0] = row_reach[0] = 1; row_worth[1] = 0; inside_from = 0; inside_to = LAYERS; inside_share = 0; one_pass(at + r, 2); inside_from = from; inside_to = to; inside_share = share; row_inside[0] = false; words_redone++;
+    cut *c = &answer_space; const float *z = shyly((const float *)at_(out_odds), at, r); cut_behind(z, history[at + r], c); circle_held(at + r + 1, z, c);
+    float sum = 0, x; int last = c->id[0]; for (int i = 0; i < c->n; i++) { for (int j = 0; j < q->n; j++) if (q->id[j] == c->id[i]) c->p[i] = fmaxf(0, c->p[i] - let[j]); if (c->p[i] > 0) sum += c->p[i], last = c->id[i]; }
+    x = throw_dice() * sum; for (int i = 0; i < c->n; i++) if (c->p[i] > 0 && (x -= c->p[i]) <= 0) return c->id[i]; return last;
 }
 static int round_of_words(int at, int room_left) {
     cut_n = 0; int n = 0, after = -1; double t0 = clock_ms(), t1; float reach = 1; const double draft_was = ms_draft;
@@ -1581,17 +1596,17 @@ static int round_of_words(int at, int room_left) {
     const int k = n + 1 < 2 ? 2 : n + 1; for (int r = 0; r < k; r++) row_worth[r] = r && r == n ? 2.6f : 1; row_sure[n] = 0; row_spare[n] = spares * (1 - reach) * (1 - reach); if (!n) history[at + 1] = 0, row_worth[1] = 0, row_spare[1] = 1; for (int r = 0; r < k; r++) row_spare[r] = fmaxf(row_spare[r], spare_floor);
     for (int r = 0; r <= n; r++) { const int u = history[at + r], v = r < n ? history[at + r + 1] : after; if ((row_inside[r] = inside_to > inside_from && ends_open[u] && (v < 0 ? starts_bare[u] : starts_letter[v]))) row_spare[r] = 0; }
     const double stood_was = stood_ms; one_pass(at, k); memset(row_inside, 0, sizeof row_inside); t1 = clock_ms(); ms_check += t1 - t0; t0 = t1; rounds++; guessed += (uint64_t)n;
-    int r = 0; int32_t next = -1; static int32_t was[ROWS + 1];
+    int r = 0; int32_t next = -1; bool redone = false; static int32_t was[ROWS + 1];
     odds_n = 0; if (known_n) { for (int i = 0; !copy_n && i < n; i++) { follow_learns(i, follows[i].word == known[at + 1 + i]); if (history[at + 1 + i] != known[at + 1 + i]) break; } memcpy(was, history + at + 1, 4 * (size_t)n); memcpy(history + at + 1, known + at + 1, 4 * (size_t)(n + 1)); while (r < n && was[r] == known[at + 1 + r]) r++, stood++; ms_draw += clock_ms() - t0; return r + 1; }
     for (; r <= n && next < 0; r++) {
-        cut *p = &answer_space; const float *z = (const float *)at_(out_odds) + (uint64_t)r * WORDS; if (r) word_noted(at + r, z - WORDS); z = shyly(z, at, r); cut_of_model(z, p); circle_held(at + r + 1, z, p);
+        cut *p = &answer_space; const float *z = (const float *)at_(out_odds) + (uint64_t)r * WORDS; if (r) word_noted(at + r, z - WORDS); z = shyly(z, at, r); cut_behind(z, history[at + r], p); circle_held(at + r + 1, z, p);
         if (r == n) { float x = throw_dice(); next = p->id[p->n - 1]; for (int i = 0; i < p->n; i++) if ((x -= p->p[i]) <= 0) { next = p->id[i]; break; } break; }
         if (!copy_n) { float x = 0; for (int i = 0; i < p->n; i++) if (p->id[i] == follows[r].word) x = p->p[i]; follow_learns(r, x); }
         const cut *q = &was_drawn_from[r]; const int32_t w = history[at + r + 1]; float a = 0, b = 1; for (int i = 0; i < p->n; i++) if (p->id[i] == w) a = p->p[i]; for (int i = 0; i < q->n; i++) if (q->id[i] == w) b = q->p[i];
-        if (a >= b || throw_dice() * b < a) stood++; else { next = from_the_rest(p, q); break; }
+        if (a >= b || throw_dice() * b < a) stood++; else { if (!wait_for_all && ends_open[history[at + r]] && starts_letter[w] && q->n <= 64 && row_lacks[r] > 0) next = judged_again(at, r, p, q), redone = true; else next = from_the_rest(p, q); break; }
     }
     if (lag_held && at + r + 1 > lag_held && next != history[at + r + 1 - lag_held]) circles_left++;
-    history[at + r + 1] = next; last_row = r; odds_at = at; odds_n = r + 1; if (copy_n) copy_learns(kind, copy_n, r); ms_draw += clock_ms() - t0; return r + 1;
+    history[at + r + 1] = next; last_row = r; odds_at = at; odds_n = r + 1; if (redone) last_row = 0, odds_at = at + r, odds_n = 1, open_rows = r + 2; if (copy_n) copy_learns(kind, copy_n, r); ms_draw += clock_ms() - t0; return r + 1;
 }
 
 enum { ROWS_T = 256, HALF_T = 128, SLICE = 64, STRETCH = 2048, PAIRS_T = 6 * ROWS_T, XT = 6144 * SLICE * 2, PT = 2304 * 8 * SLICE * 4, SPLIT_ = 96 };
@@ -2005,7 +2020,7 @@ int ds4_session_sync_multimodal(ds4_session *s, const ds4_tokens *p, const ds4_v
 int ds4_session_sync(ds4_session *s, const ds4_tokens *p, char *err, size_t n) { TURN(s); return ds4_session_sync_multimodal(s, p, NULL, 0, err, n); }
 static void ways_of_drawing(float t, int k, float p, float m) { temperature = t; top_k = k; top_p = p <= 0 ? 1 : p; min_p = m; }
 static const float *odds_now(void) { return now_talk == at_work ? (const float *)at_(out_odds) + (uint64_t)the_session.row * WORDS : now_talk->odds_kept; }
-int ds4_session_argmax_excluding(ds4_session *s, int not_) { odds_wanted(s); VISIT(s); const float *o = shyly(odds_now(), 0, -1); int b = -1; for (int i = 0; i < WORDS; i++) if (i != not_ && (b < 0 || o[i] > o[b])) b = i; return b; }
+int ds4_session_argmax_excluding(ds4_session *s, int not_) { odds_wanted(s); VISIT(s); const float *o = shyly(odds_now(), 0, -1); int b; for (;;) { b = -1; for (int i = 0; i < WORDS; i++) if (i != not_ && (b < 0 || o[i] > o[b])) b = i; if (!history_n || !echo_of(history[history_n - 1], b)) return b; ((float *)o)[b] = -1e30f; } }
 int ds4_session_argmax(ds4_session *s) { VISIT(s); return ds4_session_argmax_excluding(s, -1); }
 int ds4_session_sample(ds4_session *s, float t, int k, float p, float m, uint64_t *rng) { odds_wanted(s); VISIT(s);
     ways_of_drawing(t,k,p,m);
@@ -2015,7 +2030,7 @@ int ds4_session_sample(ds4_session *s, float t, int k, float p, float m, uint64_
         if(!memcmp(&want,&extra_rule,sizeof want))return next_sure;
         pending_at=next_sure=-1;
     }
-    cut c=answer_space; if (rng && *rng) dice = *rng; cut_of_model(shyly(odds_now(), 0, -1), &c); float x = throw_dice(); if (rng) *rng = dice; for (int i = 0; i < c.n; i++) if ((x -= c.p[i]) <= 0) return c.id[i]; return c.id[c.n - 1];
+    cut c=answer_space; if (rng && *rng) dice = *rng; cut_behind(shyly(odds_now(), 0, -1), history_n ? history[history_n - 1] : -1, &c); float x = throw_dice(); if (rng) *rng = dice; for (int i = 0; i < c.n; i++) if ((x -= c.p[i]) <= 0) return c.id[i]; return c.id[c.n - 1];
 }
 int ds4_session_eval(ds4_session *s, int w, char *err, size_t n) { TURN(s); if (history_n + 2 >= s->ctx) return say_error(err, n, "the context is full");
     if (history_n >= odds_at && history_n < odds_at + odds_n && history[history_n] == w) { record_cost(history_n, nats[history_n]); s->row = history_n++ - odds_at; s->live = true; next_sure = -1; asked_again++; known_words(history_n - 1); return 0; }
