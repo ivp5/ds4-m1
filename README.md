@@ -70,7 +70,7 @@ What stands here beside antirez's own commands and options:
 | `/vision on\|off` | whether the model can look at pictures; on from the start. The encoder takes no memory before the first picture; `off` gives its 1 GB back |
 | `/defused`, `/blackfrost` | two experiments, off at every start, [below](#defused-and-blackfrost-two-experiments); `/e5b` is `/defused` |
 | `--trash on\|off` | `rm` in the model's commands moves files to the Trash; on from the start. `/bin/rm`, `find -delete` and programs still delete |
-| `--skip-negligible on\|off` | leaves out experts whose effect on the answer is negligible; on from the start. About twice as fast. The probabilities of tokens shift a little; in one of our tests a name came out misspelled (`_wrap_chchunks` for `_wrap_chunks`) that came out right with every expert waited for |
+| `--skip-negligible on\|off` | leaves out experts whose effect on the answer is negligible; on from the start. About twice as fast. The probabilities of tokens shift a little. A piece of a long name could come out twice, about once in 10,000 words (`_wrap_chchunks` for `_wrap_chunks`); inside such names the engine now waits for the experts that complete them |
 | `--keep-experts on\|off` | keeps the experts in memory after quitting, at most six hours, for a faster next start; off from the start |
 
 ## The server

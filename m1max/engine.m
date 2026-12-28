@@ -559,6 +559,7 @@ static void asked_by(int l, int n, const int32_t *id, const float *w, float part
 }
 static uint32_t worth_of(int32_t e) { return (uint32_t)(fminf(habit[e] + .1f * lately_of(e), 1) * 4e9f); }
 static float row_worth[ROWS] = {1, 1, 1, 1, 1, 1}, row_reach[ROWS] = {1, 1, 1, 1, 1, 1}, row_spare[ROWS], row_sure[ROWS];
+static bool starts_letter[WORDS], ends_open[WORDS], starts_bare[WORDS], row_inside[ROWS]; static int inside_from = 28, inside_to = LAYERS; static float inside_share = .08f;
 static bool here(int32_t e) { return place_of[e] >= 0; }
 static float light_part = .04f;
 static void without_light(int32_t *id, float *w) {
@@ -578,6 +579,7 @@ static void leave_out(int l, int k, int32_t *id, float *w, bool begins) {
     for (int r = 0; r < k; r++) without_light(id + 6 * r, w + 6 * r); for (int i = 0; i < 6 * k; i++) light[i] = raw[i] >= 0 && weight_[i] > 0 && id[i] < 0;
     for (int r = 0; r < k; r++) { float all = 0; for (int i = 6 * r; i < 6 * r + 6; i++) if (id[i] >= 0) all += w[i]; if (all > 0) for (int i = 6 * r; i < 6 * r + 6; i++) if (id[i] >= 0 && !stay_[id[i]]) claim[id[i]] += row_worth[r] * row_reach[r] * w[i] / all * w[i] / all * dear[B_ + id[i]]; }
     for (int i = 0; i < 6 * k; i++) if (id[i] >= 0 && !stay_[id[i]] && claim[id[i]] >= price * price) stay_[id[i]] = true, waits++, waited_for++;
+    for (int r = 0; r < k; r++) if (row_inside[r] && l >= inside_from && l < inside_to) { float all = 0; for (int i = 6 * r; i < 6 * r + 6; i++) if (id[i] >= 0) all += w[i]; for (int i = 6 * r; i < 6 * r + 6; i++) if (id[i] >= 0 && !stay_[id[i]] && w[i] >= inside_share * all) stay_[id[i]] = true, waits++, waited_for++; }
     for (int r = 0; r < k; r++) {
         float all = 0, kept = 0; int top = -1; for (int i = 6 * r; i < 6 * r + 6; i++) if (id[i] >= 0) { all += w[i]; if (stay_[id[i]]) kept += w[i]; if (top < 0 || w[i] > w[top]) top = i; }
         if (top < 0) continue; if (!(kept > 0)) { stay_[id[top]] = true; waits++; waited_for++; kept = w[top]; }
@@ -1344,7 +1346,7 @@ static const char *engine_start(const char *model, const char *kernels, int long
     static const uint32_t near_[32] = {0x3f800000, 0x3f3ff911, 0x3f0ff59a, 0x3ed7e89b, 0x3ea1e89b, 0x3e72d423, 0x3e361887, 0x3e088d77, 0x3dcccccd, 0x3d99940d, 0x3d6655c2, 0x3d2cba15, 0x3d0186e3, 0x3cc2434f, 0x3c91ad39, 0x3c5a7bf2, 0x3c23d70a, 0x3bf5b9b0, 0x3bb8449c, 0x3b8a2e77, 0x3b4f3e38, 0x3b1b690d, 0x3ae91528, 0x3aaec98e, 0x3a83126f, 0x3a44948c, 0x3a136a16, 0x39dd1725, 0x39a5cb60, 0x3978a815, 0x393a7753, 0x390bd472},
         far_[32] = {0x3f800000, 0x3f300a3a, 0x3ef21c1f, 0x3ea67d01, 0x3e64f92e, 0x3e1d7475, 0x3dd88cb4, 0x3d94e963, 0x3d4ccccd, 0x3d0cd4fb, 0x3cc1b019, 0x3c8530ce, 0x3c372dbf, 0x3bfbed88, 0x3bad3d5e, 0x3b6e4237, 0x3b147ae1, 0x3ab714e0, 0x3a5ebdb6, 0x3a0530ce, 0x399bb3af, 0x39305978, 0x38be904d, 0x383e9b5f, 0x37a3d70c, 0x36b443d0, 0x3677eba6, 0x362a7be8, 0x35ea77ff, 0x35a13bdc, 0x355dbf30, 0x35187c4d};
     thread_time_constraint_policy_data_t punctual = {24000, 12000, 24000, true}; thread_policy_set(pthread_mach_thread_np(pthread_self()), THREAD_TIME_CONSTRAINT_POLICY, (thread_policy_t)&punctual, THREAD_TIME_CONSTRAINT_POLICY_COUNT);
-    for (int i = 0; i < WORDS; i++) { size_t n; char *s = ds4_token_text(NULL, i, &n); size_t j = 0; while (j < n && isspace((uint8_t)s[j])) j++; is_blank[i] = n && j == n; ends_line[i] = n && s[n - 1] == '\n'; free(s); }
+    for (int i = 0; i < WORDS; i++) { size_t n; char *s = ds4_token_text(NULL, i, &n); size_t j = 0; while (j < n && isspace((uint8_t)s[j])) j++; is_blank[i] = n && j == n; ends_line[i] = n && s[n - 1] == '\n'; const uint8_t *u = (const uint8_t *)s; starts_letter[i] = n && (isalpha(u[0]) || (u[0] >= 0xC3 && u[0] <= 0xD4)); starts_bare[i] = n && !isspace(u[0]); ends_open[i] = n && (isalpha(u[n - 1]) || u[n - 1] == '_' || u[n - 1] == '\'' || (n > 1 && u[n - 2] >= 0xC3 && u[n - 2] <= 0xD4) || (n > 2 && !memcmp(u + n - 3, "\xe2\x80\x99", 3))); free(s); }
     for (int i = 0; i < 256; i++) fading[i] = expf(-(float)i / 30); for (int i = 0; i < LAYERS * NAMES; i++) dear[i] = 1, first_ones[i] = (uint16_t)i;
     snprintf(fault, sizeof fault, "%s/name_price4.f32", pack); FILE *f = fopen(fault, "rb"); if (f) { if (fread(dear, 4, LAYERS * NAMES, f) != LAYERS * NAMES) return bad("name_price4.f32 is cut short"); fclose(f); }
     snprintf(fault, sizeof fault, "%s/taught/habit.f32", pack); f = fopen(fault, "rb"); if (!f || fread(habit, 4, LAYERS * NAMES, f) != LAYERS * NAMES) return bad("%s is missing", fault); fclose(f);
@@ -1559,7 +1561,7 @@ static int rows_again(int r, int room_left) {
     history[odds_at + r + 1] = next; last_row = r; odds_n = r + 1; return r + 1 - first;
 }
 static int round_of_words(int at, int room_left) {
-    cut_n = 0; int n = 0; double t0 = clock_ms(), t1; float reach = 1; const double draft_was = ms_draft;
+    cut_n = 0; int n = 0, after = -1; double t0 = clock_ms(), t1; float reach = 1; const double draft_was = ms_draft;
     way_of_writing = what_is_written(at); const float spares = way_of_writing == 1 ? spare_most : spare_else; look_for_circles(at); const int most = window_now < WINDOW ? 3 : way_of_writing == 1 ? thought_block : call_block;
     const int *from = NULL; int copy_n = 0, kind = 0, can = 0, long_ = 0; if (copies_on && !known_n && at > 16) {
         if (source[at] >= 0) from = history + source[at] + 1, can = at - source[at], long_ = at + 1 - chain[at]; int like = long_ < 64 ? long_ - 1 : 64; const int *b = bare_found(at, &can, &like); if (b) from = b, long_ = like;
@@ -1573,11 +1575,12 @@ static int round_of_words(int at, int room_left) {
     } else
     if (at && room_left > 1) {
         word_into(history[at], (float *)at_(d_state)); run_of = 0; heard_at = clock_ms(); gram_next = at; draft_guesses(at, most); finish_run(); t1 = clock_ms(); ms_draft += t1 - t0; t0 = t1;
-        for (; n < most && n + 1 < room_left; n++) { const int w = guess(n, at + n, &was_drawn_from[n]); if (w < 0) break; const float p = stands(n, was_drawn_from[n].most); if (n && reach * p < row_price) break; row_sure[n] = p; row_spare[n] = spares * (1 - reach * (1 - p)) * (1 - reach * (1 - p)); reach *= p; row_reach[n + 1] = n < 3 ? 1 : fmaxf(.1f, reach); history[at + n + 1] = w; }
+        for (; n < most && n + 1 < room_left; n++) { const int w = guess(n, at + n, &was_drawn_from[n]); if (w < 0) break; const float p = stands(n, was_drawn_from[n].most); if (n && reach * p < row_price) { after = w; break; } row_sure[n] = p; row_spare[n] = spares * (1 - reach * (1 - p)) * (1 - reach * (1 - p)); reach *= p; row_reach[n + 1] = n < 3 ? 1 : fmaxf(.1f, reach); history[at + n + 1] = w; }
         t1 = clock_ms(); ms_draw += t1 - t0; t0 = t1;
     }
     const int k = n + 1 < 2 ? 2 : n + 1; for (int r = 0; r < k; r++) row_worth[r] = r && r == n ? 2.6f : 1; row_sure[n] = 0; row_spare[n] = spares * (1 - reach) * (1 - reach); if (!n) history[at + 1] = 0, row_worth[1] = 0, row_spare[1] = 1; for (int r = 0; r < k; r++) row_spare[r] = fmaxf(row_spare[r], spare_floor);
-    const double stood_was = stood_ms; one_pass(at, k); t1 = clock_ms(); ms_check += t1 - t0; t0 = t1; rounds++; guessed += (uint64_t)n;
+    for (int r = 0; r <= n; r++) { const int u = history[at + r], v = r < n ? history[at + r + 1] : after; if ((row_inside[r] = inside_to > inside_from && ends_open[u] && (v < 0 ? starts_bare[u] : starts_letter[v]))) row_spare[r] = 0; }
+    const double stood_was = stood_ms; one_pass(at, k); memset(row_inside, 0, sizeof row_inside); t1 = clock_ms(); ms_check += t1 - t0; t0 = t1; rounds++; guessed += (uint64_t)n;
     int r = 0; int32_t next = -1; static int32_t was[ROWS + 1];
     odds_n = 0; if (known_n) { for (int i = 0; !copy_n && i < n; i++) { follow_learns(i, follows[i].word == known[at + 1 + i]); if (history[at + 1 + i] != known[at + 1 + i]) break; } memcpy(was, history + at + 1, 4 * (size_t)n); memcpy(history + at + 1, known + at + 1, 4 * (size_t)(n + 1)); while (r < n && was[r] == known[at + 1 + r]) r++, stood++; ms_draw += clock_ms() - t0; return r + 1; }
     for (; r <= n && next < 0; r++) {
