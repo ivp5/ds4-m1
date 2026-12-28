@@ -351,7 +351,8 @@ static void print_agent_sessions(FILE *fp, const help_colors *c) {
     opt(fp, c, "/loop-escaping [on|off]", "Show or change loop escaping, even during generation.");
     opt(fp, c, "/think [N]", "V4.1: set effort 0..100 (default 75) after this turn; rebuilds the prefix.");
     opt(fp, c, "/power N", "Set GPU duty cycle percentage, 1..100.");
-    opt(fp, c, "/e5b [off|on|N] [text|tools]", "Experimental steering of the attention from the next token on; off at every start. text: no command of the model runs.");
+    opt(fp, c, "/defused [off|on|N] [text|tools]", "Experimental. Changes the attention output. Alias /e5b. Starts off.");
+    opt(fp, c, "/blackfrost [off|on|N] [text|tools]", "Experimental. 1 applies the v2 edit. Starts off. Text mode disables model commands.");
     opt(fp, c, "/vision [on|off]", "Whether the model can look at pictures (view_image). On from the start when the encoder is there: the one of --vision, or the one in vision/ beside the model.");
     opt(fp, c, "/new", "Start a fresh session from the system prompt.");
     opt(fp, c, "/quit, /exit", "Exit.");
@@ -363,7 +364,9 @@ static void print_server_api(FILE *fp, const help_colors *c) {
     opt(fp, c, "--host HOST", "Bind address. Default: 127.0.0.1");
     opt(fp, c, "--port N", "Bind port. Default: 8000");
     opt(fp, c, "--cors", "Add Access-Control-Allow-* headers for browser JS clients.");
-    opt(fp, c, "--e5b off|on|N", "Experimental steering of the attention for the whole run. Default: off. DS4_E5B=N does the same.");
+    opt(fp, c, "--defused off|on|N", "Experimental. Alias --e5b. Default off. DS4_E5B sets the same value.");
+    opt(fp, c, "--blackfrost off|on|N", "Experimental. A multiplier of 1 applies the v2 edit. Default off. Also DS4_BLACKFROST.");
+    opt(fp, c, "--tool-advice on|off", "One sentence behind a caller's tools on when to call one and when to answer or ask. Not when the caller forces a call. Default: on");
     opt(fp, c, "--trace FILE", "Write prompts, cache decisions, output, and tool calls.");
     opt(fp, c, "--batched-session N", "Keep N resident sessions and batch decode-ready requests.");
     opt(fp, c, "--mixed-prefill-quantum N", "Prefill chunk while generations are active. Default: 128; GLM-5.3 minimum: 1024");

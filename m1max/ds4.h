@@ -255,6 +255,8 @@ const char *ds4_e5b_set(const char *strength);
 void ds4_session_reproject(ds4_session *s);
 const char *ds4_e5b_cache_tag(void);
 float ds4_e5b_strength(void);
+float ds4_bf_strength(void);
+const char *ds4_bf_set(const char *arg);
 unsigned long long ds4_e5b_rows(void);
 int ds4_engine_open(ds4_engine **out, const ds4_engine_options *opt);
 

@@ -1685,7 +1685,7 @@ void linenoiseShow(struct linenoiseState *l) {
 /* Clear the live nonblocking edit buffer and redraw the prompt/status.  This is
  * used by clients that want Ctrl+C to cancel the current edit without tearing
  * down the line editor. */
-void linenoiseEditClear(struct linenoiseState *l) {
+static void edit_reset_row(struct linenoiseState *l) {
     l->pending_key_len = 0;
     free(l->paste_buf);
     l->paste_buf = NULL;
@@ -1697,6 +1697,18 @@ void linenoiseEditClear(struct linenoiseState *l) {
     l->oldpos = 0;
     l->in_completion = 0;
     linenoiseFoldClear(l);
+}
+
+void linenoiseEditNext(struct linenoiseState *l) {
+    edit_reset_row(l);
+    l->history_index=0;
+    l->oldrows=l->oldstatusrows=0;
+    l->oldrpos=1;
+    if (isatty(l->ifd) || getenv("LINENOISE_ASSUME_TTY")) linenoiseHistoryAdd("");
+}
+
+void linenoiseEditClear(struct linenoiseState *l) {
+    edit_reset_row(l);
     refreshLine(l);
 }
 

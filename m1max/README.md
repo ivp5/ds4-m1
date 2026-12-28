@@ -7,8 +7,9 @@
 | `engine.m` | the engine: files, memory, the pass through the model, the draft model, the draw, the rules against loops, conversations and their files, pictures |
 | `kernels.metal` | its kernels |
 | `one_thread.c`, `one_thread.h` | the threads of antirez's programs as tasks on one thread |
-| `ds4_agent.c`, `ds4_server.c`, `ds4_cli.c`, `ds4_help.c`, `ds4_web.c`, `ds4_kvstore.c`, `linenoise.c` and their headers | antirez/ds4 as of `f2593ef8`, with `/e5b`, `/vision`, `--trash`, `--skip-negligible` and `--keep-experts` added |
+| `ds4_agent.c`, `ds4_server.c`, `ds4_cli.c`, `ds4_help.c`, `ds4_web.c`, `ds4_kvstore.c`, `linenoise.c` and their headers | antirez/ds4 as of `f2593ef8`, with `/defused` (`/e5b`), `/blackfrost`, `/vision`, `--trash`, `--tool-advice`, `--skip-negligible` and `--keep-experts` added |
 | `trash_rm.c` | the `rm` the model's commands find: it moves files to the Trash |
+| `licenses/` | whose work is in here: Apache 2.0, and `BLACKFROST.txt` for the factors of `/blackfrost` |
 | `setup.py`, `MANIFEST` | the files of the pack and the image encoder, their sizes and SHA-256 |
 
 **Exit codes.** 75: the engine already runs in another window. 77: too little memory to start. 76: it ended itself because the Mac was running out of memory.

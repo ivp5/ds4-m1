@@ -105,7 +105,7 @@ enum { FIRST_MIX, SPREAD, MIX_DOWN, PLAIN_NORM, SINKHORN, NORM, NORM_HALF, MATRI
        FIR_UP_2, FIR_UP_4, FIR_DOWN_2, FIR_DOWN_4,
        MATRIX_F32, RING_MIX, K2_ONE, K3_ONE, K4_ONE, D_BACK, D_BACK_SUM, D_ROUTER, D_UP, D_PLANES, D_DOWN_, D_WORDS, D_WORDS3,
        T_MIX, T_MIX_SUM, T_TURNED, T_SPLIT, T_SPLIT_SUM, T_WHOLE, T_BACK, T_OUT_X, T_OUT_A, T_OUT_B, T_OUT_SUM, T_ROUTE, T_UP_1, T_UP_2, T_UP_4, T_PLANES, T_JOBS, T_DOWN, T_SIX, T_NGRAM, T_HIDE, T_PACK, T_SCORES, T_F16_2, T_F16_4, T_ROPE, LEAN, LEAN_FAR, LEAN_ADD, NGRAM_OPEN, ONCE_OUT, MIX_NEXT, SUM_READY, ADD_SIZED, SIZED, LOW_READY, KEYS_READY, QUERY_READY, HEADS_READY, GATE_READY, QUERY_HALVES, LOOK_HALVES, HEADS_HALVES,
-       V_MATRIX, V_ROUND, V_ADD_BIAS, V_NORM, V_THREE, V_LOOK, V_BIAS_ADD, V_SWIGLU, V_ADD, V_THREE_BY_THREE, V_GELU, KERNELS };
+       V_MATRIX, V_ROUND, V_ADD_BIAS, V_NORM, V_THREE, V_LOOK, V_BIAS_ADD, V_SWIGLU, V_ADD, V_THREE_BY_THREE, V_GELU, CURVED_B, KERNELS };
 static id<MTLComputePipelineState> kernel[KERNELS];
 static const struct { const char *name; short groups; } kernel_is[KERNELS] = {
     [FIRST_MIX] = {"kernel_llms_hc_pre_fused_rows"}, [SPREAD] = {"kernel_llms_hc_expand4_v4b"}, [MIX_DOWN] = {"kernel_llms_hc_weighted_sum_v4b"},
@@ -131,7 +131,7 @@ static const struct { const char *name; short groups; } kernel_is[KERNELS] = {
     [T_MIX] = {"llms_mix24"}, [T_MIX_SUM] = {"llms_mix24_sum"}, [T_TURNED] = {"kernel_llms_x2ht"}, [T_SPLIT] = {"kernel_llms_q4g64_kspr5le_xt"}, [T_SPLIT_SUM] = {"kernel_llms_q4g_ksred"}, [T_WHOLE] = {"kernel_llms_q4g64rb5le_xt"}, [T_BACK] = {"kernel_llms_att2_h32pv2"},
     [T_OUT_X] = {"kernel_llms_duo933_x"}, [T_OUT_A] = {"kernel_llms_duo933_a2"}, [T_OUT_B] = {"kernel_llms_duo933_s2"}, [T_OUT_SUM] = {"kernel_llms_duo933_end"}, [T_ROUTE] = {"kernel_llms_router_bf16_tile32"}, [T_UP_1] = {"kernel_fir739_k1_p4_f32_prompt6"}, [T_UP_2] = {"kernel_fir739_k2_p4_f32_prompt6"}, [T_UP_4] = {"kernel_fir739_k4_p4_f32_prompt6"},
     [T_PLANES] = {"kernel_llms_g32d_xplanes"}, [T_JOBS] = {"kernel_llms_g32d_group"}, [T_DOWN] = {"kernel_fir739_packet"}, [T_SIX] = {"kernel_llms_sum6_partials_f32"}, [T_NGRAM] = {"m1_x8_g64"}, [T_HIDE] = {"llms_minus_inf_tails"}, [T_PACK] = {"m1_ix_pack"}, [T_SCORES] = {"m1_ix_scores"},
-    [T_F16_2] = {"kernel_llms_mul_mv_f16_f32_sgmt32a_k4r2"}, [T_F16_4] = {"kernel_llms_mul_mv_f16_f32_sgmt32a_k4r4"}, [T_ROPE] = {"kernel_dsv41_rope"}, [LEAN] = {"lean"}, [LEAN_FAR] = {"lean_far"}, [LEAN_ADD] = {"lean_add"}, [NGRAM_OPEN] = {"ngram_open"}, [ONCE_OUT] = {"once_out"}, [MIX_NEXT] = {"mix_next"}, [SUM_READY] = {"sum_ready"}, [ADD_SIZED] = {"add_sized"}, [SIZED] = {"sized"}, [LOW_READY] = {"low_ready"}, [KEYS_READY] = {"keys_ready"}, [QUERY_READY] = {"query_ready"}, [HEADS_READY] = {"heads_ready"}, [QUERY_HALVES] = {"query_halves"}, [LOOK_HALVES] = {"look_halves"}, [HEADS_HALVES] = {"heads_halves"}, [GATE_READY] = {"gate_ready"},
+    [T_F16_2] = {"kernel_llms_mul_mv_f16_f32_sgmt32a_k4r2"}, [T_F16_4] = {"kernel_llms_mul_mv_f16_f32_sgmt32a_k4r4"}, [T_ROPE] = {"kernel_dsv41_rope"}, [CURVED_B] = {"kernel_ds41_curved_b"}, [LEAN] = {"lean"}, [LEAN_FAR] = {"lean_far"}, [LEAN_ADD] = {"lean_add"}, [NGRAM_OPEN] = {"ngram_open"}, [ONCE_OUT] = {"once_out"}, [MIX_NEXT] = {"mix_next"}, [SUM_READY] = {"sum_ready"}, [ADD_SIZED] = {"add_sized"}, [SIZED] = {"sized"}, [LOW_READY] = {"low_ready"}, [KEYS_READY] = {"keys_ready"}, [QUERY_READY] = {"query_ready"}, [HEADS_READY] = {"heads_ready"}, [QUERY_HALVES] = {"query_halves"}, [LOOK_HALVES] = {"look_halves"}, [HEADS_HALVES] = {"heads_halves"}, [GATE_READY] = {"gate_ready"},
     [V_MATRIX] = {"kernel_glm53_mul_mm_bf16_f32"}, [V_ROUND] = {"kernel_deepseek4_vision_round_bf16"}, [V_ADD_BIAS] = {"kernel_glm53_vision_add_bias"}, [V_NORM] = {"kernel_glm53_vision_rms_bf16"}, [V_THREE] = {"kernel_deepseek4_vision_qkv_rope"}, [V_LOOK] = {"kernel_glm53_vision_attention"},
     [V_BIAS_ADD] = {"kernel_deepseek41_vision_bias_residual"}, [V_SWIGLU] = {"kernel_deepseek41_vision_swiglu_split"}, [V_ADD] = {"kernel_deepseek4_vision_add_residual"}, [V_THREE_BY_THREE] = {"kernel_deepseek4_vision_aligner_reorder"}, [V_GELU] = {"kernel_deepseek4_vision_gelu_bias"} };
 static id<MTLCommandBuffer> run; static id<MTLComputeCommandEncoder> now;
@@ -804,7 +804,24 @@ static void memory_look(void) {
 }
 
 enum { POOL = (RING + 8) * 2048, PARTIAL = 40 * HEADS * 516 * 4 };
-static int longest_text; static place steer; static float steering;
+static int longest_text; static place steer;
+static float steering, frost;
+static id<MTLBuffer> frost_factors;
+static char steered[32];
+static uint64_t steered_rows;
+
+static bool curved(int l) { return frost != 0 && l >= 14 && l < 38; }
+static void steer_out(int l, int n, uint32_t tiled) {
+    if (curved(l)) {
+        const uint32_t layer = (uint32_t)(l - 14);
+        K(CURVED_B); C(0, &layer, 4); C(1, &frost, 4); B(2, block, 0); B(3, half_low, 0);
+        B(4, (place){frost_factors, 0}, 0); B(5, steer, 0); C(6, &steering, 4); C(7, &tiled, 4);
+        G((uint64_t)n, 1, 1, 256, 1, 1);
+    } else if (steering != 0 && l >= 14) {
+        lean(block, WIDE, steer, steer, (uint64_t)l, block, WIDE, n, 1, 1, -steering);
+    } else return;
+    steered_rows += (uint64_t)n;
+}
 static const float *speeds(int l) { return l < 2 ? speed_near : speed_far; }
 
 static bool in_halves;
@@ -846,9 +863,14 @@ static void looking_back(int l, int at, int k) {
             STEP; K(s < 64 ? TOP_FEW : TOP); C(0, s < 64 ? few : many, s < 64 ? 80 : 40); B(1, index_scores, 4 * (uint64_t)longest_text * R); B(2, chosen, 2048 * R); T(s < 64 ? 8 * wide_ : 16448); G(1, 1, 1, s < 64 ? wide_ : 1024, 1, 1);
         }
     }
-    uint32_t look_[ROWS][9]; ROWS_(true) { const uint32_t near = p + 1 < window_now ? (uint32_t)p + 1 : (uint32_t)window_now, taken = TAKEN; memcpy(look_[r], (uint32_t[9]){near, RING, (uint32_t)p + 1 - near & (RING - 1), taken, HEADS, 1, (near + taken + 15) / 16, 0, bits_of(.04419417382415922f)}, 36); }
-    begun = false; ROWS_(true) { STEP; K(in_halves ? LOOK_HALVES : BACK); C(0, look_[r], 36); if (in_halves) B(1, query16(r), 0); else B(1, query, HEADS * HEAD * 4 * R); B(2, window_kv[l], 0); B(3, long_kv[o], 0); B(4, chosen, 2048 * R); B(5, partial, PARTIAL * R); T(32768); G(look_[r][6], 4, 1, 256, 1, 1); }
-    begun = false; ROWS_(true) { STEP; K(in_halves ? HEADS_HALVES : HEADS_READY); C(0, look_[r], 36); B(1, partial, PARTIAL * R); B(2, sinks[l], 0); B(3, heads, HEADS * HEAD * 4 * R); B(4, half, HEADS * HEAD * 2 * R); B(5, turn_table, (uint64_t)(p & 63) * 512 + 256); G(HEADS, 1, 1, 128, 1, 1); }
+    uint32_t look_[ROWS][9]; ROWS_(true) { const uint32_t near = p + 1 < window_now ? (uint32_t)p + 1 : (uint32_t)window_now, taken = TAKEN; memcpy(look_[r], (uint32_t[9]){near, RING, (uint32_t)p + 1 - near & (RING - 1), taken, HEADS, 1, (near + taken + 15) / 16, (uint32_t)p & 63, bits_of(.04419417382415922f)}, 36); }
+    if(!in_halves){
+        K(BACK); C(0,look_,36u*k); B(1,query16(0),0); B(2,window_kv[l],0); B(3,long_kv[o],0); B(4,chosen,0); B(5,partial,0); T(23552); G(look_[k-1][6],2*k,1,512,1,1);
+        K(HEADS_READY); C(0,look_,36u*k); B(1,partial,0); B(2,sinks[l],0); B(3,heads,0); B(4,half,0); B(5,turn_table,256); G(HEADS,k,1,128,1,1);
+        return;
+    }
+    begun = false; ROWS_(true) { STEP; K(LOOK_HALVES); C(0, look_[r], 36); B(1, query16(r), 0); B(2, window_kv[l], 0); B(3, long_kv[o], 0); B(4, chosen, 2048 * R); B(5, partial, PARTIAL * R); T(32768); G(look_[r][6], 4, 1, 256, 1, 1); }
+    begun = false; ROWS_(true) { STEP; K(HEADS_HALVES); C(0, look_[r], 36); B(1, partial, PARTIAL * R); B(2, sinks[l], 0); B(3, heads, HEADS * HEAD * 4 * R); B(4, half, HEADS * HEAD * 2 * R); B(5, turn_table, (uint64_t)(p & 63) * 512 + 256); G(HEADS, 1, 1, 128, 1, 1); }
     #undef R
 }
 
@@ -927,12 +949,13 @@ static void pass(int at, int k, uint32_t ticket) {
         matrix(s->turn_b, QUERY, HEADS * HEAD, query_b[l], half, query, k, s->qb[3], s->qb[4], s->qb[0], s->qb[1], s->qb[2]); lean_look(l, L_QUERY_B, query_low, k);
         beside = true; K(KEYS_READY); C(0, by_place, 136); B(1, kv, 0); B(2, keyval_norm[l], 0); B(3, window_kv[l], 0); B(4, far_of(L_KEYS), 0); B(5, turned_by(l, L_KEYS), 0); T(64); G(R, 1, 1, 512, 1, 1);
         if (asks) { matrix_args(say, QUERY, INDEX_HEADS * INDEX, QUERY * 2, 2, rows, s->f16_r); beside = true; K(s->f16); C(0, say, 112); B(1, index_q[l], 0); B(2, query_low, 0); B(3, index_query, 0); T(k == 2 ? 512 : 256); G(k == 2 ? 1024 : 2048, 1, 1, 32, 2, 1); }
-        beside = false; const bool h16 = in_halves && l > 1; K(h16 ? QUERY_HALVES : QUERY_READY); if (h16) B(4, query16(0), 0); C(0, by_place, 136); B(1, query, 0); B(2, far_of(L_QUERY_B), 0); B(3, turned_by(l, L_QUERY_B), 0); E(HEADS * HEAD / 4, R, 1, 256);
+        beside = false; const bool h16 = l > 1; K(h16 ? QUERY_HALVES : QUERY_READY); if (h16) B(4, query16(0), 0); C(0, by_place, 136); B(1, query, 0); B(2, far_of(L_QUERY_B), 0); B(3, turned_by(l, L_QUERY_B), 0); E(HEADS * HEAD / 4, R, 1, 256);
         if (asks) { beside = true; turn(index_query, 0, 16384, INDEX, INDEX_HEADS, at, k, false, speeds(l)); round_to(index_query, 0, INDEX, INDEX_HEADS * rows, 2); }
         looking_back(l, at, k);
         matrix_args(say, 4096, 1024, 2176, 1, 1, s->oa[3]); say[18] = 8192; say[20] = 65536; say[22] = 32768; K(s->a); C(0, say, 112); B(1, out_a[l], 0); B(2, half, 0); B(3, low, 0); B(4, half_low, 0); T(1024); G(s->oa[0], 1, GROUPS, s->oa[1], s->oa[2], 1); lean_look(l, L_OUT, heads, k); beside = false;
         matrix_args(say, 8192, WIDE, 4352, 1, 1, s->ob[1]); K(s->b); C(0, say, 112); B(1, out_b[l], 0); B(2, half_low, 0); B(3, block, 0); G(s->ob[0], 1, 1, 32, 4, 1);
-        if (own_attn == 0 && !(steering != 0 && l >= 14)) block_is = with; else lean_onto(l, L_OUT, block, k); if (steering != 0 && l >= 14) lean(block, WIDE, steer, steer, (uint64_t)l, block, WIDE, k, 1, 1, -steering); own_way(l, k, own_attn);
+        if (own_attn == 0 && !(steering != 0 && l >= 14) && !curved(l)) block_is = with;
+        else { lean_onto(l, L_OUT, block, k); steer_out(l, k, 0); own_way(l, k, own_attn); }
 
         next_half(k, l, streams[0], split_attn, streams[1], ffn_norm[l]);
         matrix_args(say, WIDE, NAMES, 5280, 1, rows, s->ro[1]); K(s->route); C(0, say, 112); B(1, router8[l], 0); B(2, normed, 0); B(3, scores, 0); T(s->ro[2]); G(s->ro[0], 1, 1, 32, 4, 1);
@@ -1656,10 +1679,12 @@ static void tile_first(int l, int at, int off, int n, bool only_kv) {
     turn(heads, 0, HEADS * HEAD * 4, HEAD, HEADS, at, n, true, speeds(l));
     for (int s = 0; s < n; s += HALF_T) {
         const uint32_t x[4] = {4096, 64, 32768, 4096}; const uint64_t in = (uint64_t)s * HEADS * HEAD * 4, two = n - s > SLICE ? 2 : 1; const int words_ = n - s < HALF_T ? n - s : HALF_T;
-        K(T_OUT_X); B(2, heads, in); B(7, t_out, 0); C(8, x, 16); G(128, two, 8, 256, 1, 1); K(T_OUT_A); C(8, &words_, 4); B(1, out_a[l], 0); B(2, t_out, 0); B(3, half_low, 0); T(13312); G(16, 1, 8, 256, 1, 1);
-        K(T_OUT_B); C(8, &words_, 4); B(1, out_b[l], 0); B(2, half_low, 0); B(3, t_out, 0); T(13312); G(80, 1, 4, 256, 1, 1); K(T_OUT_SUM); B(2, t_out, 0); B(3, block, (uint64_t)s * WIDE * 4); G(640, 1, 1, 256, 1, 1);
+
+        const uint64_t offset = curved(l) ? (uint64_t)s * 8192 * 2 : 0;
+        K(T_OUT_X); B(2, heads, in); B(7, t_out, 0); C(8, x, 16); G(128, two, 8, 256, 1, 1); K(T_OUT_A); C(8, &words_, 4); B(1, out_a[l], 0); B(2, t_out, 0); B(3, half_low, offset); T(13312); G(16, 1, 8, 256, 1, 1);
+        K(T_OUT_B); C(8, &words_, 4); B(1, out_b[l], 0); B(2, half_low, offset); B(3, t_out, 0); T(13312); G(80, 1, 4, 256, 1, 1); K(T_OUT_SUM); B(2, t_out, 0); B(3, block, (uint64_t)s * WIDE * 4); G(640, 1, 1, 256, 1, 1);
     }
-    leans(l, L_OUT, heads, block, n); if (taught && l > 5) { K(SIZED); B(0, block, 0); B(1, sizes[l], 0); E(WIDE / 4, (uint64_t)n, 1, 256); } if (steering != 0 && l >= 14) lean(block, WIDE, steer, steer, (uint64_t)l, block, WIDE, n, 1, 1, -steering); own_way(l, n, own_attn);
+    leans(l, L_OUT, heads, block, n); if (taught && l > 5) { K(SIZED); B(0, block, 0); B(1, sizes[l], 0); E(WIDE / 4, (uint64_t)n, 1, 256); } steer_out(l, n, 1); own_way(l, n, own_attn);
     tile_spread(n, block, from, split_attn, 0, streams[1]);
 }
 static void tile_second(int l, int off, int n) {
@@ -2077,7 +2102,6 @@ int ds4_session_load_payload(ds4_session *s,FILE *f,uint64_t bytes,char *err,siz
 }
 
 static const char *const log_colour[] = {"", "\x1b[90m", "\x1b[32m", "\x1b[33m", "\x1b[36m", "\x1b[33m", "\x1b[90m", "\x1b[32m", "\x1b[31m"};
-static char steered[32]; static uint64_t steered_rows;
 bool ds4_log_is_tty(FILE *f) { const int fd = fileno(f); return fd >= 0 && isatty(fd); }
 void ds4_log(FILE *f, ds4_log_type t, const char *form, ...) { va_list v; va_start(v, form); const bool c = t != DS4_LOG_DEFAULT && ds4_log_is_tty(f); if (c) fputs(log_colour[t], f); vfprintf(f, form, v); if (c) fputs("\x1b[0m", f); va_end(v); }
 static void beside_me(char *to, size_t n, const char *name) {
@@ -2098,7 +2122,7 @@ int ds4_engine_open(ds4_engine **out, const ds4_engine_options *o) {
         if (!own_there) { fprintf(stderr, o->directional_steering_file ? "ds4: failed to load directional steering vectors from %s\n" : "ds4: directional steering needs --dir-steering-file\n", o->directional_steering_file); return 1; }
         own_attn = o->directional_steering_attn; own_ffn = o->directional_steering_ffn; fprintf(stderr, "ds4: directional steering enabled: %s attn=%g ffn=%g\n", o->directional_steering_file, own_attn, own_ffn);
     }
-    const char *e5b_ = getenv("DS4_E5B"); if (e5b_ && *e5b_ && (wrong = ds4_e5b_set(e5b_))) { fprintf(stderr, "ds4: %s\n", wrong); return 1; }
+    const char *say_[2] = {getenv("DS4_E5B"), getenv("DS4_BLACKFROST")}; for (int i = 0; i < 2; i++) if (say_[i] && *say_[i] && (wrong = i ? ds4_bf_set(say_[i]) : ds4_e5b_set(say_[i]))) { fprintf(stderr, "ds4: %s\n", wrong); return 1; }
     const bool named = o->vision_path && *o->vision_path; if ((wrong = ds4_engine_set_vision(&the_engine, named ? o->vision_path : ds4_pack_vision_file())) && named) { fprintf(stderr, "ds4: %s\n", wrong); return 1; }
     return 0;
 }
@@ -2209,15 +2233,41 @@ int ds4_engine_metal_graph_test(ds4_engine *e, const ds4_tokens *p) { return not
 int ds4_engine_metal_graph_full_test(ds4_engine *e, const ds4_tokens *p) { return not_here("test"); }
 int ds4_engine_metal_graph_prompt_test(ds4_engine *e, const ds4_tokens *p, int c) { return not_here("test"); }
 
-const char *ds4_e5b_set(const char *s) {
-    char *end = NULL, path[1200]; const float x = !s || !*s ? NAN : !strcmp(s, "on") ? .9986409f : !strcmp(s, "off") ? 0 : strtof(s, &end); static bool there; if (!isfinite(x) || (end && *end)) return "Expected off, on or a finite number.";
-    if (x != 0 && !there) { snprintf(path, sizeof path, "%s/steer/defused.f32", pack); FILE *f = fopen(path, "rb"); there = f && fread(at_(steer), 4, LAYERS * WIDE, f) == LAYERS * WIDE; if (f) fclose(f); if (!there) return "Could not load the 1214 vector. Check steer/defused.f32 in the model directory."; }
-    steering = x; if (x != 0) snprintf(steered, sizeof steered, "-e5b-v2-%08x", bits_of(x)); else steered[0] = 0; return NULL;
+static const char *set_strength(const char *s, bool bf) {
+    if (!s || !*s) return "Expected off, on or a finite number.";
+    char *end = NULL; errno = 0;
+    float x = !strcmp(s, "on") ? (bf ? 1.f : .9986409f) : !strcmp(s, "off") ? 0.f : strtof(s, &end);
+    if (errno || (end && (end == s || *end)) || (bits_of(x) & 0x7f800000u) == 0x7f800000u)
+        return "Expected off, on or a finite number.";
+    float *dst = bf ? &frost : &steering;
+    if (*dst == x) return NULL;
+    static bool loaded;
+    if (x != 0 && bf && !frost_factors) {
+        const size_t n = 4 * 24 * (5120 + 8192); char path[1200]; snprintf(path, sizeof path, "%s/steer/blackfrost-v2.f32", pack);
+        FILE *f = fopen(path, "rb"); id<MTLBuffer> b = [gpu newBufferWithLength:n options:MTLResourceStorageModeShared]; const bool there = f && b && fread(b.contents, 1, n, f) == n; if (f) fclose(f);
+        if (!there) return "Could not load steer/blackfrost-v2.f32 in the model directory: make deepseek-setup fetches it."; frost_factors = b;
+    }
+    if (x != 0 && !bf && !loaded) {
+        char path[1200]; snprintf(path, sizeof path, "%s/steer/defused.f32", pack);
+        FILE *f = fopen(path, "rb"); loaded = f && fread(at_(steer), 4, LAYERS * WIDE, f) == LAYERS * WIDE;
+        if (f) fclose(f);
+        if (!loaded) return "Could not load steer/defused.f32 in the model directory.";
+    }
+    *dst = x == 0 ? 0 : x; steered_rows = 0;
+    if (frost != 0) snprintf(steered, sizeof steered, "-bf4-%08x-%08x", bits_of(steering), bits_of(frost));
+    else if (steering != 0) snprintf(steered, sizeof steered, "-e5b-v2-%08x", bits_of(steering));
+    else steered[0] = 0;
+    return NULL;
 }
+const char *ds4_e5b_set(const char *s) { return set_strength(s, false); }
+const char *ds4_bf_set(const char *s) { return set_strength(s, true); }
 const char *ds4_e5b_cache_tag(void) { return steered; }
 float ds4_e5b_strength(void) { return steering; }
-unsigned long long ds4_e5b_rows(void) { return 0; }
-void ds4_session_reproject(ds4_session *s) {}
+float ds4_bf_strength(void) { return frost; }
+unsigned long long ds4_e5b_rows(void) { return steered_rows; }
+
+void ds4_session_reproject(ds4_session *s) { TURN(s); pending_at = next_sure = -1; odds_n = 0; }
+
 void ds4_pack_defaults(ds4_engine_options *o) {}
 
 ds4_dist_options *ds4_dist_options_create(void) { return calloc(1, sizeof(ds4_dist_options)); }

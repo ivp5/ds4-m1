@@ -620,6 +620,7 @@ typedef struct {
     int cache_write_tokens;
     ds4_think_mode think_mode;
     bool has_tools;
+    bool tool_forced;
     bool prompt_preserves_reasoning;
     /* For /v1/responses: emit reasoning_summary_* events / fields only when the
      * client opted in via reasoning.summary. Other APIs leave this false; the
@@ -2409,6 +2410,8 @@ bad:
     return false;
 }
 
+static bool tool_advice, tool_advice_now;
+
 static void append_tools_prompt_text(buf *b, const char *tool_schemas, bool v41) {
     if (!tool_schemas || !tool_schemas[0]) return;
     if (v41) buf_puts(b,
@@ -2446,6 +2449,8 @@ static void append_tools_prompt_text(buf *b, const char *tool_schemas, bool v41)
     buf_puts(b, tool_schemas);
     buf_puts(b, "\n\nYou MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls. "
                 "Use the exact parameter names from the schemas.");
+    if (v41 && tool_advice_now) buf_puts(b, "\n\nCall a tool when the user wants the operation and the available evidence supplies its required inputs. "
+                                            "Otherwise reply normally. Ask for any essential missing input.");
 }
 
 static void json_escape(buf *b, const char *s);
@@ -3700,6 +3705,7 @@ static char *render_chat_prompt_text_for_syntax(server_model_syntax syntax,
 }
 
 static void render_request_chat(ds4_engine *e, request *r, const chat_msgs *msgs, const char *schemas) {
+    tool_advice_now = tool_advice && !r->tool_forced;
     if (ds4_engine_is_qwen4_35b(e)) {
         bool has_images = false;
         for (int i = 0; i < msgs->len; i++) has_images |= msgs->v[i].images.len != 0;
@@ -4274,8 +4280,9 @@ static bool parse_chat_request(ds4_engine *e, server *s, const char *body, int d
                     goto bad;
                 }
                 tool_choice_none = !strcmp(choice, "none");
+                r->tool_forced = !strcmp(choice, "required");
                 free(choice);
-            } else if (!json_skip_value(&p)) {
+            } else if ((r->tool_forced = *p == '{'), !json_skip_value(&p)) {
                 free(key);
                 goto bad;
             }
@@ -4467,6 +4474,7 @@ static bool parse_anthropic_request(ds4_engine *e, server *s, const char *body, 
                             goto bad;
                         }
                         tool_choice_none = !strcmp(choice, "none");
+                        r->tool_forced = !strcmp(choice, "any") || !strcmp(choice, "tool");
                         free(choice);
                     } else if (!json_skip_value(&p)) {
                         free(ckey);
@@ -15897,6 +15905,7 @@ static ds4_backend default_server_backend(void) {
 }
 
 static server_config parse_options(int argc, char **argv) {
+    tool_advice = true;
     server_config c = {
         .engine = {
             .model_path = "ds4flash.gguf",
@@ -16089,7 +16098,11 @@ static server_config parse_options(int argc, char **argv) {
             c.engine.keep_experts = on_off_arg(need_arg(&i, argc, argv, arg), arg);
         } else if (!strcmp(arg, "--skip-negligible")) {
             c.engine.wait_for_every_expert = !on_off_arg(need_arg(&i, argc, argv, arg), arg);
-        } else if (!strcmp(arg, "--e5b")) {
+        } else if (!strcmp(arg, "--tool-advice")) {
+            tool_advice = on_off_arg(need_arg(&i, argc, argv, arg), arg);
+        } else if (!strcmp(arg, "--blackfrost")) {
+            setenv("DS4_BLACKFROST", need_arg(&i, argc, argv, arg), 1);
+        } else if (!strcmp(arg, "--defused") || !strcmp(arg, "--e5b")) {
             setenv("DS4_E5B", need_arg(&i, argc, argv, arg), 1);
         } else if (!strcmp(arg, "--warm-weights")) {
             c.engine.warm_weights = true;
@@ -16324,8 +16337,10 @@ int main(int argc, char **argv) {
     }
 
     char e5b_dir[4096];
-    if (cfg.kv_disk_dir && ds4_e5b_strength() != 0.0f &&
-        snprintf(e5b_dir, sizeof(e5b_dir), "%s%s", cfg.kv_disk_dir, ds4_e5b_cache_tag()) < (int)sizeof(e5b_dir)) cfg.kv_disk_dir = e5b_dir;
+    if (cfg.kv_disk_dir && *ds4_e5b_cache_tag()) {
+        int n=snprintf(e5b_dir,sizeof e5b_dir,"%s%s",cfg.kv_disk_dir,ds4_e5b_cache_tag());
+        cfg.kv_disk_dir=n>0 && (size_t)n<sizeof e5b_dir ? e5b_dir : NULL;
+    }
     if (cfg.kv_disk_dir) {
         kv_cache_open(&s.kv, cfg.kv_disk_dir, cfg.kv_disk_space_mb,
                       cfg.kv_cache_reject_different_quant, cfg.kv_cache);

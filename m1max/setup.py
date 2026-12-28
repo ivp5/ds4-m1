@@ -126,8 +126,10 @@ def by_aria2(todo):
     cmd = ['aria2c', '--no-conf', '--dir=%s' % PACK, '--input-file=%s' % wanted, '--continue=true', '--max-concurrent-downloads=4', '--split=8', '--max-connection-per-server=8', '--min-split-size=16M', '--file-allocation=none',
            '--allow-overwrite=true', '--auto-file-renaming=false', '--max-tries=20', '--retry-wait=3', '--console-log-level=warn', '--summary-interval=15', '--download-result=hide']
     print('\n$ %s\n' % shown(cmd), flush=True)
-    subprocess.call(cmd)
-    wanted.unlink()
+    try:
+        subprocess.call(cmd)
+    finally:
+        wanted.unlink()
     return [name for name in todo if control(name).exists() or not part(name).exists() or part(name).stat().st_size != SIZE[name]]
 
 

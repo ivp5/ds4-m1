@@ -2,7 +2,7 @@
 
 **A model of 544 billion expert weights as a coding agent in your terminal, and as a local server, on one M1 Max with 64 GB.** At two bits a weight its 15,360 experts take 137 GB, twice the memory of the machine. The engine keeps the experts your work uses in memory and reads the others from the SSD while the GPU computes.
 
-**Since the evening of 28 December 2026 it runs on a new engine:** [one file](m1max/engine.m) of 2,237 lines and its [kernels](m1max/kernels.metal), on one thread and without locks, in the place of some 124,000 lines. The agent, the server and the command line on it are those of [antirez/ds4](https://github.com/antirez/ds4) (`f2593ef8`): his screen, his commands, his tools, his options. The [model pack](https://huggingface.co/ivp5/DeepSeek-V4.1-Flash-1214-ds4m1) has grown by two small files.
+**Since the evening of 28 December 2026 it runs on a new engine:** [one file](m1max/engine.m) of 2,287 lines and its [kernels](m1max/kernels.metal), on one thread and without locks, in the place of some 124,000 lines. The agent, the server and the command line on it are those of [antirez/ds4](https://github.com/antirez/ds4) (`f2593ef8`): his screen, his commands, his tools, his options. The [model pack](https://huggingface.co/ivp5/DeepSeek-V4.1-Flash-1214-ds4m1) has grown by two small files.
 
 | On an M1 Max with 64 GB, 28 December 2026 | this engine | the one before |
 | --- | --- | --- |
@@ -68,7 +68,7 @@ What stands here beside antirez's own commands and options:
 | | |
 | --- | --- |
 | `/vision on\|off` | whether the model can look at pictures; on from the start. The encoder takes no memory before the first picture; `off` gives its 1 GB back |
-| `/e5b` | an experiment, off at every start, [below](#e5b-an-experiment) |
+| `/defused`, `/blackfrost` | two experiments, off at every start, [below](#defused-and-blackfrost-two-experiments); `/e5b` is `/defused` |
 | `--trash on\|off` | `rm` in the model's commands moves files to the Trash; on from the start. `/bin/rm`, `find -delete` and programs still delete |
 | `--skip-negligible on\|off` | leaves out experts whose effect on the answer is negligible; on from the start. About twice as fast. The probabilities of tokens shift a little; in one of our tests a name came out misspelled (`_wrap_chchunks` for `_wrap_chunks`) that came out right with every expert waited for |
 | `--keep-experts on\|off` | keeps the experts in memory after quitting, at most six hours, for a faster next start; off from the start |
@@ -79,7 +79,9 @@ What stands here beside antirez's own commands and options:
 ~/ds4-m1/m1max/ds4-server --port 8000 --ctx 200000
 ```
 
-It speaks the interfaces of OpenAI (chat, completions, responses) and Anthropic (messages), streamed, with tools and pictures. `--e5b off|on|N`, `--skip-negligible` and `--keep-experts` are its additions here. `--batched-session 3` holds three conversations at the same time; they take turns token by token, without the draft model, so each of them is written slowly.
+It speaks the interfaces of OpenAI (chat, completions, responses) and Anthropic (messages), streamed, with tools and pictures. `--tool-advice`, `--defused off|on|N` (also `--e5b`), `--blackfrost off|on|N`, `--skip-negligible` and `--keep-experts` are its additions here. `--batched-session 3` holds three conversations at the same time; they take turns token by token, without the draft model, so each of them is written slowly.
+
+**`--tool-advice on|off`,** on from the start: when a program passes tools and leaves the choice to the model, one sentence stands behind them: "Call a tool when the user wants the operation and the available evidence supplies its required inputs. Otherwise reply normally. Ask for any essential missing input." In 18 pairs of requests the right thing was done 16 times with it and 12 times without, no right one was lost, and the answers were no longer (2,501 tokens for 2,490). A program that forces a call does not get it.
 
 | Program | Command, in your project |
 | --- | --- |
@@ -89,26 +91,29 @@ It speaks the interfaces of OpenAI (chat, completions, responses) and Anthropic 
 
 One engine at a time: agent and server do not run beside each other. When other programs need the memory the engine gives experts back, and it refuses to start, or ends itself, when the Mac runs short.
 
-## /e5b, an experiment
+## /defused and /blackfrost, two experiments
 
-**Off at every start.** It is meant to make the model decline less often. The attention output of the full model was compared with that of [DEFUSED-FP8](https://huggingface.co/vcruz305/DeepSeek-V4.1-Flash-1214-DEFUSED-FP8), and one direction was kept for each of the layers 14 to 39. The number says how much of the output along those directions the engine subtracts. Ordinary answers change too. Nobody has measured by how much the model declines less with this build.
+**Both are off at every start** and change nothing until you switch one on in the session. They are there for tests: ask the same thing with a control off, on and at half strength and compare. Both are meant to make the model decline less often; ordinary answers change too, and nobody has measured by how much the model declines less with this build.
 
-At the prompt of `ds4-agent`, also while it writes; the strength holds from the next token on, and nothing is read again:
+- **`/defused`** (`/e5b` is the same command): the attention output of the full model was compared with that of [DEFUSED-FP8](https://huggingface.co/vcruz305/DeepSeek-V4.1-Flash-1214-DEFUSED-FP8), and one direction was kept for each of the layers 14 to 39. The number says how much of the output along those directions the engine subtracts.
+- **`/blackfrost`**: the edit of [Blackfrost's curvature-weighted recipe](https://github.com/Blackfrost-AI/Ablagent/tree/cf8fd262c91454744daf75a49b665896fb78dac6/recipes/deepseek-v4.1-flash-1214-curvature-v2), one pair of vectors for each of the layers 14 to 37, fitted to the matrices of this pack: what the output says along one direction is set by what the input holds along another. 1 is the whole edit.
+
+At the prompt of `ds4-agent`, also while it writes; a change holds from the next token on, and nothing is read again:
 
 | You type | What happens |
 | --- | --- |
-| `/e5b` | shows the strength, and whether the model may run commands |
-| `/e5b 0.5` | subtracts about half |
-| `/e5b on` | subtracts nearly all (0.9986) |
-| `/e5b off` | back to the model as it is; whether it may run commands stays as it was |
-| `/e5b 0.5 text` | half, and the model runs no commands |
-| `/e5b tools` | commands are allowed again |
+| `/defused` or `/blackfrost` | shows both strengths, and whether the model may run commands |
+| `/blackfrost on` | the whole edit |
+| `/defused 0.5` | subtracts about half; `on` nearly all (0.9986) |
+| `/blackfrost off` | takes this one back; the other keeps its strength |
+| `/defused 0.5 text` | half, and the model runs no commands |
+| `/blackfrost tools` | commands are allowed again, no strength changes |
 
-What was read before the change stays as it was read. How much weaker a change in the middle of a conversation works than one at its start has not been measured.
+With both on, BlackFrost sets the part they share. What was read before a change stays as it was read; how much weaker a change in the middle of a conversation works than one at its start has not been measured. `/new` begins afresh with the strengths that are set. A saved conversation in which they were changed is read again when you switch to it.
 
-**Read what you do not trust with `text`**, also at strength 0 (`/e5b 0 text`). In an earlier build, at the much larger strength 4.35, the agent obeyed instructions planted in a project's files in 10 of 13 attempts, without the change in 4 of 13. For `on` there is no number.
+**Read what you do not trust with `text`**, also with both off (`/defused text`). In an earlier build, at the much larger strength 4.35 of `/e5b`, the agent obeyed instructions planted in a project's files in 10 of 13 attempts, without the change in 4 of 13. For the strengths above there is no number.
 
-The server takes the strength when it starts: `~/ds4-m1/m1max/ds4-server --e5b 0.5`.
+The server takes them when it starts: `~/ds4-m1/m1max/ds4-server --blackfrost 0.5 --defused off`.
 
 ## Loops
 
