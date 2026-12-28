@@ -2,7 +2,7 @@
 
 **A model of 544 billion expert weights as a coding agent in your terminal, and as a local server, on one M1 Max with 64 GB.** At two bits a weight its 15,360 experts take 137 GB, twice the memory of the machine. The engine keeps the experts your work uses in memory and reads the others from the SSD while the GPU computes.
 
-**Since the evening of 28 December 2026 it runs on a new engine:** [one file](m1max/engine.m) of 2,236 lines and its [kernels](m1max/kernels.metal), on one thread and without locks, in the place of some 124,000 lines. The agent, the server and the command line on it are those of [antirez/ds4](https://github.com/antirez/ds4) (`f2593ef8`): his screen, his commands, his tools, his options. The [model pack](https://huggingface.co/ivp5/DeepSeek-V4.1-Flash-1214-ds4m1) has grown by two small files.
+**Since the evening of 28 December 2026 it runs on a new engine:** [one file](m1max/engine.m) of 2,237 lines and its [kernels](m1max/kernels.metal), on one thread and without locks, in the place of some 124,000 lines. The agent, the server and the command line on it are those of [antirez/ds4](https://github.com/antirez/ds4) (`f2593ef8`): his screen, his commands, his tools, his options. The [model pack](https://huggingface.co/ivp5/DeepSeek-V4.1-Flash-1214-ds4m1) has grown by two small files.
 
 | On an M1 Max with 64 GB, 28 December 2026 | this engine | the one before |
 | --- | --- | --- |
@@ -12,6 +12,7 @@
 | Writing: what it says to you | 43 tok/s | 26 |
 | Reading 1,000 tokens | 350 tok/s | 365 |
 | Reading 8,000 tokens | 400 tok/s | 450 |
+| Reading 165,600 tokens, `--ctx 200000` | 361 tok/s, and 38 written behind it; six of six code words hidden in it came back in their order | not measured |
 | Distance to the full model in sessions of an agent, just started | .20 nats a token | .29 |
 | Endless repetition | 7 of 8 runs from recorded loops ended by themselves, the eighth had left its loop and was still writing after 1,400 tokens | 16 of 16 ended |
 

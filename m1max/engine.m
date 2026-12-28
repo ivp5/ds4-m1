@@ -2098,6 +2098,7 @@ int ds4_engine_open(ds4_engine **out, const ds4_engine_options *o) {
         if (!own_there) { fprintf(stderr, o->directional_steering_file ? "ds4: failed to load directional steering vectors from %s\n" : "ds4: directional steering needs --dir-steering-file\n", o->directional_steering_file); return 1; }
         own_attn = o->directional_steering_attn; own_ffn = o->directional_steering_ffn; fprintf(stderr, "ds4: directional steering enabled: %s attn=%g ffn=%g\n", o->directional_steering_file, own_attn, own_ffn);
     }
+    const char *e5b_ = getenv("DS4_E5B"); if (e5b_ && *e5b_ && (wrong = ds4_e5b_set(e5b_))) { fprintf(stderr, "ds4: %s\n", wrong); return 1; }
     const bool named = o->vision_path && *o->vision_path; if ((wrong = ds4_engine_set_vision(&the_engine, named ? o->vision_path : ds4_pack_vision_file())) && named) { fprintf(stderr, "ds4: %s\n", wrong); return 1; }
     return 0;
 }
