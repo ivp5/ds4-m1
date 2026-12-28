@@ -1,6 +1,8 @@
 #ifndef DS4_H
 #define DS4_H
 
+enum { DS4_VERIFY_CAP = 64 };
+
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>

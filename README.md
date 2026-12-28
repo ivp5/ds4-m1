@@ -2,17 +2,20 @@
 
 **A model of 544 billion expert weights as a coding agent in your terminal, and as a local server, on one M1 Max with 64 GB.** At two bits a weight its 15,360 experts take 137 GB, twice the memory of the machine. The engine keeps the experts your work uses in memory and reads the others from the SSD while the GPU computes.
 
-**Since 28 December 2026 the agent, the server and the command line are those of [antirez/ds4](https://github.com/antirez/ds4)** (`f2593ef8`): his screen, his commands, his tools, his options. What is made here is the engine under them, the [model pack](https://huggingface.co/ivp5/DeepSeek-V4.1-Flash-1214-ds4m1) and the few additions listed below. The model can look at pictures now.
+**Since the evening of 28 December 2026 it runs on a new engine:** [one file](m1max/engine.m) of 2,236 lines and its [kernels](m1max/kernels.metal), on one thread and without locks, in the place of some 124,000 lines. The agent, the server and the command line on it are those of [antirez/ds4](https://github.com/antirez/ds4) (`f2593ef8`): his screen, his commands, his tools, his options. The [model pack](https://huggingface.co/ivp5/DeepSeek-V4.1-Flash-1214-ds4m1) has grown by two small files.
 
-| On an M1 Max with 64 GB, 28 December 2026 | |
-| --- | --- |
-| Writing, a whole session of the agent | 38.8 and 39.8 tok/s in two sessions |
-| Reading | 335 to 443 tok/s in long pieces, 270 at 800 to 1,600 tokens |
-| A question about a picture | 5 to 12 s from the question to the end of the answer |
-| Start | half a second; the very first one some 20 s, it reads its instructions once |
-| Endless repetition | 16 of 16 recorded loops end by themselves |
+| On an M1 Max with 64 GB, 28 December 2026 | this engine | the one before |
+| --- | --- | --- |
+| A session of the agent from start to end, seven requests | 42.0 tok/s written with the GPU at 1,155 MHz, which is 3.6 tok/s per 100 MHz; a file of 6,083 tokens read at 370 tok/s | 39.6 tok/s over eight sessions |
+| Writing: thoughts | 39 tok/s | 38 |
+| Writing: tool calls | 46 tok/s | 44 |
+| Writing: what it says to you | 43 tok/s | 26 |
+| Reading 1,000 tokens | 350 tok/s | 365 |
+| Reading 8,000 tokens | 400 tok/s | 450 |
+| Distance to the full model in sessions of an agent, just started | .20 nats a token | .29 |
+| Endless repetition | 7 of 8 runs from recorded loops ended by themselves, the eighth had left its loop and was still writing after 1,400 tokens | 16 of 16 ended |
 
-These speeds are with experts of negligible effect left out, which is how the programs start (`--skip-negligible on`); with every expert waited for they are about half. The solve rates that stood here before were measured with this repository's earlier agent and have not been repeated with antirez's.
+The speeds come from real requests to the agent, four for this engine and eight for the one before; reading is a line fitted through their reads. They are with experts of negligible effect left out, which is how the programs start (`--skip-negligible on`); with every expert waited for the engine before wrote about half as fast. Eight repairs were given to both engines, to this one in an earlier build of the same day: each solved four, in 257 and 258 s for each one solved, and neither said it was done when it was not.
 
 ## Start
 
@@ -24,7 +27,7 @@ cd ds4-m1
 make deepseek-setup
 ```
 
-This builds three programs, fetches the [model pack](https://huggingface.co/ivp5/DeepSeek-V4.1-Flash-1214-ds4m1) (263 GB, the image encoder is in it) and checks every file against its SHA-256; then everything is ready, pictures too. Interrupted, it goes on where it stopped. `make deepseek-plan` only says what is missing, `DEEPSEEK_MODEL_DIR=/path make deepseek-setup` puts the pack somewhere else.
+This builds three programs, fetches the [model pack](https://huggingface.co/ivp5/DeepSeek-V4.1-Flash-1214-ds4m1) (260 GB, the image encoder is in it) and checks every file against its SHA-256; then everything is ready, pictures too. Interrupted, it goes on where it stopped. `make deepseek-plan` only says what is missing, `DEEPSEEK_MODEL_DIR=/path make deepseek-setup` puts the pack somewhere else.
 
 **To update,** in the same directory:
 
@@ -33,7 +36,17 @@ git pull
 make deepseek-setup
 ```
 
-The programs are built anew. Of the model only files that are new or have changed are fetched: from the version of the morning of 28 December to this one that is the image encoder, 1 GB, and nothing else.
+The programs are built anew. Of the model only files that are new or have changed are fetched: from the version of the morning of 28 December to this one that is 114 MB and nothing else.
+
+**To go back** to the engine before, which stays as the tag `1214-before`:
+
+```sh
+git checkout 1214-before
+make -C m1max clean
+make deepseek-setup
+```
+
+The same with `git checkout main` brings you to the new one again. This engine opens conversations saved with the one before; the other way round has not been tried.
 
 ## The agent
 
@@ -52,7 +65,7 @@ What stands here beside antirez's own commands and options:
 | `/vision on\|off` | whether the model can look at pictures; on from the start. The encoder takes no memory before the first picture; `off` gives its 1 GB back |
 | `/e5b` | an experiment, off at every start, [below](#e5b-an-experiment) |
 | `--trash on\|off` | `rm` in the model's commands moves files to the Trash; on from the start. `/bin/rm`, `find -delete` and programs still delete |
-| `--skip-negligible on\|off` | leaves out experts whose effect on the answer is negligible; on from the start. About twice as fast. No task test has shown a loss, only a small shift in the probabilities of tokens |
+| `--skip-negligible on\|off` | leaves out experts whose effect on the answer is negligible; on from the start. About twice as fast. The probabilities of tokens shift a little; in one of our tests a name came out misspelled (`_wrap_chchunks` for `_wrap_chunks`) that came out right with every expert waited for |
 | `--keep-experts on\|off` | keeps the experts in memory after quitting, at most six hours, for a faster next start; off from the start |
 
 ## The server
@@ -61,7 +74,7 @@ What stands here beside antirez's own commands and options:
 ~/ds4-m1/m1max/ds4-server --port 8000 --ctx 200000
 ```
 
-It speaks the interfaces of OpenAI (chat, completions, responses) and Anthropic (messages), streamed, with tools and pictures. `--e5b off|on|N`, `--skip-negligible` and `--keep-experts` are its additions here.
+It speaks the interfaces of OpenAI (chat, completions, responses) and Anthropic (messages), streamed, with tools and pictures. `--e5b off|on|N`, `--skip-negligible` and `--keep-experts` are its additions here. `--batched-session 3` holds three conversations at the same time; they take turns token by token, without the draft model, so each of them is written slowly.
 
 | Program | Command, in your project |
 | --- | --- |
@@ -99,20 +112,21 @@ The full model does not leave a circle by itself: with every identical round the
 - **In the attention.** Sixteen tokens that come again, unasked, lose their older place among the 512 the model may look back at, and when a whole round has come again the window reads one round only. The next copy no longer finds more evidence for itself.
 - **In the draw.** The engine keeps the surprise of every word. A copied passage that has gone round *k* times is left with probability 1 − (1 − u)<sup>k</sup>, where *u* is the largest doubt the model itself had in that passage when it wrote it first. A list whose lines have become foretellable may end at every new line with the best chance its end has had.
 
-A repetition you ask for is not touched, because the model has no doubt about it. Sixteen recorded loops without an end (the longest 13,820 words), forced into their third round and let go, all ended by themselves. Of sixteen wanted repetitions fourteen came out exactly, among them seventy rows copied with one of them changed; the other two miscounted (125 words for 100, 61 lines for 60). Both were measured with the build of the morning of 28 December, which computes the same way.
+A repetition you ask for is not touched, because the model has no doubt about it. Four recorded loops without an end were forced into their third round and let go, twice each: seven of these eight runs ended by themselves, the eighth left its loop after 128 tokens and was still writing after 1,400. Of sixteen wanted repetitions fourteen came out exactly. The engine before ended 16 of 16 recorded loops, the longest of 13,820 tokens, and wrote 14 of 16 wanted repetitions exactly.
 
 ## How it fits
 
 - **Two bits, twelve taps.** An expert's weight is a filter over two planes of signs; the GPU counts bits instead of multiplying. Every expert is written against the full model's own activations on some two million tokens of agent sessions, code, conversations and documents.
-- **Experts are paid for.** A missing expert is read (8.9 MB) while the GPU works on what is there. A pass waits for it only when its share of the answer is worth the milliseconds. A learned map names the experts of the next layers ahead of time.
-- **A draft model** taught on sessions of a coding agent proposes up to three tokens, the large model checks them in one pass, and every draw follows the large model's own distribution.
-- **Neural Engine and processor** take their part of a long read: the shared experts and the attention's matrices of twenty layers.
+- **Experts are paid for.** A missing expert is read (8.9 MB) while the GPU works on what is there. A pass waits for it only when its share of the answer is worth the milliseconds.
+- **Habit decides what stays in memory:** what a written token usually asks of each expert, learned from agent sessions and everyday answers, and what the last thirty tokens asked. The same list fills an empty memory at the start.
+- **A draft model** taught on sessions of a coding agent proposes up to five tokens, the large model checks them in one pass, and every draw follows the large model's own distribution. Where the text repeats a passage of the conversation, up to 63 tokens are checked at once.
+- **One thread.** A single loop hands the GPU its work, reads from the SSD, listens to the keyboard and the network; the threads of antirez's programs run on it as tasks. Every variable of the engine stands at the top of its file.
+- **The memory is lent while you do nothing.** macOS may take the experts' memory for other programs; your first key fetches back what is missing.
 - **Conversations stay.** Their state is kept on the SSD; `/switch` goes on without reading them again.
-
 
 ## antirez/ds4
 
-Everything outside `m1max/` is [antirez/ds4](https://github.com/antirez/ds4) as of `f2593ef8` (27 December 2026), unchanged: his engine for other machines and models, with Metal, CUDA and ROCm. `m1max/` holds his agent, server and command line of the same commit on an engine for one model and one machine, which grew out of his. The presets of this repository for DeepSeek V4.1 Flash 1017 and Tencent Hy4-flash are on the branch [1017-hy4](https://github.com/ivp5/ds4-m1/tree/1017-hy4), as they were.
+Everything outside `m1max/` is [antirez/ds4](https://github.com/antirez/ds4) as of `f2593ef8` (27 December 2026), unchanged: his engine for other machines and models, with Metal, CUDA and ROCm. `m1max/` holds his agent, server and command line of the same commit on an engine for one model and one machine; many of its kernels grew out of his and those of GGML. The presets of this repository for DeepSeek V4.1 Flash 1017 and Tencent Hy4-flash are on the branch [1017-hy4](https://github.com/ivp5/ds4-m1/tree/1017-hy4), as they were.
 
 <details>
 <summary>The README of antirez/ds4</summary>

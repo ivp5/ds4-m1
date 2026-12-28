@@ -14271,7 +14271,7 @@ decode_again:
             break;
         }
 
-        int toks[17];
+        int toks[DS4_VERIFY_CAP];
         int ntok = 0;
         const int block_start = ds4_session_pos(slot->session);
         if (!s->batched_mode &&

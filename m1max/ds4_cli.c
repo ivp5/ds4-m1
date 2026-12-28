@@ -652,7 +652,7 @@ static int run_sampled_generation(ds4_engine *engine, const cli_config *cfg,
         }
         if (ds4_token_is_stop_for_think_mode(engine, token, think_mode)) break;
 
-        int toks[17];
+        int toks[DS4_VERIFY_CAP];
         int ntok = 0;
         /* A speculative batch has one strength. Resume it after the fade. */
         if (generated >= cfg->gen.steering_fade && ds4_engine_mtp_draft_tokens(engine) > 1 &&
@@ -1721,7 +1721,7 @@ static int chat_generate(ds4_engine *engine, cli_config *cfg, repl_chat *chat,
         }
         if (ds4_token_is_stop_for_think_mode(engine, token, think_mode)) break;
 
-        int toks[17];
+        int toks[DS4_VERIFY_CAP];
         int ntok = 0;
         /* A speculative batch has one strength. Resume it after the fade. */
         if (generated >= cfg->gen.steering_fade && ds4_engine_mtp_draft_tokens(engine) > 1 &&

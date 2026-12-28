@@ -4,17 +4,16 @@
 
 | File | What it is |
 | --- | --- |
-| `ds4_agent.c`, `ds4_server.c`, `ds4_cli.c`, `ds4_help.c`, `ds4_web.c`, `ds4_kvstore.c`, `linenoise.c` | antirez/ds4 as of `f2593ef8`, with `/e5b`, `/vision`, `--trash`, `--skip-negligible` and `--keep-experts` added |
+| `engine.m` | the engine: files, memory, the pass through the model, the draft model, the draw, the rules against loops, conversations and their files, pictures |
+| `kernels.metal` | its kernels |
+| `one_thread.c`, `one_thread.h` | the threads of antirez's programs as tasks on one thread |
+| `ds4_agent.c`, `ds4_server.c`, `ds4_cli.c`, `ds4_help.c`, `ds4_web.c`, `ds4_kvstore.c`, `linenoise.c` and their headers | antirez/ds4 as of `f2593ef8`, with `/e5b`, `/vision`, `--trash`, `--skip-negligible` and `--keep-experts` added |
 | `trash_rm.c` | the `rm` the model's commands find: it moves files to the Trash |
-| `ds4.c`, `ds4_marks.h`, `ds4_copy_index.h` | the model's graph, the draft model, the draw, and the books on repetition that let it leave a circle |
-| `ds4_metal.m`, `metal/` | the graphics part: experts in memory, what is read from the SSD and when, the kernels |
-| `ds4_engram.c` | the n-gram tables, row by row from the SSD |
-| `ds4_pack.c`, `pack_options.inc`, `renewal_profile.inc` | where the pack lies, and the settings it was measured with |
 | `setup.py`, `MANIFEST` | the files of the pack and the image encoder, their sizes and SHA-256 |
 
 **Exit codes.** 75: the engine already runs in another window. 77: too little memory to start. 76: it ended itself because the Mac was running out of memory.
 
-**Memory.** Experts take what other programs leave, at most 4,100 of them (36.5 GB); under pressure they are given back, down to 2,077 (18.5 GB). The measurements were made with a higher limit for what the graphics part may hold; it lasts until the next restart, and without it the engine takes fewer experts:
+**Memory.** Experts take what other programs leave, at most 3,584 of them (31.9 GB); under pressure they are given back, down to 1,139 (10.2 GB). Two seconds after its last work the engine lends their memory to macOS; with `--keep-experts on` it does not. The measurements were made with a higher limit for what the graphics part may hold; it lasts until the next restart, and without it the engine takes fewer experts:
 
 ```sh
 sudo sysctl -w iogpu.wired_limit_mb=59808 vm.global_user_wire_limit=58497454571 vm.user_wire_limit=58497454571
