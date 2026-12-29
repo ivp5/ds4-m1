@@ -5355,6 +5355,8 @@ static inline void fir_gate739(constant ds4_metal_args_mul_mv_id & args, constan
         device const uint64_t * gate_addrs, device const uint64_t * up_addrs, device char * dst_gate, device char * dst_up, device char * dst_mid,
         device const char * ids, device const char * weights, device const ET * entries, device const uint * XP, device const float2 * XS, device uint * DXP, device float2 * DXS,
         threadgroup char * shmem, uint3 tgpig, ushort tiisg, ushort sgitg) {
+#pragma clang fp reassociate(off)
+#pragma clang fp contract(off)
     constexpr int V = 2 * K, NSGV = 5, RTG = 32;
     uint pn[K]; int nrow = K;
     if (JOB) {
@@ -5467,12 +5469,8 @@ kernel void kernel_fir739_post(constant ds4_metal_args_mul_mv_id & args, constan
         uint3 tgpig [[threadgroup_position_in_grid]], ushort tiisg [[thread_index_in_simdgroup]], ushort sgitg [[simdgroup_index_in_threadgroup]]) {
     if (tgpig.z>=entries[9]) return;
     const uint n=entries[16+10*tgpig.z+1];
-    float peak=0.f;
-    for(uint i=0;i<n;i++) {
-        const uint key=entries[16+10*tgpig.z+2+i];
-        peak=max(peak,*(device const float*)(weights+key*act.weight_stride));
-    }
-    if(peak<.3f && args.nei1>=2 && args.nei1<=6) {
+    const uint key=entries[16+10*tgpig.z+2];
+    if(*(device const float*)(weights+key*act.weight_stride)<.3f) {
         if(n==1) fir_gate739<1,uint,4,false,true,true>(args, act, gate_addrs, up_addrs, dst_gate, dst_up, dst_mid, ids, weights, entries, XP, XS, DXP, DXS, shmem, tgpig, tiisg, sgitg);
         else if(n==2) fir_gate739<2,uint,4,false,true,true>(args, act, gate_addrs, up_addrs, dst_gate, dst_up, dst_mid, ids, weights, entries, XP, XS, DXP, DXS, shmem, tgpig, tiisg, sgitg);
         else fir_gate739<4,uint,4,false,true,true>(args, act, gate_addrs, up_addrs, dst_gate, dst_up, dst_mid, ids, weights, entries, XP, XS, DXP, DXS, shmem, tgpig, tiisg, sgitg);
@@ -5491,12 +5489,8 @@ kernel void kernel_fir725_two(constant ds4_metal_args_mul_mv_id & args, constant
     if (tgpig.z>=entries[9]) return;
     const uint n=entries[16+10*tgpig.z+1];
     if(n>2)return;
-    float peak=0.f;
-    for(uint i=0;i<n;i++) {
-        const uint key=entries[16+10*tgpig.z+2+i];
-        peak=max(peak,*(device const float*)(weights+key*act.weight_stride));
-    }
-    if(peak<.3f && args.nei1>=2 && args.nei1<=6) {
+    const uint key=entries[16+10*tgpig.z+2];
+    if(*(device const float*)(weights+key*act.weight_stride)<.3f) {
         if(n==1) fir_gate739<1,uint,4,false,true,true>(args, act, gate_addrs, up_addrs, dst_gate, dst_up, dst_mid, ids, weights, entries, XP, XS, DXP, DXS, shmem, tgpig, tiisg, sgitg);
         else if(n==2) fir_gate739<2,uint,4,false,true,true>(args, act, gate_addrs, up_addrs, dst_gate, dst_up, dst_mid, ids, weights, entries, XP, XS, DXP, DXS, shmem, tgpig, tiisg, sgitg);
         return;
@@ -5561,6 +5555,8 @@ static inline void packet682(constant ds4_metal_args_mul_mv_id &a,
 }
 kernel void kernel_fir739_packet(constant ds4_metal_args_mul_mv_id &a [[buffer(0)]], device const ulong *addr [[buffer(1)]], device const int *jobs [[buffer(2)]], device const uint *xp [[buffer(3)]], device const float2 *xs [[buffer(4)]], device float *out [[buffer(5)]], uint3 tg [[threadgroup_position_in_grid]], ushort lane [[thread_index_in_simdgroup]], ushort sg [[simdgroup_index_in_threadgroup]], ushort3 size [[threads_per_threadgroup]]) { threadgroup uint4 tile[1008]; threadgroup uint *x=(threadgroup uint*)tile; const uint tid=sg*32u+lane,nt=32u*size.y,row=tg.x*nt+tid; device const int *j=jobs+10u*tg.y; if(row>=a.ne01)return; if(false)packet682<6,4,72,0>(a,addr,j,xp,xs,out,x,row,tid,nt); else if(1 && j[1]<=4){ if(a.nei1>=64)packet682<4,4,72,0>(a,addr,j,xp,xs,out,x,row,tid,nt); else packet682<6,4,72,0>(a,addr,j,xp,xs,out,x,row,tid,nt); } else if(a.nei1>=64)packet682<4,8,24,0>(a,addr,j,xp,xs,out,x,row,tid,nt); else packet682<6,8,24,0>(a,addr,j,xp,xs,out,x,row,tid,nt); }
 inline float2 signal748(device const float *src,uint i){
+#pragma clang fp reassociate(off)
+#pragma clang fp contract(off)
     float2 v(0.f);
 #pragma clang loop unroll(full)
     for (uint j=0;j<6;j++){
@@ -5574,6 +5570,8 @@ inline float2 signal748(device const float *src,uint i){
 template<int G,bool TWO,typename V,typename H,int TEAM>
 inline void down748(device const ulong *ad,device const uint *plan,device const float *src,
         device float *part,threadgroup H *table,uint2 g,uint lane,uint size,uint base){
+#pragma clang fp reassociate(off)
+#pragma clang fp contract(off)
     constexpr uint slices=72/G, L=256/TEAM;
     device const uint *job=plan+16+10*g.y;
     const uint e=job[0], j0=job[2+base], j1=TWO?job[3+base]:j0;

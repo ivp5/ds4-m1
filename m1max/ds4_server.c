@@ -13887,6 +13887,10 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
         }
         return;
     }
+    if (!cached && !multimodal && live_vision_match && !s->batched_mode && !s->kv.enabled && !live_materialized) {
+        cached=ds4_session_interior(slot->session, common, prompt_for_sync->len);
+        if (cached) cache_source="memory-stretch";
+    }
     int disk_cached = 0;
     char *disk_cache_path = NULL;
     uint8_t disk_cache_ext_flags = 0;

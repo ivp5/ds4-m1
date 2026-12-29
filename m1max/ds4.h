@@ -509,6 +509,7 @@ ds4_session_rewrite_result ds4_session_rewrite_from_common(
         ds4_session *s, const ds4_tokens *prompt, int common,
         char *err, size_t errlen);
 int ds4_session_common_prefix(ds4_session *s, const ds4_tokens *prompt);
+int ds4_session_interior(ds4_session *s, int common, int count);
 int ds4_session_answer_prefix(ds4_session *s, const ds4_tokens *prompt, int common);
 int ds4_session_resumed_rows(const ds4_session *s);
 bool ds4_session_checkpoint_valid(const ds4_session *s);
