@@ -429,6 +429,7 @@ static void agent_trace(agent_worker *w, const char *fmt, ...);
 static void agent_trace_text(agent_worker *w, const char *label,
                              const char *text, size_t len);
 static bool agent_stream_wants_greedy_sampling(const agent_stream_renderer *sr);
+static bool batch_on;
 static void agent_publish_system_status(agent_worker *w, const char *msg);
 static int agent_web_confirm(void *privdata, const char *message,
                              char *err, size_t err_len);
@@ -942,6 +943,8 @@ static agent_config parse_options(int argc, char **argv) {
             c.engine.backend = DS4_BACKEND_CPU;
         } else if (!strcmp(arg, "-t") || !strcmp(arg, "--threads")) {
             c.engine.n_threads = parse_int(need_arg(&i, argc, argv, arg), arg);
+        } else if (!strcmp(arg, "--batch")) {
+            batch_on = on_off_arg(need_arg(&i, argc, argv, arg), arg);
         } else if (!strcmp(arg, "--trash")) {
             c.trash = on_off_arg(need_arg(&i, argc, argv, arg), arg);
         } else if (!strcmp(arg, "--chdir")) {
@@ -1635,6 +1638,8 @@ static void agent_hints_compacted(agent_hints *h) {
 static void agent_e5b_append_note(agent_worker *w);
 static void agent_vision_append_note(agent_worker *w);
 
+#include "ds4_batch.h"
+
 static void agent_worker_append_hints_context(agent_worker *w) {
     agent_e5b_append_note(w);
     agent_vision_append_note(w);
@@ -1668,6 +1673,12 @@ static void agent_append_system_prompt(ds4_engine *engine, ds4_tokens *tokens,
      * the model's dedicated DSML token.  Do not apply that tokenizer to user
      * supplied -sys text: arbitrary user text containing <｜User｜>, <think>, or
      * ｜DSML｜ must remain plain content, not control tokens. */
+    if (batch_on) {
+        ds4_chat_append_message(engine, tokens, "system", "");
+        ds4_tokenize_rendered_chat(engine, batch_text, tokens);
+        if (extra && extra[0] && strcmp(extra, "You are a helpful coding assistant running inside ds4-agent.")) ds4_chat_append_message(engine, tokens, "system", extra);
+        return;
+    }
     char *tools_prompt = agent_build_tools_prompt(engine, edit_upto);
     if (ds4_engine_is_mistral5(engine)) {
         if (extra && *extra) {
@@ -1705,6 +1716,7 @@ static void agent_worker_note_system_prompt_seen(agent_worker *w) {
 
 static void agent_worker_maybe_append_datetime_context(agent_worker *w) {
     if (w->datetime_context_injected) return;
+    if (batch_on) batch_project(w);
 
     time_t now = time(NULL);
     struct tm tm;
@@ -1724,6 +1736,7 @@ static void agent_worker_maybe_append_datetime_context(agent_worker *w) {
 }
 
 static void agent_worker_maybe_append_system_prompt_reminder(agent_worker *w) {
+    if (batch_on) return;
     if (w->last_system_prompt_reminder_at <= 0) {
         agent_worker_note_system_prompt_seen(w);
         return;
@@ -5994,6 +6007,7 @@ static bool agent_worker_reset_to_sysprompt(agent_worker *w, char *err, size_t e
     agent_wake_locked(w);
     pthread_mutex_unlock(&w->mu);
     w->datetime_context_injected = false;
+    if (batch_on && w->initialized) pthread_cond_signal(&w->cond);
     chatlog_close(&w->chatlog);
     w->chatlog_needs_prompt = false;
     agent_worker_clear_session_identity(w);
@@ -9606,6 +9620,7 @@ static char *agent_sysprompt_path(agent_worker *w) {
     agent_buf name = {0};
     agent_buf_puts(&name, "sysprompt");
     agent_buf_puts(&name, ds4_e5b_cache_tag());
+    if (batch_on) agent_buf_puts(&name, "-batch");
     if (ds4_engine_has_vision(w->engine)) agent_buf_puts(&name, "-vision");
     agent_buf_puts(&name, ".kv");
     char *path = ds4_kvstore_path_join(w->cache_dir, name.ptr);
@@ -10424,6 +10439,13 @@ static agent_tool_observation agent_execute_tool_observation(
                                           "from what is visible.\n");
             return obs;
         }
+        if (batch_on && calls->v[i].name && !strcmp(calls->v[i].name, "bash")) {
+            char *res = batch_step(w, agent_tool_arg_value(&calls->v[i], "command"));
+            chatlog_tool(&w->chatlog, &calls->v[i], res);
+            agent_tool_observation_puts(&obs, res);
+            free(res);
+            continue;
+        }
         char hdr[128];
         snprintf(hdr, sizeof(hdr), "Tool result %d (%s):\n", i + 1,
                  calls->v[i].name ? calls->v[i].name : "unknown");
@@ -11220,7 +11242,8 @@ static int worker_finish_generated_token(agent_worker *w,
     size_t text_len = 0;
     char *text = ds4_token_text(w->engine, token, &text_len);
     agent_trace_token(w, token, text, text_len, *generated + 1);
-    agent_stream_text(stream, text, text_len, false);
+    if (batch_on) batch_stream(stream, text, text_len);
+    else agent_stream_text(stream, text, text_len, false);
     free(text);
     (*generated)++;
 
@@ -11421,6 +11444,7 @@ static int worker_run_turn(agent_worker *w, const char *user_text) {
     }
     agent_trace_text(w, "user", user_text ? user_text : "",
                      user_text ? strlen(user_text) : 0);
+    if (batch_on) batch_before(w, user_text);
     if (!agent_worker_append_user(w, user_text, compact_err, sizeof(compact_err))) {
         if (agent_err_is_interrupted(compact_err)) {
             worker_clear_interrupt(w);
@@ -11430,6 +11454,7 @@ static int worker_run_turn(agent_worker *w, const char *user_text) {
         agent_set_error(w, compact_err);
         return 1;
     }
+    if (batch_on) batch_behind(w);
     if (!w->session_title) {
         w->session_title = agent_session_title_from_prompt(user_text, 0);
         w->session_created_at = (uint64_t)time(NULL);
@@ -11455,7 +11480,11 @@ static int worker_run_turn(agent_worker *w, const char *user_text) {
     int carried_generation = 0, longest_tool = 0;
     bool resume_assistant = false, resume_in_think = false;
     int resume_start = 0;
+    const ds4_think_mode think_his = think_mode;
+    const float temp_his = cfg->gen.sampling.temperature, min_p_his = cfg->gen.sampling.min_p;
+    bool batch_quick = batch_on && ds4_think_mode_enabled(think_mode), batch_again = false;
     for (int tool_round = 0; ; tool_round++) {
+        if (batch_on) think_mode = batch_quick ? DS4_THINK_NONE : think_his;
         if (!resume_assistant && agent_worker_should_compact(w, longest_tool)) {
             if (!agent_worker_compact(w, "soft limit before assistant continuation",
                                       compact_err, sizeof(compact_err))) {
@@ -11578,6 +11607,7 @@ static int worker_run_turn(agent_worker *w, const char *user_text) {
         int generated = 0;
         int compaction_lookahead = 0;
         bool rescued_call = false;
+        batch_state = batch_held_n = sent_n = 0;
         double t0 = now_sec();
         pthread_mutex_lock(&w->mu);
         w->status.state = AGENT_WORKER_GENERATING;
@@ -11614,8 +11644,19 @@ static int worker_run_turn(agent_worker *w, const char *user_text) {
                 worker_set_greedy_sampling(w, greedy_sampling);
                 status_greedy_sampling = greedy_sampling;
             }
+            if (batch_on) {
+                cfg->gen.sampling.temperature = batch_state && temp_his > .3f ? .3f : temp_his;
+                cfg->gen.sampling.min_p = batch_state && min_p_his < .1f ? .1f : min_p_his;
+            }
             int token = worker_sample_with_mode(w, cfg, greedy_sampling, &rng);
             agent_e5b_apply(w);
+            if (batch_quick && !generated) {
+                size_t k = 0;
+                char *t = ds4_token_text(w->engine, token, &k);
+                batch_again = ds4_token_is_stop_for_think_mode(w->engine, token, think_mode) || (k && *t != '\n' && *t != ' ' && *t != '<');
+                free(t);
+                if (batch_again) break;
+            }
             if (ds4_token_is_stop_for_think_mode(w->engine, token, think_mode)) {
                 model_stopped = true;
                 if (tool_syntax == AGENT_TOOL_SYNTAX_GLM &&
@@ -11674,6 +11715,17 @@ static int worker_run_turn(agent_worker *w, const char *user_text) {
 
                 size_t text_len = 0;
                 char *text = ds4_token_text(w->engine, token, &text_len);
+                if (batch_on && stream.in_think && batch_said_look(text, text_len)) {
+                    free(text);
+                    ds4_tokens shut = {0};
+                    ds4_tokens_push(&shut, agent_special_token_id(w->engine, "</think>"));
+                    const int bad = agent_worker_rewind(w, block_start + ti, err, sizeof(err)) != 0 || worker_accept_generated_tokens(w, &shut, &generated, t0, &stream, err, sizeof(err)) != 0;
+                    ds4_tokens_free(&shut);
+                    agent_trace(w, "it has said what it looks at");
+                    if (bad) { agent_dsml_parser_free(&dsml); agent_set_error(w, err); return 1; }
+                    restart_sampling = true;
+                    break;
+                }
                 if (cfg->edit_upto &&
                     agent_edit_upto_forcer_should_replace(&upto_forcer,
                                                            &dsml,
@@ -11707,6 +11759,12 @@ static int worker_run_turn(agent_worker *w, const char *user_text) {
                     return 1;
                 }
 
+                if (batch_on && batch_state == 1) {
+                    if (ti + 1 < ntok) ds4_session_rewind(w->session, block_start + ti + 1);
+                    if (worker_force_generated_text(w, BATCH_SHELL, max_tokens, &generated, t0, &stream, err, sizeof(err)) != 0) { agent_dsml_parser_free(&dsml); agent_set_error(w, err); return 1; }
+                    restart_sampling = true;
+                    break;
+                }
                 if (ds4_token_is_thinking_control(w->engine, token))
                     thinking_start = stream.in_think ? w->transcript.len : -1;
                 const bool next_greedy =
@@ -11811,11 +11869,20 @@ static int worker_run_turn(agent_worker *w, const char *user_text) {
             }
         }
 
+        if (batch_on) cfg->gen.sampling.temperature = temp_his, cfg->gen.sampling.min_p = min_p_his;
+        if (batch_again) {
+            batch_again = batch_quick = false;
+            w->transcript.len = assistant_start;
+            agent_dsml_parser_free(&dsml);
+            agent_trace(w, "words are thought about first");
+            continue;
+        }
         agent_trace(w, "generation finished tool_round=%d generated=%d carried=%d context_limited=%d",
                     tool_round, generated, carried_generation, context_limited);
         bool interrupted = worker_should_interrupt(w);
         const bool partial_tool = stream.dsml_active || stream.dsml_start_len > 0 ||
                                   dsml.state != AGENT_DSML_SEARCH;
+        if (batch_on) batch_flush(&stream, model_stopped);
         agent_stream_text(&stream, NULL, 0, true);
         if (tool_syntax == AGENT_TOOL_SYNTAX_MISTRAL5 && !model_stopped &&
             dsml.state == AGENT_DSML_DONE)
@@ -11904,6 +11971,7 @@ static int worker_run_turn(agent_worker *w, const char *user_text) {
                      "incomplete DSML tool call");
         }
 
+        if (batch_on) batch_close(w);
         agent_worker_append_assistant_turn_end(w);
 
         if (!got_tool && !malformed_tool && !early_tool_error) {
@@ -12008,6 +12076,11 @@ static int worker_run_turn(agent_worker *w, const char *user_text) {
             goto observation_error;
         agent_tool_observation_free(&observation);
         agent_dsml_parser_free(&dsml);
+        batch_quick = false;
+        if (batch_on && got_tool && batch_finished(w)) {
+            agent_set_status(w, AGENT_WORKER_IDLE);
+            return 0;
+        }
         if (got_tool && generated > longest_tool) longest_tool = generated;
         carried_generation = 0;
 
@@ -12350,6 +12423,7 @@ static void worker_run_deferred_compact(agent_worker *w) {
 
 /* Worker thread entry point.  The UI thread submits plain user text; this
  * thread owns all DS4 session mutation, tool execution, and compaction. */
+static bool batch_wanted(void *arg) { agent_worker *w = arg; return w->stop || w->cmd_text || w->interrupt; }
 static void *worker_main(void *arg) {
     agent_worker *w = arg;
     agent_trace(w, "agent worker start ctx=%d backend=%s model=%s trace=%s",
@@ -12376,8 +12450,19 @@ static void *worker_main(void *arg) {
     while (true) {
         pthread_mutex_lock(&w->mu);
         while (!w->stop && !w->cmd_text && !w->save_requested &&
-               !w->compact_requested && !w->power_requested && !w->think_requested && !agent_e5b_pending())
+               !w->compact_requested && !w->power_requested && !w->think_requested && !agent_e5b_pending() &&
+               !(batch_on && init_ok && !w->cfg->gen.raw_prompt && !w->datetime_context_injected))
             pthread_cond_wait(&w->cond, &w->mu);
+        if (batch_on && init_ok && !w->cfg->gen.raw_prompt && !w->datetime_context_injected && !w->stop) {
+            pthread_mutex_unlock(&w->mu);
+            agent_worker_maybe_append_datetime_context(w);
+            char ahead[160];
+            ds4_session_set_cancel(w->session, batch_wanted, w);
+            const int rc = ds4_session_sync(w->session, &w->transcript, ahead, sizeof(ahead));
+            ds4_session_set_cancel(w->session, NULL, NULL);
+            agent_trace(w, "read while he types: %d of %d tokens, rc=%d", ds4_session_pos(w->session), w->transcript.len, rc);
+            continue;
+        }
         if (w->stop) {
             pthread_mutex_unlock(&w->mu);
             break;
@@ -14787,6 +14872,8 @@ static int run_agent(ds4_engine *engine, agent_config *cfg) {
 int main(int argc, char **argv) {
     agent_config cfg = parse_options(argc, argv);
     agent_trash_init(cfg.trash);
+    if (batch_on && !batch_start(cfg.trash)) return 1;
+    if (batch_on && cfg.gen.think_mode == DS4_THINK_HIGH) ds4_think_mode_parse_level("25", &cfg.gen.think_mode);
     if (cfg.chdir_path) {
         struct stat st;
         if (stat(cfg.chdir_path, &st) != 0) {

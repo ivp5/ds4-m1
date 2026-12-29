@@ -8,11 +8,13 @@ NEEDS := $(wildcard *.h) Makefile
 .PHONY: all clean
 all: ds4-agent ds4-server ds4
 
-ds4-agent: ds4_agent.o ds4_web.o $(FRONT) | trash/rm
+ds4-agent: ds4_agent.o ds4_web.o $(FRONT) | trash/rm hands
 ds4-server: ds4_server.o rax.o $(FRONT)
 ds4: ds4_cli.o $(FRONT)
 ds4-agent ds4-server ds4:
 	$(CC) -Wl,-dead_strip -o $@ $^ $(LDLIBS)
+hands: hands.c
+	$(CC) -O2 -w -o $@ $<
 trash/rm: trash_rm.c
 	mkdir -p trash && $(CC) -O2 -w -o $@ $<
 
@@ -23,4 +25,4 @@ ds4_agent.o ds4_web.o ds4_server.o ds4_cli.o linenoise.o: CFLAGS += -include one
 engine.o: engine.m $(NEEDS)
 	$(CC) -O3 -mcpu=native -w -ffast-math -fobjc-arc -c -o $@ $<
 clean:
-	rm -f *.o *.d ds4-agent ds4-server ds4 trash/rm
+	rm -f *.o *.d ds4-agent ds4-server ds4 trash/rm hands

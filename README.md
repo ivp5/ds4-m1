@@ -10,13 +10,26 @@
 | Writing: thoughts | 39 tok/s | 38 |
 | Writing: tool calls | 46 tok/s | 44 |
 | Writing: what it says to you | 43 tok/s | 26 |
-| Reading 1,000 tokens | 350 tok/s | 365 |
-| Reading 8,000 tokens | 400 tok/s | 450 |
-| Reading 165,600 tokens, `--ctx 200000` | 361 tok/s, and 38 written behind it; six of six code words hidden in it came back in their order | not measured |
+| Reading 1,000 and 2,400 tokens | 256 and 277 tok/s since 29 December, more carefully than before ([below](#since-29-december-2026)); 350 on the evening of 28 December | 365 at 1,000, 450 at 8,000 |
+| Reading 165,600 tokens, `--ctx 200000`, before 29 December | 361 tok/s, and 38 written behind it; six of six code words hidden in it came back in their order | not measured |
 | Distance to the full model in sessions of an agent, just started | .20 nats a token | .29 |
 | Endless repetition | 7 of 8 runs from recorded loops ended by themselves, the eighth had left its loop and was still writing after 1,400 tokens | 16 of 16 ended |
 
 The speeds come from real requests to the agent, four for this engine and eight for the one before; reading is a line fitted through their reads. They are with experts of negligible effect left out, which is how the programs start (`--skip-negligible on`); with every expert waited for the engine before wrote about half as fast. Eight repairs were given to both engines, to this one in an earlier build of the same day: each solved four, in 257 and 258 s for each one solved, and neither said it was done when it was not.
+
+## Since 29 December 2026
+
+| Eight requests drawn by lot, on real projects and small ones, ended at 240 s | solved | seconds in all | tokens written | for each one solved |
+| --- | --- | --- | --- | --- |
+| the version of the evening before | 7 of 8 | 1,107 | 33,095 | 158 s |
+| this version | 7 of 8 | 906, x.73 for a request [.55, .94] | 27,370 | 129 s |
+| this version with **`--batch on`** | 8 of 8 | 224, x.21 for a request [.15, .28] | 4,545 | 28 s |
+
+- **It reads what stands there.** While it read, the engine had left out experts whose effect was small in the mean, and now and then the model then took clean output of a command for garbled and read it again: 3 of 38 replies behind long outputs, 0 of 22 now. In layers 0 to 19 it uses every expert that is in memory now and fetches four times as many of the missing ones. That costs a fifth of the reading speed and saves whole steps.
+- **`--batch on`,** off from the start: the model writes one script a step in the place of single calls. In it, it reads, searches, edits, tests and ends its work. It sees the project before your first request, and reads it while you type. Your screen, the commands and the options stay antirez's; a script looks like a call of his `bash`. An edit names the old lines word for word, and they must stand in the file exactly once, which is his rule. In the directory of a project: `~/ds4-m1/m1max/ds4-agent --batch on`.
+- **A better draft model** (300 MB to fetch).
+
+Eight requests say who is quicker, not who solves more.
 
 ## Start
 
@@ -41,7 +54,7 @@ git pull
 make deepseek-setup
 ```
 
-The programs are built anew. Of the model only files that are new or have changed are fetched: from the version of the morning of 28 December to this one that is 114 MB and nothing else.
+The programs are built anew. Of the model only files that are new or have changed are fetched: from the version of the evening of 28 December to this one that is 300 MB, from that of its morning 414 MB.
 
 **To go back** to the engine before, which stays as the tag `1214-before`:
 
@@ -69,8 +82,9 @@ What stands here beside antirez's own commands and options:
 | --- | --- |
 | `/vision on\|off` | whether the model can look at pictures; on from the start. The encoder takes no memory before the first picture; `off` gives its 1 GB back |
 | `/defused`, `/blackfrost` | two experiments, off at every start, [below](#defused-and-blackfrost-two-experiments); `/e5b` is `/defused` |
+| `--batch on\|off` | one script a step in the place of single calls, [above](#since-29-december-2026); off from the start |
 | `--trash on\|off` | `rm` in the model's commands moves files to the Trash; on from the start. `/bin/rm`, `find -delete` and programs still delete |
-| `--skip-negligible on\|off` | leaves out experts whose effect on the answer is negligible; on from the start. About twice as fast. The probabilities of tokens shift a little. A piece of a long name could come out twice, about once in 10,000 words (`_wrap_chchunks` for `_wrap_chunks`); inside such names the engine now waits for the experts that complete them |
+| `--skip-negligible on\|off` | leaves out light experts and those that come too late while it writes, and in the upper half while it reads; on from the start. About twice as fast. The probabilities of tokens shift a little. A piece of a long name could come out twice, about once in 10,000 words (`_wrap_chchunks` for `_wrap_chunks`); inside such names the engine now waits for the experts that complete them |
 | `--keep-experts on\|off` | keeps the experts in memory after quitting, at most six hours, for a faster next start; off from the start |
 
 ## The server

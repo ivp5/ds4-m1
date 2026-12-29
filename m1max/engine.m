@@ -60,7 +60,7 @@ typedef struct { __unsafe_unretained id<MTLBuffer> b; uint64_t at; } place;
 enum { CORE, SPARK, PAIRS, FOLLOWERS, TAUGHT, DENSE, DRAFT, FIRST_LOOK, FILES };
 static struct { const char *name; uint8_t *at; uint64_t bytes; id<MTLBuffer> b; } file[FILES] = {
     [CORE] = {"DeepSeek-V4.1-Flash-1214.core"}, [SPARK] = {"DeepSeek-V4.1-Flash-1214-DSpark.core"}, [PAIRS] = {"draft/q8.span"}, [FOLLOWERS] = {"draft/next256.dat"}, [TAUGHT] = {"taught/taught1.bin"},
-    [DENSE] = {"dense/dense6_q4s8e.bin"}, [DRAFT] = {"dense/draft7_q4s8e.bin"}, [FIRST_LOOK] = {"dense/joint_q2s.bin"} };
+    [DENSE] = {"dense/dense6_q4s8e.bin"}, [DRAFT] = {"dense/draft9_q4s8e.bin"}, [FIRST_LOOK] = {"dense/joint_q2s.bin"} };
 static const __fp16 *embedding; static const uint16_t *ngram_kv[2];
 static char pack[1024], fault[512];
 static int expert_file[LAYERS], ngram_file;
@@ -158,9 +158,9 @@ static place streams[2], next_x, normed, half, mixes, split_attn, split_ffn, spl
     router8[LAYERS], ngram8[NGRAMS];
 static place d_state, d_flat, d_three, d_quarter, d_split_a, d_split_b, d_streams[2], d_bias, d_mid[3], d_order, d_odds, d_short, d_gate_bank[3], d_up_bank[3], d_down_bank[3];
 static id<MTLBuffer> d_experts; static bool d_on;
-static float counted[5][7];
+static float counted[2][5][10][2];
 
-enum { PICTURES = 64, THREES = 1 << 18, BARE = 1 << 19, HEADS_B = 1 << 18, EIGHT = 8, MARKS = 12, MARK_KV = LAYERS + 3, TALKS = 64 };
+enum { PICTURES = 64, BARE = 1 << 19, HEADS_B = 1 << 18, EIGHT = 8, MARKS = 12, MARK_KV = LAYERS + 3, TALKS = 64 };
 typedef struct { float t, p, m, penalty; int k; } draw_rule;
 struct ds4_session { int ctx, seen, row; bool live; };
 typedef struct {
@@ -169,7 +169,7 @@ typedef struct {
     place gone_list[2]; int gone_n[2], window_now;
     int history[LONGEST], history_n; ds4_tokens said;
     struct { int at, n; const float *rows; uint8_t sign[32]; } picture[PICTURES]; int pictures;
-    int three_last[THREES], three_before[LONGEST], three_n; uint32_t three_is[LONGEST];
+
     int source[LONGEST], chain[LONGEST], last16[1 << 18], word_last[WORDS], gone_by[2][LONGEST], own_from;
     float nats[LONGEST]; double nats_before[LONGEST + 1], saved_leave[LONGEST], pending_leave; uint8_t copy_kind[LONGEST]; uint32_t evidence[LONGEST];
     int lag_held, list_go; double list_hold;
@@ -197,10 +197,6 @@ static talk first_talk, *talk_of[TALKS] = {&first_talk}, *now_talk = &first_talk
 #define said now_talk->said
 #define picture now_talk->picture
 #define pictures now_talk->pictures
-#define three_last now_talk->three_last
-#define three_before now_talk->three_before
-#define three_n now_talk->three_n
-#define three_is now_talk->three_is
 #define source now_talk->source
 #define chain now_talk->chain
 #define last16 now_talk->last16
@@ -484,7 +480,7 @@ static const char *files_open(const char *model) {
         file[i].b = [gpu newBufferWithBytesNoCopy:file[i].at length:(file[i].bytes + 16383) / 16384 * 16384 options:MTLResourceStorageModeShared deallocator:nil];
         if (!file[i].b) return bad("the GPU does not take %s", path);
     }
-    if ((wrong = header(CORE)) || (wrong = header(SPARK)) || (wrong = matrices(DENSE, "dense/dense6_q4s8e.idx")) || (wrong = matrices(DRAFT, "dense/draft7_q4s8e.idx"))) return wrong;
+    if ((wrong = header(CORE)) || (wrong = header(SPARK)) || (wrong = matrices(DENSE, "dense/dense6_q4s8e.idx")) || (wrong = matrices(DRAFT, "dense/draft9_q4s8e.idx"))) return wrong;
     head_end = file[CORE].at + file[CORE].bytes; if ((wrong = words_open(word_text))) return wrong;
     for (int l = 0; l <= LAYERS; l++) {
         if (l < LAYERS) snprintf(path, sizeof path, "%s/FIRwide/%02d.fir", pack, l); else snprintf(path, sizeof path, "%s/engram_iq4nl.bin", pack);
@@ -550,7 +546,7 @@ static uint16_t first_ones[LAYERS * NAMES]; static int first_n, first_at;
 static float dear[LAYERS * NAMES];
 static float price = .3f, waits, waited_rows;
  static bool wait_for_all = true; static int way_of_writing;
-static float spare_most = .125f, spare_else, spare_floor = .1f;
+static float spare_most = .125f, spare_else, spare_floor = .1f, spare_lift;
  static double lack_by[LAYERS][3]; static float row_lacks[ROWS]; static uint64_t left_out, waited_for, spared, lack_rows, lack_whole; static double lacking, lack_share; static float pace = 3;
 static struct { float worth; int32_t expert; uint32_t at; } wish[512]; static int wish_n; static float wish_floor = .04f;
 static float lately_of(int32_t e) { const uint32_t n = rows_written - lately_at[e]; return n < 256 ? lately[e] * fading[n] : 0; }
@@ -600,7 +596,7 @@ static void leave_out(int l, int k, int32_t *id, float *w, bool begins) {
         for (;;) { int low = -1, live = 0; for (int i = 0; i < 6; i++) if (part[i] > 0) { live++; if (low < 0 || part[i] < part[low]) low = i; } if (live < 2 || part[low] > left) break; left -= part[low]; part[low] = 0; goes[6 * r + low] = true; }
     }
     for (int i = 0; i < 6 * k; i++) if (id[i] >= 0 && !goes[i]) claim[id[i]] = -1;
-    for (int i = 0; i < 6 * k; i++) if (goes[i] && claim[id[i]] != -1) id[i] = -1, w[i] = 0, spared++;
+    for (int r = 0; r < k; r++) { float had = 0, has = 0; for (int i = 6 * r; i < 6 * r + 6; i++) if (id[i] >= 0) { had += w[i]; if (goes[i] && claim[id[i]] != -1) id[i] = -1, w[i] = 0, spared++; else has += w[i]; } if (spare_lift > 0 && has < had) for (int i = 6 * r; i < 6 * r + 6; i++) w[i] *= fminf(1.4f, powf(had / has, spare_lift)); }
 }
 
 static uint32_t mixed(uint32_t w, uint32_t i) { uint32_t x = w ^ i * 0x9E3779B9u; x *= 0x85EBCA6Bu; x ^= x >> 13; x *= 0xC2B2AE35u; return x ^ x >> 16; }
@@ -986,14 +982,7 @@ static void draft_vocabulary(int at) {
         if (!in_short[w]) { in_short[w] = 1; short_word[short_n++] = w; }
     }
 }
-
-static uint32_t of_three(int last) { return (((uint32_t)history[last] * 65599u + (uint32_t)history[last - 1]) * 65599u + (uint32_t)history[last - 2]) * 0x9E3779B1u >> 14; }
-static void threes_noted(int n) {
-    for (; three_n > n; three_n--) if (three_n > 3) three_last[three_is[three_n - 1]] = three_before[three_n - 1];
-    for (; three_n < n; three_n++) if (three_n > 2) { const uint32_t h = three_is[three_n] = of_three(three_n); three_before[three_n] = three_last[h]; three_last[h] = three_n; }
-}
 static void draft_cut(int n) {
-    if (three_n > n) threes_noted(n);
     if (short_at <= n) return;
     while (short_n > SHORT) in_short[short_word[--short_n]] = 0;
     short_at = 0;
@@ -1174,18 +1163,6 @@ static void refine_proposed(cut *c,const float *x,const float *z,const uint8_t *
 }
 
 static int refine_rows = 16;
-static float follow_right[5][6][2] = {{{6.2f, 20}, {9.6f, 20}, {13.8f, 20}, {16.2f, 20}, {18.4f, 20}, {19.9f, 20}}, {{4.1f, 20}, {15.3f, 20}, {15.9f, 20}, {16, 20}, {19.2f, 20}, {19.9f, 20}}, {{7.6f, 20}, {16.7f, 20}, {14.2f, 20}, {17.2f, 20}, {16.8f, 20}, {19.8f, 20}},
-    {{12.9f, 20}, {16.5f, 20}, {15, 20}, {17.6f, 20}, {18, 20}, {19.9f, 20}}, {{13.5f, 20}, {18.1f, 20}, {17.6f, 20}, {18.1f, 20}, {19.6f, 20}, {19.9f, 20}}};
-static struct { float *cell; int32_t word; } follows[GUESSES]; static bool follow_on = true;
-static void followed(cut *c, int row, int last) {
-    follows[row].cell = NULL; if (!follow_on || way_of_writing || last < 8) return; threes_noted(last - row + 1); int best = -1, like = 2, look_ = 24;
-    for (int e = three_last[of_three(last)]; e > 2 && look_--; e = three_before[e]) { if (e >= last - row) continue; int k = 0; while (k < 32 && k <= e && history[e - k] == history[last - k]) k++; if (k > like) like = k, best = e; }
-    const int32_t w = best < 0 ? EOS : history[best + 1]; if (w == EOS || w == USER || w == ASSISTANT) return;
-    int i = 0; while (i < c->n && c->id[i] != w) i++; const float q = i < c->n ? c->p[i] : 0; float *y = follow_right[like < 4 ? 0 : like < 6 ? 1 : like < 9 ? 2 : like < 16 ? 3 : 4][q < .02f ? 0 : q < .1f ? 1 : q < .3f ? 2 : q < .6f ? 3 : q < .9f ? 4 : 5];
-    follows[row].cell = y; follows[row].word = w; if (q >= 1) return; const float a = y[0] / y[1], less = (1 - a) / (1 - q);
-    for (int j = 0; j < c->n; j++) c->p[j] *= less; if (i == c->n) { if (i == CUT) i--; else c->n++; c->id[i] = w; } c->p[i] = a; c->most = fmaxf(c->most * less, a);
-}
-static void follow_learns(int row, float right) { float *y = follows[row].cell; if (!y) return; y[0] += right; if ((y[1] += 1) > 300) y[0] *= .5f, y[1] *= .5f; }
 static int guess(int row, int last, cut *c) {
     const int before = history[last]; const float *z = (const float *)at_(d_odds) + (uint64_t)row * WORDS; cut *near = &answer_space; near->n = 0; c->n = 0;
     for (int i = 0; i < short_n; i++) { const float v = z[short_word[i]]; if ((near->n < 64 || v > near->p[63]) && short_word[i] != EOS) insert(near, 64, short_word[i], v); }
@@ -1194,7 +1171,7 @@ static int guess(int row, int last, cut *c) {
     for (int i = 0; i < n; i++) { in_short[near->id[i]] &= 1; near->p[i] += fits(pair_left + 272ull * (uint32_t)before, pair_right + 272ull * (uint32_t)near->id[i]); if (c->n < 64 || near->p[i] > c->p[63]) insert(c, 64, near->id[i], near->p[i]); }
     if (!c->n) return -1;
     refine_proposed(c,(const float*)at_(normed)+(uint64_t)row*WIDE,z,(const uint8_t*)at_(output),refine_rows);
-    if (temperature > 0) settle(c,0), followed(c, row, last); else { float all = 0; for (int i = 0; i < c->n; i++) all += expf(c->p[i] - c->p[0]); c->most = 1 / all; c->n = 1; c->p[0] = 1; return c->id[0]; }
+    if (temperature > 0) settle(c,0); else { float all = 0; for (int i = 0; i < c->n; i++) all += expf(c->p[i] - c->p[0]); c->most = 1 / all; c->n = 1; c->p[0] = 1; return c->id[0]; }
     float r = throw_dice(); for (int i = 0; i < c->n; i++) if ((r -= c->p[i]) <= 0) return c->id[i]; return c->id[c->n - 1];
 }
 static int from_the_rest(const cut *p, const cut *q) {
@@ -1208,12 +1185,15 @@ static int from_the_rest(const cut *p, const cut *q) {
     for(int i=0;i<p->n;i++){int w=p->id[i];if(by_id[w]>0&&(r-=by_id[w])<=0)return w;}
     return last;
 }
+static const float chance_at[10] = {0, .3f, .6f, .85f, .95f, .99f, .998f, .9995f, .99995f, 1.0001f};
+static int chance_near(float most, float *w) { int j = 1; while (j < 9 && most > chance_at[j]) j++; *w = fminf(1, fmaxf(0, (most - chance_at[j - 1]) / (chance_at[j] - chance_at[j - 1]))); return j; }
 static float stands(int n, float most) {
-    static const float at[7] = {0, .3f, .6f, .85f, .95f, .99f, 1}; const float *y = counted[n]; int j = 1; while (j < 6 && most > at[j]) j++;
-    return y[j - 1] + (y[j] - y[j - 1]) * fminf(1, fmaxf(0, (most - at[j - 1]) / (at[j] - at[j - 1])));
+    float w; const int j = chance_near(most, &w); const float (*y)[2] = counted[way_of_writing == 1][n]; return (1 - w) * y[j - 1][0] / y[j - 1][1] + w * y[j][0] / y[j][1];
 }
-
-static const float first_count[GUESSES][7] = {{0, .2566f, .5297f, .73f, .8737f, .9604f, .9943f}, {0, .2187f, .4348f, .6156f, .8135f, .9355f, .9811f}, {0, .1803f, .3723f, .6253f, .8267f, .9335f, .9691f}, {0, .177f, .3802f, .6083f, .7921f, .9079f, .9548f}, {0, .1535f, .348f, .5526f, .7403f, .8606f, .9118f}};
+static void stood_so(int n, float most, float right) {
+    float w; const int j = chance_near(most, &w); float (*y)[2] = counted[way_of_writing == 1][n]; for (int i = 0; i < 2; i++) { float *c = y[j - 1 + i]; const float v = i ? w : 1 - w; c[0] += v * right; if ((c[1] += v) > 400) c[0] *= .5f, c[1] *= .5f; }
+}
+static const float first_count[2][5][10] = {{{0.607f, 0.63f, 0.761f, 0.855f, 0.895f, 0.972f, 0.987f, 0.995f, 0.997f, 0.999f}, {0.478f, 0.511f, 0.742f, 0.849f, 0.914f, 0.963f, 0.996f, 0.996f, 0.998f, 0.999f}, {0.474f, 0.559f, 0.678f, 0.79f, 0.928f, 0.958f, 0.993f, 0.998f, 0.999f, 0.999f}, {0.458f, 0.531f, 0.665f, 0.784f, 0.895f, 0.962f, 0.998f, 0.998f, 0.998f, 0.999f}, {0.403f, 0.444f, 0.636f, 0.799f, 0.928f, 0.962f, 0.992f, 0.997f, 0.998f, 0.999f}}, {{0.474f, 0.639f, 0.748f, 0.832f, 0.945f, 0.975f, 0.999f, 0.999f, 0.999f, 0.999f}, {0.322f, 0.475f, 0.663f, 0.776f, 0.902f, 0.977f, 0.982f, 0.999f, 0.999f, 0.999f}, {0.237f, 0.43f, 0.616f, 0.749f, 0.9f, 0.971f, 0.983f, 0.996f, 0.999f, 0.999f}, {0.218f, 0.397f, 0.561f, 0.752f, 0.891f, 0.971f, 0.973f, 0.999f, 0.999f, 0.999f}, {0.311f, 0.315f, 0.552f, 0.751f, 0.861f, 0.98f, 0.992f, 0.999f, 0.999f, 0.999f}}};
 
 static void tiles_lay(void); static bool is_blank[WORDS], ends_line[WORDS]; static place ngram_raw[NGRAMS];
 static id<MTLBuffer> talk_room[TALKS];
@@ -1317,7 +1297,7 @@ static const char *draft_open(void) {
     snprintf(path, sizeof path, "%s/draft/short_32k.txt", pack); if (!(f = fopen(path, "r"))) return bad("%s is missing", path);
     while (got < SHORT && fscanf(f, "%d", &short_word[got]) == 1) got++; fclose(f); if (got != SHORT) return bad("%s is cut short", path);
     memset(in_short, 0, sizeof in_short); short_at = 0; for (short_n = 0; short_n < SHORT; short_n++) in_short[short_word[short_n]] = 1;
-    next_word = (const uint16_t *)(file[FOLLOWERS].at + 24); pair_left = file[PAIRS].at + 599949312; pair_right = file[PAIRS].at + 635125760; memcpy(counted, first_count, sizeof counted);
+    next_word = (const uint16_t *)(file[FOLLOWERS].at + 24); pair_left = file[PAIRS].at + 599949312; pair_right = file[PAIRS].at + 635125760; for (int i = 0; i < 100; i++) ((float *)counted)[2 * i + 1] = 100, ((float *)counted)[2 * i] = 100 * ((const float *)first_count)[i];
     for (int i = 0; i < 2; i++) { snprintf(path, sizeof path, "%s/draft/%s", pack, i ? "down_fir.bin" : "gateup_fir.bin"); fd[i] = open(path, O_RDONLY); if (fd[i] < 0 || pread(fd[i], h[i], 60, 0) != 60 || memcmp(h[i], i ? "DF32" : "DF64", 4)) return bad("%s is missing", path); }
     snprintf(path, sizeof path, "%s/draft/bank192.txt", pack); if (!(f = fopen(path, "r"))) return bad("%s is missing", path);
     for (int s = 0; s < 3; s++) { char l[2048], *p = l, *q; if (fgets(l, sizeof l, f)) for (long e; e = strtol(p, &q, 10), q != p && d_bank_n[s] < D_NAMES; p = q) { d_bank[s][d_bank_n[s]++] = (int)e; all++; } } fclose(f);
@@ -1452,7 +1432,7 @@ static void prefix_only(int n) {
 static void words_back(int from, int n) {
     bool plain = from - n <= 48 && n > 16 && n >= own_from; for (int i = n; i < from && plain; i++) plain = plain_word[i & 63]; if (!plain) { prefix_only(n); return; }
     for (int i = from - 1; i >= n; i--) word_last[history[i]] = word_was[i & 63], last16[of_sixteen(i)] = last_was[i & 63];
-    if (three_n > n) threes_noted(n); if (short_at > n) short_at = n; pending_at = -1; lag_held = 0; list_hold = 0; window_now = WINDOW;
+    if (short_at > n) short_at = n; pending_at = -1; lag_held = 0; list_hold = 0; window_now = WINDOW;
 }
 static void lines_alike(int last) {
     static int line[512]; int n = last + 1, b = n, k = 0; list_hold = 0; if (n < 192 || nats_before[n] - nats_before[n - 128] >= .1) return;
@@ -1494,7 +1474,7 @@ static const float *shyly(const float *z, int at, int r) {
     for (int i = 0; i <= r; i++) { const int w = history[at + i]; bool twice = shown[w]; for (int j = 0; j < i && !twice; j++) twice = history[at + j] == w; if (!twice) y[w] -= shy; } return y;
 }
 
-static float row_price = .42f; static uint64_t rounds, guessed, stood; static double ms_draft, ms_draw, ms_check;
+static float row_price = .42f, stands_from; static bool stands_coin, loose_now; static uint64_t rounds, guessed, stood; static double ms_draft, ms_draw, ms_check;
 static void word_into(int w, float *to) { const __fp16 *e = embedding + (uint64_t)w * WIDE; for (int i = 0; i < WIDE; i++) to[i] = (float)e[i]; for (int s = 1; s < STREAMS; s++) memcpy(to + s * WIDE, to, WIDE * 4); }
 static void row_into(int at, float *to) { const int i = pictures ? picture_of(at) : -1; if (i < 0 || !picture[i].rows) { word_into(history[at], to); return; } const float *e = picture[i].rows + (uint64_t)(at - picture[i].at) * WIDE; for (int s = 0; s < STREAMS; s++) memcpy(to + s * WIDE, e, WIDE * 4); }
 static int known[LONGEST];
@@ -1572,10 +1552,9 @@ static int rows_again(int r, int room_left) {
 static uint64_t words_redone;
 static int judged_again(int at, int r, const cut *p, const cut *q) {
     static float let[64]; const int from = inside_from, to = inside_to; const float share = inside_share; for (int j = 0; j < q->n; j++) { let[j] = 0; for (int i = 0; i < p->n; i++) if (p->id[i] == q->id[j]) let[j] = fminf(p->p[i], q->p[j]); }
-    memset(row_spare, 0, sizeof row_spare); memset(row_inside, 0, sizeof row_inside); row_inside[0] = true; row_worth[0] = row_reach[0] = 1; row_worth[1] = 0; inside_from = 0; inside_to = LAYERS; inside_share = 0; one_pass(at + r, 2); inside_from = from; inside_to = to; inside_share = share; row_inside[0] = false; words_redone++;
-    cut *c = &answer_space; const float *z = shyly((const float *)at_(out_odds), at, r); cut_behind(z, history[at + r], c); circle_held(at + r + 1, z, c);
+    memset(row_spare, 0, sizeof row_spare); memset(row_inside, 0, sizeof row_inside); row_inside[0] = true; row_worth[0] = row_reach[0] = 1; row_worth[1] = 0; inside_from = 0; inside_to = LAYERS; inside_share = 0; one_pass(at + r, 2); inside_from = from; inside_to = to; inside_share = share; row_inside[0] = false; words_redone++;    cut *c = &answer_space; const float *z = shyly((const float *)at_(out_odds), at, r); cut_behind(z, history[at + r], c); circle_held(at + r + 1, z, c);
     float sum = 0, x; int last = c->id[0]; for (int i = 0; i < c->n; i++) { for (int j = 0; j < q->n; j++) if (q->id[j] == c->id[i]) c->p[i] = fmaxf(0, c->p[i] - let[j]); if (c->p[i] > 0) sum += c->p[i], last = c->id[i]; }
-    x = throw_dice() * sum; for (int i = 0; i < c->n; i++) if (c->p[i] > 0 && (x -= c->p[i]) <= 0) return c->id[i]; return last;
+    x = throw_dice() * sum; for (int i = 0; i < c->n; i++) if (c->p[i] > 0 && (x -= c->p[i]) <= 0) { last = c->id[i]; break; } return last;
 }
 static int round_of_words(int at, int room_left) {
     cut_n = 0; int n = 0, after = -1; double t0 = clock_ms(), t1; float reach = 1; const double draft_was = ms_draft;
@@ -1598,14 +1577,13 @@ static int round_of_words(int at, int room_left) {
     const int k = n + 1 < 2 ? 2 : n + 1; for (int r = 0; r < k; r++) row_worth[r] = r && r == n ? 2.6f : 1; row_sure[n] = 0; row_spare[n] = spares * (1 - reach) * (1 - reach); if (!n) history[at + 1] = 0, row_worth[1] = 0, row_spare[1] = 1; for (int r = 0; r < k; r++) row_spare[r] = fmaxf(row_spare[r], spare_floor);
     for (int r = 0; r <= n; r++) { const int u = history[at + r], v = r < n ? history[at + r + 1] : after; if ((row_inside[r] = inside_to > inside_from && ends_open[u] && (v < 0 ? starts_bare[u] : starts_letter[v]))) row_spare[r] = 0; }
     const double stood_was = stood_ms; one_pass(at, k); memset(row_inside, 0, sizeof row_inside); t1 = clock_ms(); ms_check += t1 - t0; t0 = t1; rounds++; guessed += (uint64_t)n;
-    int r = 0; int32_t next = -1; bool redone = false; static int32_t was[ROWS + 1];
-    odds_n = 0; if (known_n) { for (int i = 0; !copy_n && i < n; i++) { follow_learns(i, follows[i].word == known[at + 1 + i]); if (history[at + 1 + i] != known[at + 1 + i]) break; } memcpy(was, history + at + 1, 4 * (size_t)n); memcpy(history + at + 1, known + at + 1, 4 * (size_t)(n + 1)); while (r < n && was[r] == known[at + 1 + r]) r++, stood++; ms_draw += clock_ms() - t0; return r + 1; }
+    int r = 0; int32_t next = -1; bool redone = false; static int32_t was[ROWS + 1]; loose_now = stands_from > 0 && way_of_writing == 1 && (!stands_coin || rounds & 1);
+    odds_n = 0; if (known_n) { memcpy(was, history + at + 1, 4 * (size_t)n); memcpy(history + at + 1, known + at + 1, 4 * (size_t)(n + 1)); while (r < n && was[r] == known[at + 1 + r]) r++, stood++; for (int i = 0; !copy_n && i <= r && i < n; i++) stood_so(i, was_drawn_from[i].most, i < r); ms_draw += clock_ms() - t0; return r + 1; }
     for (; r <= n && next < 0; r++) {
         cut *p = &answer_space; const float *z = (const float *)at_(out_odds) + (uint64_t)r * WORDS; if (r) word_noted(at + r, z - WORDS); z = shyly(z, at, r); cut_behind(z, history[at + r], p); circle_held(at + r + 1, z, p);
         if (r == n) { float x = throw_dice(); next = p->id[p->n - 1]; for (int i = 0; i < p->n; i++) if ((x -= p->p[i]) <= 0) { next = p->id[i]; break; } break; }
-        if (!copy_n) { float x = 0; for (int i = 0; i < p->n; i++) if (p->id[i] == follows[r].word) x = p->p[i]; follow_learns(r, x); }
-        const cut *q = &was_drawn_from[r]; const int32_t w = history[at + r + 1]; float a = 0, b = 1; for (int i = 0; i < p->n; i++) if (p->id[i] == w) a = p->p[i]; for (int i = 0; i < q->n; i++) if (q->id[i] == w) b = q->p[i];
-        if (a >= b || throw_dice() * b < a) stood++; else { if (!wait_for_all && q->n <= 64 && ((row_lacks[r] > .3f && ends_open[history[at + r]] && starts_letter[w]) || (row_lacks[r] > .8f && way_of_writing && !copy_n && b >= .8f && a < .05f))) next = judged_again(at, r, p, q), redone = true; else next = from_the_rest(p, q); break; }
+        const cut *q = &was_drawn_from[r]; const int32_t w = history[at + r + 1]; float a = 0, b = 1; for (int i = 0; i < p->n; i++) if (p->id[i] == w) a = p->p[i]; for (int i = 0; i < q->n; i++) if (q->id[i] == w) b = q->p[i]; if (!copy_n) stood_so(r, q->most, fminf(1, a / b));
+        if (loose_now && !copy_n && a >= stands_from * p->p[0] && a > 0 && !lag_held && list_hold <= 0 && pending_at != at + r + 1 && (source[at + r] < 0 || at + r + 1 - chain[at + r] < 8) || a >= b || throw_dice() * b < a) stood++; else { if (!wait_for_all && q->n <= 64 && ((row_lacks[r] > .3f && ends_open[history[at + r]] && starts_letter[w]) || (row_lacks[r] > .8f && !copy_n && b >= .8f && a < .05f))) next = judged_again(at, r, p, q), redone = true; else next = from_the_rest(p, q); break; }
     }
     if (lag_held && at + r + 1 > lag_held && next != history[at + r + 1 - lag_held]) circles_left++;
     history[at + r + 1] = next; last_row = r; odds_at = at; odds_n = r + 1; if (redone) last_row = 0, odds_at = at + r, odds_n = 1, open_rows = r + 2; if (copy_n) copy_learns(kind, copy_n, r); ms_draw += clock_ms() - t0; return r + 1;
@@ -1738,7 +1716,7 @@ static void tile_experts(int l, int off, int n) {
     tile_spread(n, block, streams[1], c_splits, (uint64_t)off * SPLIT_, (place){c_streams.b, c_streams.at + (uint64_t)off * STATE * 4});
 }
 static int near_rows = 32; static float near_part = .2f;
-static float read_more = 1;
+static float read_more = 4;
 static const float read_worth[LAYERS] = {9.72e-4f, 6.89e-4f, 7.64e-4f, 1.48e-3f, 1.46e-3f, 1.33e-3f, 1.61e-3f, 1.69e-3f, 1.18e-3f, 1.14e-3f, 1.11e-3f, 1.08e-3f, 1.17e-3f, 1e-3f, 5.8e-4f, 2.03e-4f, 5.57e-4f, 5.02e-4f, 3.95e-4f, 5.72e-4f, 5.27e-4f, 1.96e-4f, 2.53e-4f, 6.93e-5f, 6.84e-5f, 7.08e-5f, 5.16e-5f, 2.46e-5f, 1.95e-5f,
     1.72e-5f, 1.29e-5f, 1.94e-5f, 1.57e-5f, 1.26e-5f, 1.54e-5f, 1.18e-5f, 6.81e-6f, 1.27e-6f, 5.75e-7f, 0};
 static bool read_all;
@@ -1746,11 +1724,12 @@ static bool is_blank[WORDS];
 static float part[PAIRS_T], bid[NAMES], mass[ROWS_T]; static uint8_t hot[NAMES];
 static int fetched[STRETCH / 256 + 1];
 static int bids(int l, int n, const int *w, int at, int end, int32_t *id, float *v, int32_t *fresh, int most) {
-    const float cost = (l < 20 ? 3 : 1) * 4e-6f / fmaxf(read_worth[l], 1e-12f), bar = l < 20 ? 20 * cost : 2; int many = 0; for (int r = 0; r < n; r++) without_light(id + 6 * r, v + 6 * r);
+    const float cost = (l < 20 ? 3 : 1) * 4e-6f / fmaxf(read_worth[l], 1e-12f), bar = l < 20 ? 20 * cost : 2; int many = 0; if (l >= 20) for (int r = 0; r < n; r++) without_light(id + 6 * r, v + 6 * r);
+
     memset(bid, 0, sizeof bid); for (int e = 0; e < NAMES; e++) hot[e] = place_of[l * NAMES + e] >= 0;
     for (int r = 0; r < n; r++) {
         float all = 0; for (int j = 6 * r; j < 6 * r + 6; j++) all += v[j] * v[j]; mass[r] = all; const int word = w[at + r]; const bool near = end - (at + r) <= near_rows || word >= 128000, final = at + r + 1 == end; const float value = !near && is_blank[word] ? .25f : 1;
-        for (int j = 6 * r; j < 6 * r + 6; j++) { const float p = v[j] > 0 && all > 0 ? value * v[j] * v[j] / all : 0; if (p > 0 && (final ? l < 20 || p > .02f : l < 20 && near && p > near_part)) hot[id[j]] = 2; part[j] = near ? p : l < 20 ? p - 12 * cost : p < 12 * cost ? 0 : p; if (part[j] > 0 && id[j] >= 0) bid[id[j]] += part[j]; }
+        for (int j = 6 * r; j < 6 * r + 6; j++) { const float p = v[j] > 0 && all > 0 ? value * v[j] * v[j] / all : 0; if (p > 0 && (final ? l < 20 || p > .02f : l < 20 && near && p > near_part)) hot[id[j]] = 2; part[j] = near || l < 20 ? p : p < 12 * cost ? 0 : p; if (part[j] > 0 && id[j] >= 0) bid[id[j]] += part[j]; }
     }
     for (int left = most; left > 0; left--) { int best = -1; for (int e = 0; e < NAMES; e++) if (!hot[e] && bid[e] > bar && (best < 0 || bid[e] > bid[best])) best = e; if (best < 0) break; hot[best] = 1; fresh[many++] = best; }
     return many;

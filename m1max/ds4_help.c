@@ -334,6 +334,7 @@ static void print_agent_specific(FILE *fp, const help_colors *c) {
     opt(fp, c, "-sys, --system TEXT", "Extra system prompt. Empty disables extra text.");
     opt(fp, c, "--trace FILE", "Write prompt, token, and DSML debug trace.");
     opt(fp, c, "--chdir DIR", "Change working directory before loading runtime assets.");
+    opt(fp, c, "--batch on|off", "The model writes one script a step: it reads, edits, tests and finishes in it, and sees the project before the first request. Fewer steps. Default: off.");
     opt(fp, c, "--trash on|off", "rm in the model's commands moves files to the Trash. Default: on. /bin/rm, find -delete and programs still delete.");
     fputc('\n', fp);
 }
