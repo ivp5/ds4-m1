@@ -705,7 +705,7 @@ static void focus_(int *a,int *b) {
 }
 static void glance_(const char *his_, const char *file) {
     static const char *const CODE[] = {".py", ".js", ".ts", ".mjs", ".cjs", ".jsx", ".tsx", ".c", ".h", ".m", ".mm", ".cpp", ".cc", ".hpp", ".rb", ".go", ".rs", ".java", ".kt", ".php", ".swift", ".sh", ".lua", ".cs", ".scala", ".pl", NULL}, *const AWAY[] = {"test", "spec", "example", "bench", "docs/", "doc/", "dist/", "vendor", "fuzz", ".min.", ".d.ts", NULL};
-    enum { TOP = 48, HEADS = 130 }; static struct { int i; double v; } top[HEADS + 1]; static unsigned char has[FILES][24]; static double v_[FILES]; int n = 0, m = 0; his_words(his_); memset(held_, 0, sizeof held_); if (!wants_) return;
+    enum { TOP = 48, HEADS = 130 }; static struct { int i; double v; } top[HEADS + 1]; static unsigned char has[FILES][24]; static double v_[FILES]; int n = 0, m = 0; his_words(his_); memset(held_, 0, sizeof held_); const bool all = file && getenv("HANDS_ALL"); if (!wants_ && !all) return;
     struct timespec t0, t1; clock_gettime(CLOCK_MONOTONIC, &t0);
     if (!file) {
         project(NULL, 0, NULL, ""); for (int f = 0; f < nfiles; f++) {
@@ -717,7 +717,19 @@ static void glance_(const char *his_, const char *file) {
     if (!load(&now, file)) return; ndefs = 0; for (int l = 1; l <= now.lines && ndefs < 40000; l++) if (indent(&now, l) <= 8 && defines(&now, l)) { defs[ndefs].l = l; defs[ndefs].e = closes(&now, l); defs[ndefs].n = width(&now, l) > 100 ? 100 : width(&now, l); defs[ndefs].in_ = false; ndefs++; }
     for (int i = 0; i < ndefs; i++) { memset(has[i], 0, 24); for (const char *c = now.b + now.at[defs[i].l], *e = now.b + now.at[defs[i].e + 1], *h = c + width(&now, defs[i].l); c < e; c++) { const int k = hit(c, now.b); if (k >= 0) { if (c < h) has[i][k] = 255; else if (has[i][k] < 200) has[i][k]++; c += want_n[k] - 1; } } for (int k = 0; k < wants_; k++) held_[k] += has[i][k] > 0; }
     for (int i = 0; i < ndefs; i++) { v_[i] = 0; for (int k = 0; k < wants_; k++) if (has[i][k]) v_[i] += log(1 + (ndefs - held_[k] + .5) / (held_[k] + .5)) * (has[i][k] == 255 ? 3 : 1 + .3 * log(has[i][k])); int j = n < HEADS ? n++ : HEADS; for (; j && top[j - 1].v < v_[i]; j--) top[j] = top[j - 1]; top[j].i = i; top[j].v = v_[i]; }
-    for (int i = 0; i < n; i++) defs[top[i].i].in_ = true; for (int i = 0; i < ndefs; i++) if (defs[i].in_) { const char *h = now.b + now.at[defs[i].l]; int k = defs[i].n; while (k && (*h == ' ' || *h == '\t')) h++, k--; int a = defs[i].l, b = defs[i].e; focus_(&a, &b); printf("%d-%d %.*s\n", a, b, k, h); }
+    if (getenv("HANDS_TOP") && n > atoi(getenv("HANDS_TOP"))) n = atoi(getenv("HANDS_TOP"));
+    for (int i = 0; i < n; i++) defs[top[i].i].in_ = true; for (int i = 0; i < ndefs; i++) if (all || defs[i].in_) { const char *h = now.b + now.at[defs[i].l]; int k = defs[i].n; while (k && (*h == ' ' || *h == '\t')) h++, k--; int a = defs[i].l, b = defs[i].e; if (!all) focus_(&a, &b); printf("%d-%d %.*s\n", a, b, k, h); }
+}
+static void trail_(int argc, char **argv) {
+    static unsigned char went[400000]; static char real[4096]; static struct { int a, b, n; } it[400]; if (argc < 2) { printf("trail FILE...\n"); return; }
+    for (int a = 1; a < argc; a++) {
+        if (!realpath(argv[a], real) || !load(&now, argv[a])) { printf("%s: no such file\n", argv[a]); continue; } memset(went, 0, sizeof went); snprintf(path, sizeof path, "%s/went", state ? state : "."); FILE *f = fopen(path, "r"); if (!f) { printf("no failing test has left a trail\n"); return; }
+        size_t cap = 0; char *l = NULL; while (getline(&l, &cap, f) > 0) { char *t = strchr(l, '\t'); if (!t || t[1] != 'F') continue; *t = 0; if (strcmp(l, real)) continue; for (char *p = t + 2, *q; ; p = q) { const long n = strtol(p, &q, 10); if (q == p) break; if (*q == ':') (void)strtol(q + 1, &q, 10); if (n > 0 && n < (long)sizeof went) went[n] = 1; } } fclose(f); free(l);
+        int m = 0, all = 0, least = 1; for (int d = 1; d <= now.lines && d < (int)sizeof went; d++) { all += went[d]; if (m == 400 || indent(&now, d) > 8 || !defines(&now, d)) continue; const char *h = now.b + now.at[d]; while (*h == ' ' || *h == '\t') h++; if (!strncmp(h, "class ", 6)) continue; int n = 0; const int e = closes(&now, d); for (int q = d + 1; q <= e && q < (int)sizeof went; q++) n += went[q]; if (n) it[m].a = d, it[m].b = e, it[m++].n = n; }
+        for (int many = m; many > 24; least++) { many = 0; for (int i = 0; i < m; i++) many += it[i].n > least; } printf("%s, %d of its %d lines:\n", argv[a], all, now.lines);
+        for (int i = 0; i < m; i++) if (it[i].n >= least) { const char *h = now.b + now.at[it[i].a]; int k = width(&now, it[i].a); while (k && (*h == ' ' || *h == '\t')) h++, k--; printf("  %d-%d %.*s\n", it[i].a, it[i].b, k > 90 ? 90 : k, h); }
+        if (least > 1) printf("  (and shorter ones)\n");
+    }
 }
 
 enum { PLACES = 30 }; static struct { char kind, file[256], before[1200], after[1200]; int l; } place_[PLACES + 1]; static int places_, first_;
@@ -792,7 +804,7 @@ int main(int argc, char **argv) {
         return 0;
     }
     const bool others = !strcmp(me, "others");
-    if (!strcmp(me, "changed") && getenv("HANDS_TRIAL")) return 0;
+    if (getenv("HANDS_TRIAL") && (!strcmp(me, "changed") || !strcmp(me, "read") || !strcmp(me, "search") || !strcmp(me, "view"))) return 0;
     if (!strcmp(me, "changed") || others) {
         static char done[512][256]; static unsigned short tab[2050][2050]; static bool fresh[MOST_LINES + 2]; static int gone[MOST_LINES + 2], stood[MOST_LINES + 2], went[MOST_LINES + 2]; int nd = 0; FILE *f = NULL;
         if (others) { run++; snprintf(path, sizeof path, "%s/v", state ? state : "."); DIR *dir = opendir(path); for (struct dirent *e; dir && nd < 512 && (e = readdir(dir));) { const size_t n = strlen(e->d_name); if (n < 4 || strcmp(e->d_name + n - 3, ".at")) continue; snprintf(path, sizeof path, "%s/v/%s", state, e->d_name); if ((f = fopen(path, "r"))) { if (!fgets(done[nd], 256, f)) done[nd][0] = 0; done[nd][strcspn(done[nd], "\n")] = 0; fclose(f); if (done[nd][0]) nd++; } } if (dir) closedir(dir); f = NULL; }
@@ -1127,6 +1139,7 @@ if (!hits) die("replace: %s stands as a whole word in none of these files", was)
         }
         return 0;
     }
+    if (!strcmp(me, "trail")) { trail_(argc, argv); return 0; }
     if (!strcmp(me, "glance")) { glance_(argc > 1 ? argv[1] : "", argc > 2 ? argv[2] : NULL); return 0; }
     if (!strcmp(me, "place")) { const struct rlimit most = {10, 10}; setrlimit(RLIMIT_CPU, &most);
         int left = argc > 2 ? atoi(argv[2]) : SHOWN, shown = 0;

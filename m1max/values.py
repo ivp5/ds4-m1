@@ -10,26 +10,92 @@ for _p in sys.path:   # the installation's own one still counts (Homebrew has on
             exec(compile(_s.read(), _f, 'exec'), {'__name__': 'sitecustomize', '__file__': _f})
         break
 _lines = os.environ.get('HANDS_LINES')
-if _lines and hasattr(sys, 'monitoring'):   # which lines of the project this run goes through: what did not run is not to blame (ds4_batch.h: mend_where)
+if _lines:   # which lines of the project this run goes through: what did not run is not to blame (ds4_batch.h: mend_where). Of a run of pytest or unittest only what its failing tests went through, and behind a colon how many of those that pass went through the same line
     import atexit
-    _went, _cwd = {}, os.getcwd() + os.sep
+    _new = hasattr(sys, 'monitoring')
+    _all, _now, _bad, _ok, _test, _else, _cwd = {}, {}, [], {}, [], [], os.getcwd() + os.sep   # what ran; since the last test began; of each failing test; of how many that passed; [has it failed, its name] while there is a test; of failing ones nobody asked for
 
     def _line(code, n):
         f = code.co_filename
         if f[:1] != '<' and os.path.abspath(f).startswith(_cwd) and 'site-packages' not in f:
-            _went.setdefault(f, set()).add(n)
-        return sys.monitoring.DISABLE
+            _now.setdefault((f, 'F' if code.co_flags & 1 else 'M'), set()).add(n)   # M: a module or the body of a class, which run when they are loaded
+        return sys.monitoring.DISABLE if _new else None
+
+    def _step(frame, event, arg):   # the way before Python 3.12: slower, so only in the files of the project
+        f = frame.f_code.co_filename
+        if event == 'call' and (f[:1] == '<' or not os.path.abspath(f).startswith(_cwd) or 'site-packages' in f):
+            return None
+        if event == 'line':
+            _line(frame.f_code, frame.f_lineno)
+        return _step
+
+    def _test_begins(name=''):
+        for k, v in _now.items():
+            _all.setdefault(k, set()).update(v)
+            if _test and not _test[0] and k[1] == 'F':
+                ok = _ok.setdefault(k[0], {})
+                for n in v:
+                    ok[n] = ok.get(n, 0) + 1
+        _test[:] = [False, name]
+        _now.clear()
+        if _new:
+            sys.monitoring.restart_events()
+        else:
+            sys.settrace(_step)   # a run that measures its coverage had put its own there
+
+    def _test_failed():
+        name, want = _test[1] if _test else '', os.environ.get('HANDS_TEST', '')
+        _test[:] = [True, name]
+        to = _bad if not want or name.split('[')[0] == want else _else
+        if len(to) < 4:
+            to.append({k: set(v) for k, v in _now.items()})
 
     def _say_lines():
-        sys.monitoring.set_events(3, 0)
+        sys.monitoring.set_events(3, 0) if _new else sys.settrace(None)
+        _test_begins()
+        bad = _bad or _else
+        out = {k: v for k, v in _all.items() if k[1] == 'M' or not bad}
+        for one in bad:
+            for k, v in one.items():
+                out.setdefault(k, set()).update(v)
         with open(_lines, 'a') as f:
-            for k, v in list(_went.items()):
-                f.write('%s\t%s\n' % (os.path.realpath(k), ' '.join(map(str, sorted(v)))))
+            for (k, m), v in out.items():
+                ok = _ok.get(k, {}) if m == 'F' and bad else {}
+                f.write('%s\t%s %s\n' % (os.path.realpath(k), m, ' '.join('%d:%d' % (n, ok[n]) if n in ok else str(n) for n in sorted(v))))
+
+    def _watch_unittest():
+        import unittest.case
+        run = unittest.case.TestCase.run
+
+        def watched(self, result=None):
+            _test_begins(self.id())
+            had = len(result.failures) + len(result.errors) if result is not None and hasattr(result, 'failures') else 0
+            r = run(self, result)
+            if result is not None and hasattr(result, 'failures') and len(result.failures) + len(result.errors) > had:
+                _test_failed()
+            return r
+        unittest.case.TestCase.run = watched
     try:
-        sys.monitoring.use_tool_id(3, 'ds4')
-        sys.monitoring.register_callback(3, sys.monitoring.events.LINE, _line)
-        sys.monitoring.set_events(3, sys.monitoring.events.LINE)
+        if _new:
+            sys.monitoring.use_tool_id(3, 'ds4')
+            sys.monitoring.register_callback(3, sys.monitoring.events.LINE, _line)
         atexit.register(_say_lines)
+        _argv = ' '.join(getattr(sys, 'orig_argv', []))
+        if 'pytest' in _argv or 'py.test' in _argv:   # pytest runs the tests of unittest itself
+            import types
+            _p = types.ModuleType('ds4_went')
+            _p.pytest_runtest_logstart = lambda nodeid, location: _test_begins(nodeid)
+            _p.pytest_runtest_logreport = lambda report: _test_failed() if report.failed else None
+            sys.modules['ds4_went'] = _p
+            os.environ['PYTEST_ADDOPTS'] = (os.environ.get('PYTEST_ADDOPTS', '') + ' -p ds4_went').strip()
+        else:
+            _watch_unittest()
+        if _new:
+            sys.monitoring.set_events(3, sys.monitoring.events.LINE)
+        else:
+            import threading
+            threading.settrace(_step)
+            sys.settrace(_step)
     except ValueError:
         pass
 _was = sys.excepthook

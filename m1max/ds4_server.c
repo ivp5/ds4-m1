@@ -11629,6 +11629,10 @@ static slot_reuse slot_probe_reuse(server *s, server_slot *slot,
         return pr;
     }
 
+    if (!req->image_count && token_image_prefix && !s->kv.enabled) {
+        pr.reuse_tokens = ds4_session_interior(slot->session, common, req->prompt.len);
+        if (pr.reuse_tokens) pr.kind = REUSE_MEMORY_TOKEN;
+    }
     return pr;
 }
 
@@ -13104,7 +13108,8 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
     }
     case REUSE_MEMORY_TOKEN:
         live_materialized = true;
-        cache_source = "memory-token";
+        cache_source = cached == old_pos ? "memory-token" :
+                       cached == j->req.prompt.len ? "memory-rewind" : "memory-stretch";
         break;
     case REUSE_THINKING_VISIBLE:
         if (!build_live_prompt_suffix(s, slot, &j->req,
@@ -13145,7 +13150,7 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
         }
         return;
     }
-    if (!cached && !multimodal && live_vision_match && !s->kv.enabled && !live_materialized) {
+    if (reuse.kind != REUSE_NONE && !cached && !multimodal && live_vision_match && !s->kv.enabled && !live_materialized) {
         cached=ds4_session_interior(slot->session, common, prompt_for_sync->len);
         if (cached) cache_source="memory-stretch";
     }
@@ -13475,7 +13480,8 @@ decode_again:
     size_t stop_scan_from = 0;
     const char *finish = "length";
     int completion = 0;
-    int room = ds4_session_ctx(slot->session) - ds4_session_pos(slot->session);
+    const int input_end = ds4_session_pos(slot->session);
+    int room = ds4_session_ctx(slot->session) - input_end;
     int max_tokens = server_decode_budget(j->req.max_tokens,
                                           recovery_completion, room);
     bool saw_tool_start = false;
@@ -13775,7 +13781,7 @@ decode_again:
                 client_stop = true;
                 text.len = stop_pos;
                 text.ptr[text.len] = '\0';
-                ds4_session_invalidate(slot->session);
+                ds4_session_rewind(slot->session, input_end);
                 text_stop = true;
                 stop_decode = true;
                 break;
@@ -14109,6 +14115,10 @@ decode_again:
                  parsed_content ? parsed_content : (text.ptr ? text.ptr : ""),
                  parsed_reasoning, &parsed_calls, now_sec() - t0);
 
+    if (client_stop) {
+        request_live_state_clear(s, slot);
+        goto deliver_reply;
+    }
     if (j->req.api == API_RESPONSES) {
         if (strcmp(final_finish, "error") && strcmp(final_finish, "length")) {
             /* Store the post-turn visible transcript plus the live token
@@ -14173,6 +14183,8 @@ decode_again:
         thinking_live_clear(s, slot);
     }
 
+deliver_reply:
+    ;
     bool response_ok = !job_cancelled(j);
     if (response_ok && j->req.stream) {
         if (j->req.api == API_ANTHROPIC) {
