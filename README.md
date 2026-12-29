@@ -19,17 +19,20 @@ The speeds come from real requests to the agent, four for this engine and eight 
 
 ## Since 29 December 2026
 
-| Thirteen requests drawn by lot, on real projects and small ones, ended at 240 s | solved | seconds in all | tokens written | for each one solved |
-| --- | --- | --- | --- | --- |
-| the version of the evening before | 10 of 13 | 1,966 | 58,348 | 197 s |
-| this version | 10 of 13 | 1,585, x.76 for a request [.63, .90] | 45,529 | 159 s |
-| this version with **`--batch on`** | 12 of 13 | 713, x.29 for a request [.20, .42] | 16,188 | 59 s |
+| Fourteen requests, on real projects and small ones, ended at 240 s | solved | said done and was wrong | seconds in all | tokens written | for each one solved |
+| --- | --- | --- | --- | --- | --- |
+| this version | 11 of 14 | 0 | 1,624 | 44,025 | 148 s |
+| this version with **`--batch on`** | 12 of 14 | 1 | 842, x.40 for a request [.28, .54] | 17,322 | 70 s |
 
-- **It reads what stands there.** While it read, the engine had left out experts whose effect was small in the mean, and now and then the model then took clean output of a command for garbled and read it again: 7 of 74 replies behind long outputs, 1 of 56 now. In layers 0 to 19 it uses every expert that is in memory now and fetches four times as many of the missing ones. That costs a fifth of the reading speed and saves whole steps.
+Some of these requests had been played while `--batch` was built, so its lead on new ones may be smaller. On thirteen of them an earlier build of this version took x.76 [.63, .90] of the seconds of the version of 28 December; each solved 10.
+
+- **Please update if you use `--batch on`.** In the versions before 29 December, 10:45, whatever stood between backticks in the model's closing sentence was run by the shell as a command, and its output was put into the sentence. Of 182 closing sentences in our tests six had such marks; what ran was harmless. A closing sentence that ends its script, as all 182 did, is text now, and nothing in it is run.
+- **Long answers are whole.** In both ways of working a text of about a thousand characters or more that reached the screen in one piece lost its end and the line with the state, because the program did not wait when the terminal was full for a moment. Of ninety lines a command had printed fifteen came; all of them now.
+- **It reads what stands there.** While it read, the engine had left out experts whose effect was small in the mean, and now and then the model then took clean output of a command for garbled and read it again. At fifteen places where that had happened it does so in .14 of the draws now, for .30 without the change (difference .02 to .31). In layers 0 to 19 it uses every expert that is in memory now and fetches four times as many of the missing ones. Reading takes x1.35 of the time for it: 260 tok/s for 352.
 - **`--batch on`,** off from the start: the model writes one script a step in the place of single calls. In it, it reads, searches, edits, tests and ends its work. It sees the project before your first request, and reads it while you type. Your screen, the commands and the options stay antirez's; a script looks like a call of his `bash`. An edit is a SEARCH and REPLACE block: the old lines word for word, and they must stand in the file exactly once, which is his rule. In the directory of a project: `~/ds4-m1/m1max/ds4-agent --batch on`.
 - **A better draft model** (300 MB to fetch).
 
-Thirteen requests say who is quicker, not who solves more. In one of them this version without `--batch` wrote an amount of the request, 61,30, as 61,40 into the list and said it was done. Looking for the cause we found a fault that every version before 29 December, 06:30, had: in about one of a hundred passes a sum on the GPU was made before all of its parts were visible, and one number of a word came from the layer before. It is mended. It was not the cause of that amount: put in on purpose 4,432 times it never changed a word the model was sure of. The likely cause is a second and graver fault, in reading, mended on 29 December at 07:13: the keys by which a text is found again later were made from unfinished numbers. Of the same text read twice 30970 of 43220 keys came out otherwise, and with them every row behind the first thousand tokens of a read; with the fix none of 43,220. Please update. Check numbers it has copied for you all the same.
+Fourteen requests say who is quicker, not who solves more. In an earlier run this version without `--batch` wrote an amount of the request, 61,30, as 61,40 into the list and said it was done. Looking for the cause we found a fault that every version before 29 December, 06:30, had: in about one of a hundred passes a sum on the GPU was made before all of its parts were visible, and one number of a word came from the layer before. It is mended. It was not the cause of that amount: put in on purpose 4,432 times it never changed a word the model was sure of. The likely cause is a second and graver fault, in reading, mended on 29 December at 07:13: the keys by which a text is found again later were made from unfinished numbers. Of the same text read twice 30970 of 43220 keys came out otherwise, and with them every row from the 1,025th token of a text on; with the fix none of 43,220. On the fourteen requests above it made no difference one can measure: with the fault put back 11 of 14 again, and x1.02 [.87, 1.17] of the seconds with the fix. Please update all the same. Check numbers it has copied for you all the same.
 
 ## Start
 

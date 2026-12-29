@@ -104,6 +104,7 @@
  */
 
 #include <termios.h>
+#include <poll.h>
 #include <unistd.h>
 #include <stdlib.h>
 #include <stdio.h>
@@ -128,6 +129,7 @@ static int terminalWrite(int fd, const char *text, size_t len) {
     while (len) {
         ssize_t n = write(fd, text, len);
         if (n < 0 && errno == EINTR) continue;
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) { struct pollfd p = {fd, POLLOUT, 0}; poll(&p, 1, 1000); continue; }
         if (n <= 0) { if (!n) errno = EIO; return -1; }
         text += n;
         len -= (size_t)n;

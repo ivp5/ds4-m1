@@ -191,8 +191,13 @@ static void batch_behind(agent_worker *w) {
     if (batch_small) return; static char p[PATH_MAX + 8], n[16]; snprintf(p, sizeof p, "%s/place", batch_bin); snprintf(n, sizeof n, "%d", BATCH_PLACE); char *q[] = {p, batch_his, n, NULL}; batch_run_n++;
     if (batch_ask(q)) { snprintf(batch_note, sizeof batch_note, "What his words name, as it stands now:\n%s", batch_got); batch_tell(w, "system", batch_note); agent_trace(w, "places laid down: %d characters", batch_got_n); }
 }
+static void batch_plain(char *s, size_t cap) {
+    size_t n = strlen(s); while (n && isspace((unsigned char)s[n - 1])) n--; char *f = NULL; for (char *p = s; (p = strstr(p, "finish \"")); p++) if (p == s || strchr("\n;&|({ \t", p[-1])) f = p + 8;
+    if (!f || n < (size_t)(f - s) + 1 || s[n - 1] != '"') return; for (char *p = f; p < s + n - 1; p++) if (*p == '\\') p++; else if (*p == '"') return;
+    for (char *p = f; p < s + n - 1; p++) if (*p == '\\') p++; else if ((*p == '`' || *p == '$') && strlen(s) + 2 < cap) { memmove(p + 1, p, strlen(p) + 1); *p++ = '\\'; n++; }
+}
 static char *batch_step(agent_worker *w, const char *cmd) {
-    snprintf(batch_script, sizeof batch_script, "%s", cmd ? cmd : ""); batch_run_n++; unlink(batch_said_file); batch_log_at = batch_size(batch_log_file); const bool has_tried = tried();
+    snprintf(batch_script, sizeof batch_script, "%s", cmd ? cmd : ""); batch_plain(batch_script, sizeof batch_script); batch_run_n++; unlink(batch_said_file); batch_log_at = batch_size(batch_log_file); const bool has_tried = tried();
     int many = 0; for (const char *p = strstr(batch_script, "read "); p; p = strstr(p + 1, "read ")) many += p == batch_script || strchr(" \n;&(", p[-1]) != NULL;
     const bool texts = strcasestr(batch_script, ".md") || strcasestr(batch_script, ".txt") || strcasestr(batch_script, ".rst"); const int room = many == 1 ? 24500 : many ? (texts ? 16000 : 11000) : BATCH_HEAD + BATCH_TAIL; static char r_[16]; snprintf(r_, sizeof r_, "%d", room);
     setenv("HANDS_ROOM", r_, 1); if (has_tried) setenv("HANDS_TRIED", "1", 1); else unsetenv("HANDS_TRIED"); if (ds4_engine_has_vision(w->engine)) setenv("HANDS_SEES", "1", 1); else unsetenv("HANDS_SEES");
