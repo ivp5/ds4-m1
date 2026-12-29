@@ -241,13 +241,7 @@ static char *batch_step(agent_worker *w, const char *cmd) {
 }
 static bool batch_finished(agent_worker *w) {
     if (!batch_done) return false;
-    if (batch_unseen) {
-        ds4_tokens t = {0}; char err[200] = ""; double odds[3] = {0}, all = 0; static int id[3]; if (!id[0]) for (int i = 0; i < 3; i++) id[i] = agent_special_token_id(w->engine, (const char *const[]){"A", "B", "C"}[i]);
-        batch_looked++; ds4_tokens_copy(&t, &w->transcript); ds4_chat_append_message(w->engine, &t, "system", "Before he reads your sentence, one letter. Would a careful colleague run or read this once more before calling it done? A: no, it is plain to see. B: yes."); ds4_chat_append_assistant_prefix(w->engine, &t, DS4_THINK_NONE);
-        if (!agent_worker_sync_tokens(w, &t, &w->images, false, err, sizeof err)) { for (int i = 0; i < 3; i++) { ds4_token_score z = {0}; ds4_session_token_logprob(w->session, id[i], &z); all += odds[i] = exp((double)z.logprob); } } ds4_tokens_free(&t);
-        agent_trace(w, "plain to see: %.3f", all > 0 ? odds[0] / all : 0);
-        if (!(all > 0 && odds[0] >= .7 * all)) { batch_done = false; batch_tell(w, "system", "(Nothing has failed. The sentence was written before you could see what stands above, so he has not got it yet. Look now: is each printed line what it should be, and is everything he asked for in it and nothing else? What nothing has tried yet, run once. Then finish alone sends your sentence; else put it right, or finish with another one.)"); return false; }
-    }
+    if (batch_unseen) { batch_looked++; batch_done = false; agent_trace(w, "held back: not read yet"); batch_tell(w, "system", "(Nothing has failed. The sentence was written before you could see what stands above, so he has not got it yet. Look now: is each printed line what it should be, and is everything he asked for in it and nothing else? What nothing has tried yet, run once. Then finish alone sends your sentence; else put it right, or finish with another one.)"); return false; }
     const bool c = isatty(STDOUT_FILENO) != 0; agent_token_renderer r = {.engine = w->engine, .chatlog = &w->chatlog, .worker = w, .format_markdown = c, .use_color = c, .last_output_newline = true};
     renderer_process(&r, "\n", 1, false); renderer_process(&r, batch_said, strlen(batch_said), true); renderer_finish(&r); chatlog_finish_line(&w->chatlog); agent_trace_text(w, "assistant", batch_said, strlen(batch_said)); return true;
 }

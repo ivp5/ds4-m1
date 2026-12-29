@@ -381,6 +381,15 @@ static void splice(const char *file, int a, int b, const char *s, int n, const c
     load(&two, file); seen(&two, file); printf("%s: %s\n", file, what);
     if (n && b >= a && b - a < 40) for (int l = a; l <= b; l += b > a ? b - a : 1) if (lost(l, s, n)) { printf("  gone with it, line %d: %.*s", l, now.at[l + 1] - now.at[l], now.b + now.at[l]); if (strange(l, s, n, b - a + 1)) { snprintf(say_, sizeof say_, "%.*s", width(&now, l), now.b + now.at[l]); owe(his, file, say_); } }
 }
+
+static int stands(const char *o, int *on, int *at) { int k = 0; for (int cut = 0; cut < 2 && !k; cut++) { if (cut) --*on; for (const char *p = now.b; *on > 0 && k < 2 && (p = memmem(p, (size_t)(now.b + now.n - p), o, (size_t)*on)); p++) if (!cut || p + *on == now.b + now.n) { k++; *at = (int)(p - now.b); } } if (!k) ++*on; return k; }
+
+enum { FOLD = 1 << 22 }; static char fold_a[FOLD + 1], fold_b[FOLD + 1]; static int fold_at[FOLD + 1];
+static int fold(const char *s, int n, char *to, int *at) {
+    int k = 0; for (int i = 0; i < n;) { const unsigned char *u = (const unsigned char *)s + i; const int l = i + 2 < n && u[0] == 0xe2 && ((u[1] == 0x80 && ((u[2] >= 0x80 && u[2] <= 0x8d) || u[2] == 0xaf)) || (u[1] == 0x81 && (u[2] == 0x9f || u[2] == 0xa0))) ? 3 : i + 2 < n && ((u[0] == 0xe3 && u[1] == 0x80 && u[2] == 0x80) || (u[0] == 0xef && u[1] == 0xbb && u[2] == 0xbf)) ? 3 : i + 1 < n && u[0] == 0xc2 && (u[1] == 0xa0 || u[1] == 0xad) ? 2 : 1;
+        const bool none = (l == 3 && ((u[1] == 0x80 && u[2] >= 0x8b && u[2] <= 0x8d && u[0] == 0xe2) || (u[0] == 0xe2 && u[1] == 0x81 && u[2] == 0xa0) || u[0] == 0xef)) || (l == 2 && u[1] == 0xad) || (l == 1 && *u == '\r' && i + 1 < n && u[1] == '\n');
+        if (!none) { if (at) at[k] = i; to[k++] = l == 1 ? s[i] : ' '; } i += l; }
+    if (at) at[k] = n; to[k] = 0; return k; }
 static bool numbers(const char *s, int *a, int *b) { char *e; if (!isdigit((unsigned char)*s)) return false; *a = *b = (int)strtol(s, &e, 10); if (*e == '-' || *e == ',' || *e == ':') *b = (int)strtol(e + 1, &e, 10); return !*e && *b >= *a; }
 static bool away(const char *f) { struct stat s; return !lstat(f, &s) && (s.st_flags & SF_DATALESS); }
 static bool skipped(const char *n) { if (in(SKIP, n)) return true; return n[0] == '.' && strncmp(n, ".env.", 5) && strcmp(n, ".github") && strcmp(n, ".gitignore") && strncmp(n, ".eslintrc", 9) && strncmp(n, ".prettierrc", 11) && strcmp(n, ".editorconfig") && strcmp(n, ".dockerignore"); }
@@ -793,11 +802,28 @@ int main(int argc, char **argv) {
             const bool marked = !strncmp(body.b, "<<<<<<<", 7) || strstr(body.b, "\n<<<<<<<"); int block = 0; const char *at_ = body.b;
             while (at_) {
                 const char *o, *m, *nw, *z; if (marked) { at_ = strncmp(at_, "<<<<<<<", 7) ? strstr(at_, "\n<<<<<<<") : at_; if (!at_) break; o = strchr(at_ + (*at_ == '\n'), '\n'); if (!o) break; o++; } else o = at_;
-                m = !strncmp(o, "=======\n", 8) ? o : strstr(o, "\n======="); while (m && m != o && m[8] && m[8] != '\n') m = strstr(m + 1, "\n=======");
-                if (!m) { if (marked || memmem(now.b, (size_t)now.n, body.b, (size_t)(body.n > 1 ? body.n - 1 : body.n))) die("%s: these lines stand in the file already, and nothing follows them: behind the old lines a line ======= and the new lines are missing. Nothing was changed", f); break; }
-                if (m == o) die("%s: there are no old lines in front of =======. Nothing was changed; insert puts new lines behind a line by its number", f); nw = m[8] ? m + 9 : m + 8; z = marked ? (!strncmp(nw, ">>>>>>>", 7) ? nw : strstr(nw, "\n>>>>>>>")) : NULL; int on = (int)(m + 1 - o), nn = (int)((z ? z + (*z == '\n') : body.b + body.n) - nw); block++;
-                int many_ = 0, p_ = -1; for (int cut_ = 0; cut_ < 2 && !many_; cut_++, on--) for (const char *p = now.b; on > 0 && (p = memmem(p, (size_t)(now.b + now.n - p), o, (size_t)on)); p++) { if (cut_ && p + on != now.b + now.n) continue; many_++; p_ = (int)(p - now.b); if (many_ > 1) break; } if (many_) on++;
-                if (many_) { while (p_ + on > now.n) on--; }
+                z = marked ? (!strncmp(o, ">>>>>>>", 7) ? o : strstr(o, "\n>>>>>>>")) : NULL; const char *end_ = z ? z + (*z == '\n') : body.b + body.n; int many_ = 0, p_ = -1, on = 0; bool lead_ = false, stray_ = false; m = NULL;
+
+                #define BAR(e) (!strncmp(e, "=======", 7) && ((e) + 7 >= end_ || (e)[7] == '\n'))
+                for (const char *e = o; e && e < end_; e = memchr(e, '\n', (size_t)(end_ - e)), e += e != NULL) if (BAR(e)) { if (e == o) { lead_ = true; continue; } int w_ = (int)(e - o), a_ = -1; const int k_ = stands(o, &w_, &a_); if (!m || k_) { m = e; many_ = k_; on = w_; p_ = a_; } }
+                if (!m && !lead_) { if (marked || memmem(now.b, (size_t)now.n, body.b, (size_t)(body.n > 1 ? body.n - 1 : body.n))) die("%s: these lines stand in the file already, and nothing follows them: behind the old lines a line ======= and the new lines are missing. Nothing was changed", f); break; }
+                if (!m) die("%s: there are no old lines in front of =======. Nothing was changed; insert puts new lines behind a line by its number", f);
+                nw = m + 7 < end_ ? m + 8 : end_; int nn = (int)(end_ - nw); block++;
+                if (nn && BAR(nw) && !memmem(nw + 7, (size_t)(nn > 7 ? nn - 7 : 0), "\n=======\n", 9)) { const int k_ = nn > 8 ? 8 : nn; nw += k_; nn -= k_; stray_ = true; }
+                if (nn > 8 && !strncmp(nw + nn - 8, "=======\n", 8) && nw[nn - 9] == '\n' && !(on > 8 && !strncmp(m - 8, "=======\n", 8))) { int w_ = 0; while (nn - 10 - w_ >= 0 && nw[nn - 10 - w_] != '\n') w_++; if (!w_ || w_ > 7) { nn -= 8; stray_ = true; } }
+                static char odd_[1 << 20]; bool eye_ = false;
+                if (!many_ && now.n <= FOLD && nn < (int)sizeof odd_ / 2) {
+                    const int na = fold(now.b, now.n, fold_a, fold_at); for (const char *e = m; e && !eye_; e = NULL) { const int nb = fold(o, (int)(e - o), fold_b, NULL); char *q = nb > 0 ? memmem(fold_a, (size_t)na, fold_b, (size_t)nb) : NULL; if (!q || memmem(q + 1, (size_t)(fold_a + na - q - 1), fold_b, (size_t)nb)) break;
+                        p_ = fold_at[q - fold_a]; on = fold_at[q - fold_a + nb] - p_; many_ = 1; eye_ = true; }
+                    if (eye_) { const bool cr_ = memmem(now.b + p_, (size_t)on, "\r\n", 2) != NULL; int k_ = 0, l_ = 1; while (l_ < now.lines && now.at[l_ + 1] <= p_) l_++;
+                        for (const char *s = nw; s < nw + nn;) { const char *t = memchr(s, '\n', (size_t)(nw + nn - s)); const int w_ = (int)((t ? t + 1 : nw + nn) - s), kb = w_ < 65536 ? fold(s, w_, fold_b, NULL) : 0; bool kept_ = false;
+                            for (int i = l_; kb > 1 && !kept_ && i <= now.lines && now.at[i] < p_ + on; i++) { const int wi = now.at[i + 1] - now.at[i]; if (wi < 65536 && fold(now.b + now.at[i], wi, fold_a, NULL) == kb && !memcmp(fold_a, fold_b, (size_t)kb) && k_ + wi < (int)sizeof odd_) { memcpy(odd_ + k_, now.b + now.at[i], (size_t)wi); k_ += wi; kept_ = true; } }
+                            if (!kept_) { if (k_ + w_ + 1 >= (int)sizeof odd_) die("%s: more than a megabyte in one edit", f); memcpy(odd_ + k_, s, (size_t)w_); k_ += w_; if (cr_ && t && (w_ < 2 || t[-1] != '\r')) { odd_[k_ - 1] = '\r'; odd_[k_++] = '\n'; } } s += w_; }
+                        nw = odd_; nn = k_;
+                        for (int i = l_; i <= now.lines && now.at[i] < p_ + on; i++) { const char *s = now.b + now.at[i]; const int wi = width(&now, i); bool say_ = false; for (int j = 0; j + 1 < wi && !say_; j++) say_ = (unsigned char)s[j] == 0xc2 ? (unsigned char)s[j + 1] == 0xa0 || (unsigned char)s[j + 1] == 0xad : j + 2 < wi && fold(s + j, 3, fold_b, NULL) < 2 && (s[j] & 128);
+                            if (!say_) continue; printf("%s: line %d is not what it looks like: ", f, i); for (int j = 0; j < wi;) { const unsigned char *u = (const unsigned char *)s + j; const int l3 = (*u == 0xe2 || *u == 0xe3 || *u == 0xef) && j + 2 < wi && fold(s + j, 3, fold_b, NULL) < 2; if (*u == 0xc2 && j + 1 < wi && (u[1] == 0xa0 || u[1] == 0xad)) { printf("[U+%04X]", u[1]); j += 2; } else if (l3) { printf("[U+%04X]", (*u & 15) << 12 | (u[1] & 63) << 6 | (u[2] & 63)); j += 3; } else { putchar(*u); j++; } }
+                            printf("\n(The edit is made. Lines you kept have kept these marks, your new lines hold plain spaces.)\n"); break; } } }
+                if (stray_) printf("%s: a line ======= too many was left out\n", f);
                 if (!many_) { printf("%s: the old lines%s do not stand there like this%s. This is the file:\n", f, block > 1 ? " of this block" : "", block > 1 ? "; the blocks before it are in it" : ", nothing is changed"); show(&now, 1, now.lines < 400 ? now.lines : 400); seen(&now, f); fflush(stdout); die("give the old lines word for word as they stand"); }
                 if (many_ > 1) {
                     printf("%s: the old lines%s stand there more than once%s:\n", f, block > 1 ? " of this block" : "", block > 1 ? "; the blocks before it are in the file" : "; nothing was changed"); int l_ = 1, told_ = 0;
@@ -968,13 +994,18 @@ if (!hits) die("replace: %s stands as a whole word in none of these files", was)
             if (*f_ ? when != his || !load(&now, f_) || memmem(now.b, (size_t)now.n, u, strlen(u)) || (u > t_ && getenv("HANDS_TRIED") && !prose(f_, &now)) : when != run) continue; if (*f_) printf("%s: this line has gone with an edit and is in the file no more, put it back where it is his: %s\n", f_, t_); else printf("%s.\n", t_); waits = true; }
         if (z) { fclose(z); unlink(path); }
 
-        snprintf(path, sizeof path, "%s/log", state ? state : "."); static char done[4096][256]; int nd = 0; bool bad = false; static char say[6000], was[6000]; const char *since = getenv("HANDS_SINCE") ? getenv("HANDS_SINCE") : getenv("HANDS_FROM"); const long from = since ? atol(since) : 0;
+        snprintf(path, sizeof path, "%s/log", state ? state : "."); static char done[4096][256]; int nd = 0; bool bad = false; static char say[1 << 16], was[1 << 16]; const char *since = getenv("HANDS_SINCE") ? getenv("HANDS_SINCE") : getenv("HANDS_FROM"); const long from = since ? atol(since) : 0;
         FILE *f = fopen(path, "r"); if (f) { fseek(f, from, SEEK_SET); while (fgets(line, sizeof line, f)) if (line[0] == '@') { char *p = line + 2; strtol(p, &p, 10); strtol(p, &p, 10); while (*p == ' ') p++; p[strcspn(p, "\n")] = 0; bool twice = false; for (int i = 0; i < nd; i++) twice = twice || !strcmp(done[i], p); if (!twice && nd < 4096 && strlen(p) < 256) strcpy(done[nd++], p); } fclose(f); }
         for (int i = 0; i < nd; i++) {
             if (access(done[i], F_OK) || holds(done[i], done[i], say, sizeof say)) continue;
-            versions(done[i], 0); static char cur[6000]; char copy[4200]; snprintf(copy, sizeof copy, "%s/before%s", state, tail_of(done[i])); const char *from_ = state && *root && !access(of_(done[i], 's'), F_OK) ? of_(done[i], 's') : nruns ? kept(done[i], runs[nruns - 1]) : NULL;
-            if (from_ && !copyfile(from_, copy, NULL, COPYFILE_DATA) && !holds(done[i], copy, was, sizeof was) && !copyfile(done[i], copy, NULL, COPYFILE_DATA) && !holds(done[i], copy, cur, sizeof cur)) { char *x = was, *y = cur; do { while (isdigit((unsigned char)*x)) x++; while (isdigit((unsigned char)*y)) y++; } while (*x && *x == *y && (x++, y++, true)); if (*x == *y) continue; }
-            printf("%s does not hold together:\n%s\n", done[i], say); bad = true;
+            versions(done[i], 0); static char cur[1 << 16]; char copy[4200]; snprintf(copy, sizeof copy, "%s/before%s", state, tail_of(done[i])); const char *from_ = state && *root && !access(of_(done[i], 's'), F_OK) ? of_(done[i], 's') : nruns ? kept(done[i], runs[nruns - 1]) : NULL;
+            was[0] = 0; if (from_ && !copyfile(from_, copy, NULL, COPYFILE_DATA)) holds(done[i], copy, was, sizeof was);
+            if (copyfile(done[i], copy, NULL, COPYFILE_DATA) || holds(done[i], copy, cur, sizeof cur)) strcpy(cur, say);
+
+            bool new_ = false; const char *t_ = tail_of(done[i]); const bool js_ = strchr(t_, 'j') || strchr(t_, 't'); for (char *y = cur, *s = say; *y; ) { const int ly = (int)strcspn(y, "\n"), ls = (int)strcspn(s, "\n"); bool old_ = !ly; static const char *const NODE[] = {"require", "module", "exports", "process", "Buffer", "global", "__dirname", "__filename", "setImmediate", "clearImmediate", NULL};
+                if (js_) for (int k = 0; NODE[k] && !old_; k++) { char w_[64]; const int n_ = snprintf(w_, sizeof w_, " - %s is not defined", NODE[k]); old_ = memmem(y, (size_t)ly, w_, (size_t)n_) != NULL; }
+                for (char *x = was; *x && !old_; ) { const int lx = (int)strcspn(x, "\n"); int a_ = 0, b_ = 0; while (true) { while (a_ < lx && isdigit((unsigned char)x[a_])) a_++; while (b_ < ly && isdigit((unsigned char)y[b_])) b_++; if (a_ >= lx || b_ >= ly || x[a_] != y[b_]) break; a_++; b_++; } old_ = a_ >= lx && b_ >= ly; x += lx + (x[lx] == '\n'); }
+                if (!old_) { if (!new_) printf("%s does not hold together:\n", done[i]); printf("%.*s\n", ls ? ls : ly, ls ? s : y); new_ = bad = true; } y += ly + (y[ly] == '\n'); s += ls + (s[ls] == '\n'); }
         }
         if (bad) printf("(finish is not taken: mend this first.)\n"); else if (waits) printf("(finish waits for that; then finish alone repeats your sentence.)\n"); if (bad || waits) { fflush(stdout); return 1; }
         snprintf(path, sizeof path, "%s/said", state ? state : "."); f = fopen(path, "w"); if (f) { fwrite(out, 1, (size_t)outn, f); fclose(f); } return 0;
