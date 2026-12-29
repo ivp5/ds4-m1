@@ -10264,6 +10264,8 @@ struct server_slot {
     bool decode_speculative;
     int decode_accepted[2];
     int decode_accepted_count;
+    bool decode_is_round;
+    ds4_round decode_round;
     int decode_rc;
     char decode_err[160];
 };
@@ -10395,6 +10397,7 @@ struct server {
     int slot_count;
     int ctx_size;
     bool batched_mode;
+    bool prefill_turn;
     pthread_t *slot_threads;
     pthread_t decode_thread;
     int default_tokens;
@@ -12631,7 +12634,7 @@ static bool server_prefill_enter(server *s, server_slot *slot) {
     slot->prefill_waiting = true;
     pthread_cond_broadcast(&s->model_cv);
     while (!g_stop_requested && !slot_job_cancelled(slot) &&
-           (s->model_busy || s->decode_pending > 0 ||
+           (s->model_busy || (s->decode_pending > 0 && !s->prefill_turn) ||
             server_next_prefill_slot_locked(s) != slot->id)) {
         pthread_cond_wait(&s->model_cv, &s->model_mu);
     }
@@ -12643,6 +12646,7 @@ static bool server_prefill_enter(server *s, server_slot *slot) {
     }
     slot->prefill_waiting = false;
     s->last_prefill_slot = slot->id;
+    s->prefill_turn = false;
     s->model_busy = true;
     pthread_mutex_unlock(&s->model_mu);
     pthread_mutex_lock(&s->inference_mu);
@@ -12664,7 +12668,7 @@ static int server_prefill_quantum_for(const server *s,
     int quantum = generation_active ? s->mixed_prefill_quantum :
         s->idle_prefill_quantum > 2048 ? s->idle_prefill_quantum : 2048;
     if (generation_active && quantum < 1024 && s->engine &&
-        ds4_engine_is_glm53(s->engine)) {
+        (ds4_engine_is_glm53(s->engine) || ds4_engine_is_deepseek41(s->engine))) {
         quantum = 1024;
     }
     return quantum;
@@ -12703,7 +12707,7 @@ static int server_session_sync(server *s, server_slot *slot,
            (!called || done < prompt->len)) {
         int quantum = server_prefill_quantum(s);
         int target = done + quantum;
-        if (target > prompt->len || target < done) target = prompt->len;
+        if (target > prompt->len - quantum / 2 || target < done) target = prompt->len;
         if (target <= 0) target = prompt->len;
 
         ds4_tokens prefix = *prompt;
@@ -12851,7 +12855,7 @@ static int server_session_sync_multimodal(server *s, server_slot *slot,
            (!called || done < prompt->len)) {
         int quantum = server_prefill_quantum(s);
         int target = done + quantum;
-        if (target > prompt->len || target < done) target = prompt->len;
+        if (target > prompt->len - quantum / 2 || target < done) target = prompt->len;
         if (target <= 0) target = prompt->len;
         for (size_t i = 0; i < image_count; i++) {
             uint64_t end = (uint64_t)images[i].token_start +
@@ -13539,6 +13543,7 @@ static int server_eval_tokens(server *s, server_slot *slot, int token,
         return 1;
     }
     slot->decode_token = token;
+    slot->decode_is_round = false;
     slot->decode_speculative = speculative;
     slot->decode_accepted_count = 0;
     slot->decode_rc = 1;
@@ -13584,6 +13589,41 @@ static int server_eval_token(server *s, server_slot *slot, int token,
     return server_eval_tokens(s, slot, token, false, accepted, &count, err, errlen);
 }
 
+static int server_eval_round(server *s, server_slot *slot, ds4_round *r,
+                             char *err, size_t errlen) {
+    pthread_mutex_lock(&s->model_mu);
+    if (g_stop_requested || slot_job_cancelled(slot)) {
+        pthread_mutex_unlock(&s->model_mu);
+        if (err && errlen) snprintf(err, errlen, "%s", g_stop_requested ? "shutdown requested" : "client disconnected");
+        return DS4_SESSION_SYNC_INTERRUPTED;
+    }
+    slot->decode_round = *r;
+    slot->decode_is_round = true;
+    slot->decode_speculative = false;
+    slot->decode_rc = 1;
+    slot->decode_err[0] = '\0';
+    slot->decode_done = false;
+    slot->decode_pending = true;
+    s->decode_pending++;
+    pthread_cond_broadcast(&s->model_cv);
+    while (!slot->decode_done) {
+        const bool client_cancelled = slot_job_cancelled(slot);
+        if ((client_cancelled || g_stop_requested) && server_cancel_pending_decode_locked(s, slot)) {
+            if (!client_cancelled) snprintf(slot->decode_err, sizeof(slot->decode_err), "shutdown requested");
+            break;
+        }
+        pthread_cond_wait(&s->model_cv, &s->model_mu);
+    }
+    int rc = slot->decode_rc;
+    if (g_stop_requested && rc == 0) rc = DS4_SESSION_SYNC_INTERRUPTED;
+    if (rc != 0 && err && errlen)
+        snprintf(err, errlen, "%s", g_stop_requested ? "shutdown requested" : slot->decode_err[0] ? slot->decode_err : "decode interrupted");
+    slot->decode_done = false;
+    r->got = slot->decode_round.got;
+    pthread_mutex_unlock(&s->model_mu);
+    return rc;
+}
+
 static long server_decode_coalesce_us(void) {
     long us = 2000;
     const char *env = getenv("DS4_SERVER_DECODE_COALESCE_US");
@@ -13608,6 +13648,7 @@ static void *decode_worker_main(void *arg) {
     server_slot **members = xmalloc((size_t)s->slot_count * sizeof(*members));
     int (*accepted)[2] = xmalloc((size_t)s->slot_count * sizeof(*accepted));
     int *n_accepted = xmalloc((size_t)s->slot_count * sizeof(*n_accepted));
+    ds4_round *rounds = xmalloc((size_t)s->slot_count * sizeof(*rounds));
     const long coalesce_us = server_decode_coalesce_us();
     const bool log_batches = getenv("DS4_SERVER_BATCH_LOG") != NULL;
 
@@ -13633,17 +13674,17 @@ static void *decode_worker_main(void *arg) {
             }
         }
 
-        while (s->model_busy) {
+        while (s->model_busy || (s->prefill_turn && !s->model_stopping && server_next_prefill_slot_locked(s) >= 0)) {
             pthread_cond_wait(&s->model_cv, &s->model_mu);
         }
         if (s->model_stopping && s->decode_pending == 0) break;
 
-        int count = 0, plain_count = 0;
+        int count = 0, plain_count = 0, round_count = 0;
         /* Keep sampled/exact requests out of the greedy speculative group. */
         for (int speculative = 0; speculative <= 1; speculative++) {
             for (int i = 0; i < s->slot_count; i++) {
                 server_slot *slot = &s->slots[i];
-                if (!slot->decode_pending || slot->decode_speculative != (bool)speculative) continue;
+                if (!slot->decode_pending || slot->decode_is_round || slot->decode_speculative != (bool)speculative) continue;
                 slot->decode_pending = false;
                 slot->decode_in_flight = true;
                 s->decode_pending--;
@@ -13654,7 +13695,16 @@ static void *decode_worker_main(void *arg) {
             }
             if (!speculative) plain_count = count;
         }
-        if (count == 0) continue;
+        for (int i = 0; i < s->slot_count; i++) {
+            server_slot *slot = &s->slots[i];
+            if (!slot->decode_pending || !slot->decode_is_round) continue;
+            slot->decode_pending = false;
+            slot->decode_in_flight = true;
+            s->decode_pending--;
+            members[count + round_count] = slot;
+            rounds[round_count++] = slot->decode_round;
+        }
+        if (count + round_count == 0) continue;
         s->model_busy = true;
         pthread_mutex_unlock(&s->model_mu);
 
@@ -13672,16 +13722,19 @@ static void *decode_worker_main(void *arg) {
                     accepted + plain_count, n_accepted + plain_count, batch_err, sizeof(batch_err));
         if (rc != 0)
             for (int i = 0; i < count; i++) ds4_session_invalidate(items[i].session);
+        char round_err[160] = {0};
+        if (round_count) ds4_sessions_eval_rounds(rounds, round_count, round_err, sizeof(round_err));
         pthread_mutex_unlock(&s->inference_mu);
         if (log_batches) {
             server_log(DS4_LOG_DEFAULT,
                        "ds4-server: decode batch count=%d elapsed=%.3f ms status=%s",
-                       count, (now_sec() - batch_t0) * 1000.0,
+                       count + round_count, (now_sec() - batch_t0) * 1000.0,
                        rc == 0 ? "ok" : "error");
         }
 
         pthread_mutex_lock(&s->model_mu);
         s->model_busy = false;
+        s->prefill_turn = true;
         for (int i = 0; i < count; i++) {
             server_slot *slot = members[i];
             slot->decode_in_flight = false;
@@ -13696,9 +13749,18 @@ static void *decode_worker_main(void *arg) {
             }
             slot->decode_done = true;
         }
+        for (int i = 0; i < round_count; i++) {
+            server_slot *slot = members[count + i];
+            slot->decode_in_flight = false;
+            slot->decode_round = rounds[i];
+            slot->decode_rc = rounds[i].got < 0;
+            if (slot->decode_rc) snprintf(slot->decode_err, sizeof(slot->decode_err), "%s", round_err[0] ? round_err : "batched decode failed");
+            slot->decode_done = true;
+        }
         pthread_cond_broadcast(&s->model_cv);
     }
     pthread_mutex_unlock(&s->model_mu);
+    free(rounds);
     free(members);
     free(items);
     free(accepted);
@@ -14327,6 +14389,15 @@ decode_again:
                 finish = "error";
                 break;
             }
+        } else if (s->batched_mode && !j->req.ignore_eos && ds4_engine_is_deepseek41(s->engine)) {
+            ds4_round r = {.session = slot->session, .first = token, .most = max_tokens - completion, .eos = eos_token,
+                           .temperature = temperature, .top_k = top_k, .top_p = top_p, .min_p = min_p, .rng = &rng,
+                           .out = toks, .cap = (int)(sizeof(toks) / sizeof(toks[0]))};
+            if (server_eval_round(s, slot, &r, err, sizeof(err)) != 0) {
+                finish = "error";
+                break;
+            }
+            ntok = r.got;
         } else if (s->batched_mode && s->qwen4_batch_mtp &&
                    max_tokens - completion >= 2 && !j->req.ignore_eos &&
                    (!ds4_engine_mtp_exact_sampling(s->engine) || temperature == 0.0f) &&
@@ -16381,7 +16452,7 @@ int main(int argc, char **argv) {
                    server_prefill_quantum_for(&s, false),
                    server_prefill_quantum_for(&s, true),
                    server_decode_coalesce_us());
-        if (ds4_engine_mtp_draft_tokens(engine) > 1 && !s.qwen4_batch_mtp) {
+        if (ds4_engine_mtp_draft_tokens(engine) > 1 && !s.qwen4_batch_mtp && !ds4_engine_is_deepseek41(engine)) {
             server_log(DS4_LOG_DEFAULT,
                        "ds4-server: MTP speculative decoding is disabled while native session batching is active");
         }

@@ -1800,7 +1800,6 @@ static void agent_wake_locked(agent_worker *w) {
  * to the terminal, which keeps linenoise redraws serialized in one place. */
 static void agent_publish(agent_worker *w, const char *s, size_t n) {
     if (!n) return;
-    if (batch_hide) { batch_hid(s, n); return; }
     pthread_mutex_lock(&w->mu);
     if (w->out_len + n + 1 > w->out_cap) {
         size_t cap = w->out_cap ? w->out_cap * 2 : 4096;
@@ -11517,7 +11516,6 @@ static int worker_run_turn(agent_worker *w, const char *user_text) {
     const ds4_think_mode think_his = think_mode;
     const float temp_his = cfg->gen.sampling.temperature, min_p_his = cfg->gen.sampling.min_p;
     bool batch_quick = batch_on && ds4_think_mode_enabled(think_mode), batch_again = false;
-    shy_run = 0; batch_hide = false;
     for (int tool_round = 0; ; tool_round++) {
         if (batch_on) think_mode = batch_quick ? DS4_THINK_NONE : think_his;
         if (!resume_assistant && agent_worker_should_compact(w, longest_tool)) {
@@ -11643,7 +11641,6 @@ static int worker_run_turn(agent_worker *w, const char *user_text) {
         int compaction_lookahead = 0;
         bool rescued_call = false;
         batch_state = batch_held_n = sent_n = 0;
-        if (batch_quick) shy_begins(w);
         double t0 = now_sec();
         pthread_mutex_lock(&w->mu);
         w->status.state = AGENT_WORKER_GENERATING;
@@ -11762,7 +11759,6 @@ static int worker_run_turn(agent_worker *w, const char *user_text) {
                     restart_sampling = true;
                     break;
                 }
-                if (batch_quick && batch_state == 2 && shy_meets(text, text_len)) { free(text); batch_again = stop_block = true; break; }
                 if (cfg->edit_upto &&
                     agent_edit_upto_forcer_should_replace(&upto_forcer,
                                                            &dsml,
@@ -11907,10 +11903,8 @@ static int worker_run_turn(agent_worker *w, const char *user_text) {
         }
 
         if (batch_on) cfg->gen.sampling.temperature = temp_his, cfg->gen.sampling.min_p = min_p_his;
-        if (batch_quick && got_tool && tool_round && shy_same()) batch_again = true;
-        shy_ends(w, batch_again);
         if (batch_again) {
-            agent_trace(w, "thrown away after %d tokens", generated); inside("THROWN AWAY", "%d tokens written without a thought in front; it thinks first now. %s\n%s", generated, generated ? "The script wanted to change something, to end the work, or was the one before once more:" : "It began with words and not with a script.", generated ? shy_all : "");
+            agent_trace(w, "thrown away after %d tokens", generated); inside("IT THINKS FIRST", "It began with words and not with a script.");
             batch_again = batch_quick = false;
             w->transcript.len = assistant_start;
             agent_dsml_parser_free(&dsml);
@@ -12116,7 +12110,7 @@ static int worker_run_turn(agent_worker *w, const char *user_text) {
             goto observation_error;
         agent_tool_observation_free(&observation);
         agent_dsml_parser_free(&dsml);
-        batch_quick = batch_on && ds4_think_mode_enabled(think_his) && (batch_quick ? ++shy_run : (shy_run = 0)) < 1 && shy_may();
+        batch_quick = false;
         if (batch_on && got_tool && batch_finished(w)) {
             agent_set_status(w, AGENT_WORKER_IDLE);
             return 0;

@@ -15,7 +15,7 @@
 #include <time.h>
 #include <unistd.h>
 
-typedef struct { int owner, depth; } one_mutex;
+typedef struct { int owner, depth, first; } one_mutex;
 typedef struct { int first; } one_cond;
 typedef int one_task;
 

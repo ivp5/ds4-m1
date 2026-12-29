@@ -167,7 +167,7 @@ static uint64_t reads, read_bytes, asked, asked_here;
 
 enum { TILE = 256, RING = 256, LONGEST = 1 << 20 };
 static place streams[2], next_x, normed, half, mixes, split_attn, split_ffn, split_first, scratch_a, scratch_b, scratch_c, half_low, draft_sees, tails_b,
-    query, query_low, kv, heads, partial, low, block, scores, odds, picked, picked_weight, chosen, index_query, index_radius_of, index_scores, index_key, pooled, turn_table,
+    query, query_low, kv, heads, partial, low, block, scores, odds, picked, picked_weight, chosen, index_query, index_radius_of, index_scores, index_key, pooled, pool_rows, turn_table,
     planes_a, planes_b, middle, tails, ngram_in, out_odds,
     router8[LAYERS], ngram8[NGRAMS];
 static place d_state, d_flat, d_three, d_quarter, d_split_a, d_split_b, d_streams[2], d_bias, d_mid[3], d_order, d_odds, d_short, d_gate_bank[3], d_up_bank[3], d_down_bank[3];
@@ -193,7 +193,7 @@ typedef struct {
     int bare[BARE], bare_before[BARE], bare_last[HEADS_B], bare_n;
     int odds_at, odds_n, last_row, oldest;
     struct { int at; uint64_t age; union { uint16_t kv[MARK_KV][WINDOW][KEYVALUE]; uint32_t span[20][WINDOW][KEYVALUE]; }; float pool[6][KEYVALUE]; } mark[MARKS]; uint64_t mark_age; int interior;
-    int first_cut, next_sure; draw_rule extra_rule; float odds_kept[WORDS];
+    int first_cut, next_sure; draw_rule extra_rule; int short_to; float odds_kept[ROWS][WORDS];
     ds4_session_progress_fn tell_read; void *tell_read_to; bool (*stop_asked)(void *); void *stop_from; void (*tell_shown)(void *, const char *, int, int); void *tell_shown_to;
 } talk;
 static talk first_talk, *talk_of[TALKS] = {&first_talk}, *now_talk = &first_talk;
@@ -256,6 +256,17 @@ static talk first_talk, *talk_of[TALKS] = {&first_talk}, *now_talk = &first_talk
 #define stop_from now_talk->stop_from
 #define tell_shown now_talk->tell_shown
 #define tell_shown_to now_talk->tell_shown_to
+
+static struct { talk *t; int at, k, row; } whose[ROWS]; static int whose_n;
+static talk *row_talk[ROWS]; static int row_at[ROWS], row_whose[ROWS];
+#define EACH for (int j_ = 0; j_ < whose_n; j_++) if ((now_talk = whose[j_].t) != NULL)
+#define ITS_AT whose[j_].at
+#define ITS_K whose[j_].k
+#define ITS_ROW ((uint64_t)whose[j_].row)
+static void rows_of(int at, int k) {
+    const int row = whose_n ? whose[whose_n - 1].row + whose[whose_n - 1].k : 0; for (int r = 0; r < k; r++) row_talk[row + r] = now_talk, row_at[row + r] = at + r, row_whose[row + r] = whose_n;
+    whose[whose_n].t = now_talk; whose[whose_n].at = at; whose[whose_n].k = k; whose[whose_n++].row = row;
+}
 
 static int picture_of(int p) { for (int i = 0; i < pictures; i++) if (p >= picture[i].at && p < picture[i].at + picture[i].n) return i; return -1; }
 static int until_border(int p, int k) { for (int i = 0; i < pictures; i++) for (int e = 0, b = picture[i].at; e < 2; e++, b += picture[i].n) if (p < b && p + k > b) k = b - p; return k; }
@@ -850,27 +861,32 @@ static const float *speeds(int l) { return l < 2 ? speed_near : speed_far; }
 
 static bool in_halves;
 static place query16(int r) { return (place){query.b, query.at + (ROWS * 4ull + (uint64_t)r * 2) * HEADS * HEAD}; }
-static void looking_back(int l, int at, int k) {
-    const int o = l < 2 ? -1 : l < 8 ? 0 : l < 14 ? 1 : l < 20 ? 2 : 3; const bool owner = l == 2 || l == 8 || l == 14 || l == 20, asks = owner || (l > 20 && l % 4 == 0);
-    const uint32_t last = (uint32_t)(at + k), wide = (uint32_t)window_now, seen = last < wide + (uint32_t)k - 1 ? last : wide + (uint32_t)k - 1;
+static void append_ring(place src, int offset, place dst, uint64_t base, int first, int n, bool parallel);
+static void looking_back(int l, int k) {
+    const int o = l < 2 ? -1 : l < 8 ? 0 : l < 14 ? 1 : l < 20 ? 2 : 3; const bool owner = l == 2 || l == 8 || l == 14 || l == 20, asks = owner || (l > 20 && l % 4 == 0); talk *const was = now_talk;
     if (o < 0) {
-        const uint32_t a[28] = {(uint32_t)k, HEADS, seen, RING, last - seen & (RING - 1), 0, 0, (uint32_t)at, wide, 1, 1, k == 2 ? 8 : k == 3 ? 5 : 4, HEADS * HEAD * 4, 0, 2048, 0, 2048, 0, 1024, 0, 0, 0, HEADS * HEAD * 4, 0, 2048, 0, bits_of(.04419417382415922f), 0};
-        K(BACK_ALL); C(0, a, 112); B(1, query, 0); B(2, window_kv[l], 0); B(3, chosen, 0); B(4, chosen, 0); B(5, partial, 0); B(6, kv, 0); T(27392); G(4, (uint64_t)k, a[11], 32, 8, 1);
-        K(BACK_ALL_SUM); C(0, a, 112); B(1, partial, 0); B(2, sinks[l], 0); B(3, heads, 0); E(128, 64 * (uint64_t)k, 1, 128);
-        turn(heads, 0, HEADS * HEAD * 4, HEAD, HEADS, at, k, true, speeds(l)); halves(heads, half, HEADS * HEAD / 4 * (uint32_t)k, 1);
-        return;
+        static uint32_t w[ROWS][28];
+        EACH {
+            const uint32_t n = (uint32_t)ITS_K, last = (uint32_t)ITS_AT + n, wide = (uint32_t)window_now, seen = last < wide + n - 1 ? last : wide + n - 1;
+            memcpy(w[j_], (uint32_t[28]){n, HEADS, seen, RING, last - seen & (RING - 1), 0, 0, (uint32_t)ITS_AT, wide, 1, 1, n < 3 ? 8 : n == 3 ? 5 : 4, HEADS * HEAD * 4, 0, 2048, 0, 2048, 0, 1024, 0, 0, 0, HEADS * HEAD * 4, 0, 2048, 0, bits_of(.04419417382415922f), 0}, 112);
+            beside = j_; K(BACK_ALL); C(0, w[j_], 112); B(1, query, ITS_ROW * HEADS * HEAD * 4); B(2, window_kv[l], 0); B(3, chosen, 0); B(4, chosen, 0); B(5, partial, ITS_ROW * PARTIAL); B(6, kv, 0); T(27392); G(4, n, w[j_][11], 32, 8, 1);
+        }
+        EACH { beside = j_; K(BACK_ALL_SUM); C(0, w[j_], 112); B(1, partial, ITS_ROW * PARTIAL); B(2, sinks[l], 0); B(3, heads, ITS_ROW * HEADS * HEAD * 4); E(128, 64 * (uint64_t)ITS_K, 1, 128); }
+        EACH { beside = j_; turn(heads, ITS_ROW * HEADS * HEAD * 4, HEADS * HEAD * 4, HEAD, HEADS, ITS_AT, ITS_K, true, speeds(l)); } halves(heads, half, HEADS * HEAD / 4 * (uint32_t)k, 1);
+        now_talk = was; return;
     }
-    #define ROWS_(when) for (int r = 0, p = at; r < k; r++, p = at + r) if (when)
+    #define ROWS_(when) for (int r = 0, p = 0; r < k && (now_talk = row_talk[r], p = row_at[r], true); r++) if (when)
     #define STEP beside = begun; begun = true
-    const bool one = l == 20; bool begun; uint32_t a[3] = {KEYVALUE, 1, 0}, b[3] = {INDEX, 1, 0}, c[3] = {HEAD, HEADS, 1}, n = INDEX, m = KEYVALUE;
+    const bool one = l == 20; bool begun; uint32_t a[3] = {KEYVALUE, 1, 0}, b[3] = {INDEX, 1, 0}, n = INDEX, m = KEYVALUE;
     #define R ((uint64_t)r)
-    #define TURNED ((uint64_t)((one ? p : p - 1) & 63) * 512 + 256)
+    #define TURNED ((uint64_t)((one ? p : p - 1) & 63) * 512 + 256 + (uint64_t)row_whose[r] * 32768)
     #define PLACE_ ((uint64_t)(one ? p : p >> 1))
     #define STORED ((uint32_t)(o == 3 ? p + 1 : (p + 1) >> 1))
     #define LEFT (STORED - (uint32_t)gone_n[o != 3])
     #define TAKEN (LEFT < CHOSEN ? LEFT : CHOSEN)
     if (owner) {
         #define TAKES (one || p & 1)
+        if (!one && whose_n > 1) { begun = false; EACH for (int j = 0; j < 2; j++) { append_ring(pool_rows, j * ROWS + whose[j_].row, pool_ring, POOL * (uint64_t)(j * OWNERS + o), ITS_AT, ITS_K, begun); begun = true; } }
         if (!one) { begun = false; ROWS_(TAKES) { const uint64_t from = POOL * (uint64_t)o + (uint64_t)(p - 1 & (RING - 1)) * 2048; STEP; K(POOL_TWO); C(0, a, 12); B(1, pooled, 2048 * R); B(2, pool_ring, from); B(3, pool_ring, POOL * OWNERS + from); B(4, pool_ring, from); B(5, pool_ring, from); E(KEYVALUE, 1, 1, 256); } }
         begun = false; ROWS_(TAKES) { STEP; norm((place){pooled.b, pooled.at + 2048 * R}, KEYVALUE, pool_norm[l], (place){pooled.b, pooled.at + 2048 * R}, half, false, 1, 128); }
         begun = false; ROWS_(TAKES) { matrix_args(say, KEYVALUE, INDEX, 1024, 2, 1, 1); STEP; K(MATRIX_F16_1); C(0, say, 112); B(1, index_k[l], 0); B(2, pooled, 2048 * R); B(3, index_key, 512 * R); T(128); G(INDEX, 1, 1, 32, 1, 1); }
@@ -881,20 +897,21 @@ static void looking_back(int l, int at, int k) {
     }
     if (asks) {
         begun = false; ROWS_(STORED) { const uint32_t s = STORED, v[5] = {s, INDEX_HEADS, INDEX, 1, bits_of(.015625f)}; STEP; K(s < 32 ? SCORE_FEW : SCORE); C(0, v, 20); B(1, index_query, 16384 * R); B(2, index_radius_of, 128 * R); B(3, long_index[o], 0); B(4, index_scores, 4 * (uint64_t)longest_text * R); T(s < 32 ? 528 : 12288); G(s < 32 ? s : (s + 31) / 32, 1, 1, 32, 4, 1); }
-        if (gone_n[o != 3]) { begun = false; ROWS_(STORED) { const uint32_t s = STORED; STEP; K(ONCE_OUT); C(0, &s, 4); B(1, index_scores, 4 * (uint64_t)longest_text * R); B(2, gone_list[o != 3], 0); E((uint64_t)gone_n[o != 3], 1, 1, 256); } }
+        begun = false; ROWS_(STORED && gone_n[o != 3]) { const uint32_t s = STORED; STEP; K(ONCE_OUT); C(0, &s, 4); B(1, index_scores, 4 * (uint64_t)longest_text * R); B(2, gone_list[o != 3], 0); E((uint64_t)gone_n[o != 3], 1, 1, 256); }
         begun = false; ROWS_(STORED) {
             const uint32_t s = STORED, w = 4 * s, few[20] = {s, 1, 1, 1, 4, 0, w, 0, w, 0, w, 0, s, 1, 1, 1, s, 0, 0, 0}, many[10] = {s, TAKEN, 1, 0, s, 0, TAKEN, 0, 1, 0}; uint32_t wide_ = 16; while (wide_ < s) wide_ *= 2;
             STEP; K(s < 64 ? TOP_FEW : TOP); C(0, s < 64 ? few : many, s < 64 ? 80 : 40); B(1, index_scores, 4 * (uint64_t)longest_text * R); B(2, chosen, 2048 * R); T(s < 64 ? 8 * wide_ : 16448); G(1, 1, 1, s < 64 ? wide_ : 1024, 1, 1);
         }
     }
-    uint32_t look_[ROWS][9]; ROWS_(true) { const uint32_t near = p + 1 < window_now ? (uint32_t)p + 1 : (uint32_t)window_now, taken = TAKEN; memcpy(look_[r], (uint32_t[9]){near, RING, (uint32_t)p + 1 - near & (RING - 1), taken, HEADS, 1, (near + taken + 15) / 16, (uint32_t)p & 63, bits_of(.04419417382415922f)}, 36); }
-    if(!in_halves){
-        K(BACK); C(0,look_,36u*k); B(1,query16(0),0); B(2,window_kv[l],0); B(3,long_kv[o],0); B(4,chosen,0); B(5,partial,0); T(23552); G(look_[k-1][6],2*k,1,512,1,1);
-        K(HEADS_READY); C(0,look_,36u*k); B(1,partial,0); B(2,sinks[l],0); B(3,heads,0); B(4,half,0); B(5,turn_table,256); G(HEADS,k,1,128,1,1);
-        return;
+    static uint32_t look_[ROWS][9]; ROWS_(true) { const uint32_t near = p + 1 < window_now ? (uint32_t)p + 1 : (uint32_t)window_now, taken = TAKEN; memcpy(look_[r], (uint32_t[9]){near, RING, (uint32_t)p + 1 - near & (RING - 1), taken, HEADS, 1, (near + taken + 15) / 16, (uint32_t)p & 63, bits_of(.04419417382415922f)}, 36); }
+    if (!in_halves) {
+        EACH { const uint32_t *y = look_[ITS_ROW]; beside = j_; K(BACK); C(0, y, 36u * (uint32_t)ITS_K); B(1, query16(whose[j_].row), 0); B(2, window_kv[l], 0); B(3, long_kv[o], 0); B(4, chosen, 2048 * ITS_ROW); B(5, partial, PARTIAL * ITS_ROW); T(23552); G(y[9 * (ITS_K - 1) + 6], 2 * (uint64_t)ITS_K, 1, 512, 1, 1); }
+        EACH { beside = j_; K(HEADS_READY); C(0, look_[ITS_ROW], 36u * (uint32_t)ITS_K); B(1, partial, PARTIAL * ITS_ROW); B(2, sinks[l], 0); B(3, heads, HEADS * HEAD * 4 * ITS_ROW); B(4, half, HEADS * HEAD * 2 * ITS_ROW); B(5, turn_table, 256 + 32768 * (uint64_t)j_); G(HEADS, (uint64_t)ITS_K, 1, 128, 1, 1); }
+        now_talk = was; return;
     }
     begun = false; ROWS_(true) { STEP; K(LOOK_HALVES); C(0, look_[r], 36); B(1, query16(r), 0); B(2, window_kv[l], 0); B(3, long_kv[o], 0); B(4, chosen, 2048 * R); B(5, partial, PARTIAL * R); T(32768); G(look_[r][6], 4, 1, 256, 1, 1); }
-    begun = false; ROWS_(true) { STEP; K(HEADS_HALVES); C(0, look_[r], 36); B(1, partial, PARTIAL * R); B(2, sinks[l], 0); B(3, heads, HEADS * HEAD * 4 * R); B(4, half, HEADS * HEAD * 2 * R); B(5, turn_table, (uint64_t)(p & 63) * 512 + 256); G(HEADS, 1, 1, 128, 1, 1); }
+    begun = false; ROWS_(true) { STEP; K(HEADS_HALVES); C(0, look_[r], 36); B(1, partial, PARTIAL * R); B(2, sinks[l], 0); B(3, heads, HEADS * HEAD * 4 * R); B(4, half, HEADS * HEAD * 2 * R); B(5, turn_table, (uint64_t)(p & 63) * 512 + 256 + (uint64_t)row_whose[r] * 32768); G(HEADS, 1, 1, 128, 1, 1); }
+    now_talk = was;
     #undef R
 }
 
@@ -915,21 +932,22 @@ static void spread(int k, place from, place split, place to) {
     K(SPREAD); C(0, a, sizeof a); B(1, block, 0); B(2, from, 0); B(3, split, 16); B(4, split, 32); B(5, block, 0); B(6, to, 0); G(5 * (uint64_t)k, 1, 1, 256, 1, 1);
 }
 
-static void ngrams_in(int at, int k); static void ngram_opened(int g, int row, int k);
-static void pass(int at, int k, uint32_t ticket) {
+static void ngrams_in(void); static void ngram_opened(int g, int row, int k);
+static void pass(int k, uint32_t ticket) {
     static const struct { int first, two, turn_b, a, b, route, down, up_x, down_x, ngram, f16; uint32_t first_g[6], qk[6], gu[6], qb[6], oa[5], ob[4], ro[4], dn[5], f16_r; } by[7] = {
         [2] = {K2_FIRST, K2_TWO, K2_QUERY, K2_OUT_A, K2_OUT_B, K2_ROUTE, K2_DOWN, FIR_UP_2, FIR_DOWN_2, K2_NGRAM, K2_F16, {320, 128, 1, 4, 4, 512}, {160, 64, 192, 8, 8, 1024}, {288, 288, 192, 8, 8, 1024}, {512, 32, 8, 64, 8192}, {32, 32, 8, 8}, {160, 4}, {96, 4, 512}, {160, 32, 4096}, 4},
         [3] = {K3_FIRST, K3_TWO, K3_QUERY, K3_OUT_A, K3_OUT_B, K3_ROUTE, K3_DOWN, FIR_UP_4, FIR_DOWN_4, K3_NGRAM, K3_F16, {160, 128, 1, 8, 4, 1024}, {160, 128, 288, 8, 4, 1024}, {288, 288, 288, 8, 8, 1024}, {8192, 32, 1, 4, 512}, {64, 32, 4, 8}, {160, 8}, {192, 2, 256}, {320, 16, 2048}, 2},
         [4] = {K4_FIRST, K4_TWO, K4_QUERY, K4_OUT_A, K4_OUT_B, K4_ROUTE, K4_DOWN, FIR_UP_4, FIR_DOWN_4, K4_NGRAM, K4_F16, {320, 128, 1, 4, 4, 512}, {320, 128, 384, 4, 4, 512}, {576, 576, 384, 4, 4, 512}, {1024, 32, 8, 4, 0}, {32, 32, 8, 4}, {160, 4}, {192, 2, 256}, {320, 16, 2048}, 2},
         [5] = {K5_ONE, K5_TWO, K5_QUERY, K5_OUT_A, K5_OUT_B, K5_ROUTE, K5_DOWN, FIR_UP_4, FIR_DOWN_4, K5_NGRAM, K5_F16, {0}, {80, 32, 240, 16, 16, 2048}, {144, 144, 240, 16, 16, 2048}, {1024, 32, 8, 4, 0}, {64, 32, 8, 4}, {320, 4}, {192, 2, 256}, {320, 16, 2048}, 2},
         [6] = {K6_ONE, K6_TWO, K6_QUERY, K6_OUT_A, K6_OUT_B, K6_ROUTE, K6_DOWN, FIR_UP_4, FIR_DOWN_4, K6_NGRAM, K6_F16, {0}, {80, 32, 288, 16, 16, 2048}, {144, 144, 288, 16, 16, 2048}, {1024, 32, 8, 4, 0}, {64, 32, 8, 4}, {320, 4}, {192, 2, 256}, {320, 16, 2048}, 2} };
-    const typeof(by[0]) *s = by + k; const uint64_t R = (uint64_t)k; const uint32_t rows = (uint32_t)k;
-    for (int p = at ? at - 1 : 0; p < at + k; p++) { uint32_t a[33] = {(uint32_t)p}; memcpy(a + 1, speed_far, 128); K(ANGLES); C(0, a, 132); B(1, turn_table, (uint64_t)(p & 63) * 512 + 256); G(1, 1, 1, 32, 1, 1); }
+    const typeof(by[0]) *s = by + k; const uint64_t R = (uint64_t)k; const uint32_t rows = (uint32_t)k; static uint32_t by_place[ROWS][34]; talk *const was = now_talk;
+    EACH for (int p = ITS_AT ? ITS_AT - 1 : 0; p < ITS_AT + ITS_K; p++) { uint32_t a[33] = {(uint32_t)p}; memcpy(a + 1, speed_far, 128); K(ANGLES); C(0, a, 132); B(1, turn_table, (uint64_t)(p & 63) * 512 + 256 + (uint64_t)j_ * 32768); G(1, 1, 1, 32, 1, 1); }
+    now_talk = was; const int at = whose[0].at;
     for (int l = 0; l < LAYERS; l++) {
         const bool fresh = l == 0 || l == 1 || l == 14, owner = l == 2 || l == 8 || l == 14 || l == 20, asks = owner || (l > 20 && l % 4 == 0); const int o = l == 2 ? 0 : l == 8 ? 1 : l == 14 ? 2 : 3;
 
         if (l == 1 || l == 14) {
-            const int g = l == 14; const uint32_t a[5] = {WIDE, rows, bits_of(NOTHING), 0, 0}; if (!g) ngrams_in(at, k);
+            const int g = l == 14; const uint32_t a[5] = {WIDE, rows, bits_of(NOTHING), 0, 0}; if (!g) ngrams_in();
             ngram_opened(g, 0, k); beside = true;
             spread(k, streams[1], split_ffn, streams[0]);
             K(s->ngram); B(0, ngram8[g], 0); B(1, ngram_in, (uint64_t)g * TILE * 6144 * 4); B(2, query, 0); C(3, &rows, 4); B(4, ngram8[g], 157286400); G(16, 100, 1, 32, 4, 1);
@@ -963,19 +981,19 @@ static void pass(int at, int k, uint32_t ticket) {
         }
         if (asks) { matrix_args(say, WIDE, INDEX_HEADS, WIDE * 2, 2, rows, 1); beside = true; K(MATRIX_F16_1); C(0, say, 112); B(1, index_radius[l], 0); B(2, normed, 0); B(3, index_radius_of, 0); T(128); G(32, R, 1, 32, 8, 1); }
         for (int j = 0; owner && j < (l == 20 ? 1 : 2); j++) {
-            const int i = at & (RING - 1); const uint64_t start = POOL * (uint64_t)(j * OWNERS + o); const place to = l == 20 ? pooled : (place){pool_ring.b, pool_ring.at + start + (uint64_t)i * 2048};
+            const int i = at & (RING - 1); const uint64_t start = POOL * (uint64_t)(j * OWNERS + o); const place to = l == 20 ? pooled : whose_n > 1 ? (place){pool_rows.b, pool_rows.at + (uint64_t)(j * ROWS) * 2048} : (place){pool_ring.b, pool_ring.at + start + (uint64_t)i * 2048};
             matrix_args(say, WIDE, KEYVALUE, WIDE * 2, 2, rows, s->f16_r); beside = true; K(s->f16 + K2_F16_4 - K2_F16); C(0, say, 112); B(1, j ? pool_gate[l] : pool_kv[l], 0); B(2, normed, 0); B(3, to, 0); T(k == 2 ? 512 : 256); G(k == 2 ? 128 : 256, 1, 1, 32, 4, 1);
         }
-        if (owner && l != 20 && (at & (RING - 1)) + k > RING) for (int j = 0; j < 2; j++) copy(pool_ring, POOL * (uint64_t)(j * OWNERS + o) + RING * 2048, pool_ring, POOL * (uint64_t)(j * OWNERS + o), KEYVALUE * (uint32_t)((at & (RING - 1)) + k - RING));
-        const bool with = taught && l > 5; uint32_t by_place[34] = {with, (uint32_t)at}; memcpy(by_place + 2, speeds(l), 128); const uint32_t with_ = with;
+        if (owner && l != 20 && whose_n == 1 && (at & (RING - 1)) + k > RING) for (int j = 0; j < 2; j++) copy(pool_ring, POOL * (uint64_t)(j * OWNERS + o) + RING * 2048, pool_ring, POOL * (uint64_t)(j * OWNERS + o), KEYVALUE * (uint32_t)((at & (RING - 1)) + k - RING));
+        const bool with = taught && l > 5; const uint32_t with_ = with; EACH { by_place[j_][0] = with; by_place[j_][1] = (uint32_t)ITS_AT; memcpy(by_place[j_] + 2, speeds(l), 128); }
         lean_look(l, L_QUERY_A, normed, k); lean_look(l, L_KEYS, normed, k); beside = false;
         K(LOW_READY); C(0, &with_, 4); B(1, query_low, 0); B(2, query_norm[l], 0); B(3, half, 0); B(4, far_of(L_QUERY_A), 0); B(5, turned_by(l, L_QUERY_A), 0); T(48); G(R, 1, 1, 320, 1, 1);
         matrix(s->turn_b, QUERY, HEADS * HEAD, query_b[l], half, query, k, s->qb[3], s->qb[4], s->qb[0], s->qb[1], s->qb[2]); lean_look(l, L_QUERY_B, query_low, k);
-        beside = true; K(KEYS_READY); C(0, by_place, 136); B(1, kv, 0); B(2, keyval_norm[l], 0); B(3, window_kv[l], 0); B(4, far_of(L_KEYS), 0); B(5, turned_by(l, L_KEYS), 0); T(64); G(R, 1, 1, 512, 1, 1);
+        EACH { beside = true; K(KEYS_READY); C(0, by_place[j_], 136); B(1, kv, ITS_ROW * 2048); B(2, keyval_norm[l], 0); B(3, window_kv[l], 0); B(4, far_of(L_KEYS), ITS_ROW * 64); B(5, turned_by(l, L_KEYS), 0); T(64); G((uint64_t)ITS_K, 1, 1, 512, 1, 1); }
         if (asks) { matrix_args(say, QUERY, INDEX_HEADS * INDEX, QUERY * 2, 2, rows, s->f16_r); beside = true; K(s->f16); C(0, say, 112); B(1, index_q[l], 0); B(2, query_low, 0); B(3, index_query, 0); T(k == 2 ? 512 : 256); G(k == 2 ? 1024 : 2048, 1, 1, 32, 2, 1); }
-        beside = false; const bool h16 = l > 1; K(h16 ? QUERY_HALVES : QUERY_READY); if (h16) B(4, query16(0), 0); C(0, by_place, 136); B(1, query, 0); B(2, far_of(L_QUERY_B), 0); B(3, turned_by(l, L_QUERY_B), 0); E(HEADS * HEAD / 4, R, 1, 256);
-        if (asks) { beside = true; turn(index_query, 0, 16384, INDEX, INDEX_HEADS, at, k, false, speeds(l)); round_to(index_query, 0, INDEX, INDEX_HEADS * rows, 2); }
-        looking_back(l, at, k);
+        const bool h16 = l > 1; EACH { beside = j_; K(h16 ? QUERY_HALVES : QUERY_READY); if (h16) B(4, query16(whose[j_].row), 0); C(0, by_place[j_], 136); B(1, query, ITS_ROW * HEADS * HEAD * 4); B(2, far_of(L_QUERY_B), ITS_ROW * 64); B(3, turned_by(l, L_QUERY_B), 0); E(HEADS * HEAD / 4, (uint64_t)ITS_K, 1, 256); }
+        if (asks) { EACH { beside = true; turn(index_query, ITS_ROW * 16384, 16384, INDEX, INDEX_HEADS, ITS_AT, ITS_K, false, speeds(l)); } round_to(index_query, 0, INDEX, INDEX_HEADS * rows, 2); }
+        now_talk = was; looking_back(l, k);
         matrix_args(say, 4096, 1024, 2176, 1, 1, s->oa[3]); say[18] = 8192; say[20] = 65536; say[22] = 32768; K(s->a); C(0, say, 112); B(1, out_a[l], 0); B(2, half, 0); B(3, low, 0); B(4, half_low, 0); T(1024); G(s->oa[0], 1, GROUPS, s->oa[1], s->oa[2], 1); lean_look(l, L_OUT, heads, k); beside = false;
         matrix_args(say, 8192, WIDE, 4352, 1, 1, s->ob[1]); K(s->b); C(0, say, 112); B(1, out_b[l], 0); B(2, half_low, 0); B(3, block, 0); G(s->ob[0], 1, 1, 32, 4, 1);
         if (own_attn == 0 && !(steering != 0 && l >= 14) && !curved(l)) block_is = with;
@@ -994,25 +1012,23 @@ static void pass(int at, int k, uint32_t ticket) {
 
         if ((l & 3) == 0) { post(); hear(); }
     }
-    spread(k, streams[1], split_ffn, streams[0]);
+    spread(k, streams[1], split_ffn, streams[0]); now_talk = was;
 }
 
 enum { GUESSES = 5, BLANK = 128799, D_NAMES = 128, D_PICKS = 3, D_GATE = 3225600, D_DOWN = 3502080, SHORT = 31457 };
 static int d_bank[3][D_NAMES], d_bank_n[3];
 static int32_t *short_word;
-static int short_n, short_at;
+static int short_n;
 static uint8_t in_short[WORDS];
+static void draft_forgets(void) { while (short_n > SHORT) in_short[short_word[--short_n]] = 0; for (int i = 0; i < TALKS; i++) if (talk_of[i]) talk_of[i]->short_to = 0; }
 static void draft_vocabulary(int at) {
-    while (short_at <= at) {
-        const int w = history[short_at++];
+    if (short_n > SHORT + 30000) draft_forgets();
+    while (now_talk->short_to <= at) {
+        const int w = history[now_talk->short_to++];
         if (!in_short[w]) { in_short[w] = 1; short_word[short_n++] = w; }
     }
 }
-static void draft_cut(int n) {
-    if (short_at <= n) return;
-    while (short_n > SHORT) in_short[short_word[--short_n]] = 0;
-    short_at = 0;
-}
+static void draft_cut(int n) { if (now_talk->short_to > n) draft_forgets(); }
 static void matrix_f32(uint32_t in, uint32_t out, place w, place x, place y, int rows) { matrix_args(say, in, out, in * 4, 4, (uint32_t)rows, 1); K(MATRIX_F32); C(0, say, 112); B(1, w, 0); B(2, x, 0); B(3, y, 0); T(128); G(out, (uint64_t)rows, 1, 32, 8, 1); }
 static void mix_down(place from, place split, place to, int rows, uint32_t stride) { const uint32_t q[22] = {WIDE, 0, STREAMS, 0, (uint32_t)rows, 0, 4, 0, 20480, 0, 81920, 0, 4, 0, stride, 0, 4, 0, 20480}; K(MIX_DOWN); C(0, q, 88); B(1, from, 0); B(2, split, 0); B(3, to, 0); G(5 * (uint64_t)rows, 1, 1, 256, 1, 1); }
 static void mix_up(place from, place fn, place fn_scale, place fn_base, place split, int rows) {
@@ -1139,8 +1155,10 @@ static bool echo_of(int a, int b) {
     static char both[2048]; static ds4_tokens t; const uint32_t m = word_len[a], n = word_len[b]; if (!n || n > m || m > 512 || memcmp(word_at[a] + m - n, word_at[b], n) || memmem(word_at[b], n, "｜", 3)) return false;
     size_t x, y; char *p = ds4_token_text(NULL, a, &x), *q = ds4_token_text(NULL, b, &y); memcpy(both, p, x); memcpy(both + x, q, y); bool blank = false, far_ = false, sign = false; for (size_t i = 0; i < x + y; i++) { const uint8_t c = (uint8_t)both[i]; far_ |= c >= 128; sign |= c < 128 && !isalnum(c); blank |= i >= x && isspace(c); } free(p); free(q); if (blank || (far_ && sign)) return false; t.len = 0; words(both, x + y, &t); return t.len != 2 || t.v[0] != a || t.v[1] != b;
 }
-static void cut_behind(const float *z, int before, cut *c) {
-    for (bool bad = true; bad;) { cut_of_model(z, c); bad = false; for (int i = 0; before >= 0 && i < c->n; i++) if (echo_of(before, c->id[i])) ((float *)z)[c->id[i]] = -1e30f, bad = true; }
+static float draw_scores[WORDS];
+static const float *exclude_score(const float *z, int i) { if (z != draw_scores) memcpy(draw_scores, z, sizeof draw_scores); draw_scores[i] = -1e30f; return draw_scores; }
+static const float *cut_behind(const float *z, int before, cut *c) {
+    for (bool bad = true; bad;) { cut_of_model(z, c); bad = false; for (int i = 0; before >= 0 && i < c->n; i++) if (echo_of(before, c->id[i])) z = exclude_score(z, c->id[i]), bad = true; } return z;
 }
 static float fits(const uint8_t *a, const uint8_t *b) {
     float all = 0; for (int k = 0; k < 8; k++, a += 34, b += 34) { __fp16 g, h; memcpy(&g, a, 2); memcpy(&h, b, 2); const int8_t *x = (const int8_t *)a + 2, *y = (const int8_t *)b + 2; all += (float)g * (float)h * (float)vaddvq_s32(vdotq_s32(vdotq_s32(vdupq_n_s32(0), vld1q_s8(x), vld1q_s8(y)), vld1q_s8(x + 16), vld1q_s8(y + 16))); }
@@ -1245,7 +1263,7 @@ static const char *lay_memory(int longest) {
     split_attn = room(t * 96); split_ffn = room(t * 96); split_first = room(256 * 16); scratch_a = room(1 << 18); scratch_b = room(1 << 18); scratch_c = room(1 << 18);
     query = room(t * HEADS * HEAD * f); query_low = room(t * QUERY * f); kv = room(t * KEYVALUE * f); heads = room(t * HEADS * HEAD * f); partial = room(ROWS * PARTIAL); low = room(t * 8192 * f); block = room(t * WIDE * f);
     scores = room(t * NAMES * f); odds = room(t * NAMES * f); picked = room(t * PICKS * f); picked_weight = room(t * PICKS * f); chosen = room(t * CHOSEN * f);
-    index_query = room(t * INDEX_HEADS * INDEX * f); index_radius_of = room(t * INDEX_HEADS * f); index_key = room(t * INDEX * f); pooled = room(t * KEYVALUE * f); turn_table = room(64 * 512);
+    index_query = room(t * INDEX_HEADS * INDEX * f); index_radius_of = room(t * INDEX_HEADS * f); index_key = room(t * INDEX * f); pooled = room(t * KEYVALUE * f); turn_table = room(ROWS * 64 * 512); pool_rows = room(2 * ROWS * 2048);
     planes_a = room(4 << 20); planes_b = room(1 << 20); middle = room(16 << 20); tails = room(32 << 20); tails_b = room(16 << 20); ngram_in = room(2 * t * NGRAM_COLUMNS * NGRAM_WIDE * f);
     out_odds = room((uint64_t)ROWS * WORDS * f); draft_sees = room(3 * t * STATE * f);
     plans = room(BOOK * 2 * PLAN * 4); flag = room(64); flag_marks = room(64); box = room(4096); words_of_rows = room(t * 4); gate_table = room(LAYERS * NAMES * 8); up_table = room(LAYERS * NAMES * 8); down_table = room(LAYERS * NAMES * 8);
@@ -1330,7 +1348,7 @@ static const char *draft_open(void) {
     for (int r = 1; r < GUESSES; r++) { float *to = (float *)at_(d_state) + r * STATE; for (int i = 0; i < STATE; i++) to[i] = (float)embedding[(uint64_t)BLANK * WIDE + (uint64_t)(i % WIDE)]; }
     snprintf(path, sizeof path, "%s/draft/short_32k.txt", pack); if (!(f = fopen(path, "r"))) return bad("%s is missing", path);
     while (got < SHORT && fscanf(f, "%d", &short_word[got]) == 1) got++; fclose(f); if (got != SHORT) return bad("%s is cut short", path);
-    memset(in_short, 0, sizeof in_short); short_at = 0; for (short_n = 0; short_n < SHORT; short_n++) in_short[short_word[short_n]] = 1;
+    memset(in_short, 0, sizeof in_short); for (short_n = 0; short_n < SHORT; short_n++) in_short[short_word[short_n]] = 1;
     next_word = (const uint16_t *)(file[FOLLOWERS].at + 24); pair_left = file[PAIRS].at + 599949312; pair_right = file[PAIRS].at + 635125760; for (int i = 0; i < 100; i++) ((float *)counted)[2 * i + 1] = 100, ((float *)counted)[2 * i] = 100 * ((const float *)first_count)[i];
     for (int i = 0; i < 2; i++) { snprintf(path, sizeof path, "%s/draft/%s", pack, i ? "down_fir.bin" : "gateup_fir.bin"); fd[i] = open(path, O_RDONLY); if (fd[i] < 0 || pread(fd[i], h[i], 60, 0) != 60 || memcmp(h[i], i ? "DF32" : "DF64", 4)) return bad("%s is missing", path); }
     snprintf(path, sizeof path, "%s/draft/bank192.txt", pack); if (!(f = fopen(path, "r"))) return bad("%s is missing", path);
@@ -1380,17 +1398,18 @@ static const char *engine_start(const char *model, const char *kernels, int long
 }
 
 static int cut_n;
-static void rows_in(int at, int k) {
+static void rows_in(int k) {
     for (int r = 0; r < k; r++) {
-        const int w = history[at + r]; const __fp16 *e = embedding + (uint64_t)w * WIDE; float *to = (float *)at_(streams[0]) + (uint64_t)r * STATE;
+        now_talk = row_talk[r]; const int w = history[row_at[r]]; const __fp16 *e = embedding + (uint64_t)w * WIDE; float *to = (float *)at_(streams[0]) + (uint64_t)r * STATE;
         for (int i = 0; i < WIDE; i++) to[i] = (float)e[i]; for (int s = 1; s < STREAMS; s++) memcpy(to + s * WIDE, to, WIDE * 4);
         at_(words_of_rows)[r] = (uint32_t)w;
     }
 }
 static int gram_next = -1, gram_asked = -1;
-static void ngrams_in(int at, int k) {
-    for (int r = 0; r < k; r++) if (at + r != gram_asked) ngram_ask(history, at + r, 0, NGRAMS), hear(); gram_asked = -1;
-    for (int g = 0; g < NGRAMS; g++) { for (int r = 0; r < k; r++) ngram_row(history, at + r, g, r); hear(); }
+static talk *gram_of;
+static void ngrams_in(void) {
+    EACH for (int r = 0; r < ITS_K; r++) if (ITS_AT + r != gram_asked || now_talk != gram_of) ngram_ask(history, ITS_AT + r, 0, NGRAMS), hear(); gram_asked = -1;
+    for (int g = 0; g < NGRAMS; g++) EACH { for (int r = 0; r < ITS_K; r++) ngram_row(history, ITS_AT + r, g, whose[j_].row + r); hear(); }
 }
 static void odds_out(place from, place split, int k) {
     static const struct { int k; uint32_t groups, r1, tg; } by[7] = {[2] = {K2_WORDS, 16160, 8, 1024}, [3] = {K3_WORDS, 16160, 8, 1024}, [4] = {K4_WORDS, 32320, 4, 512}, [5] = {K5_WORDS, 32320, 4, 512}, [6] = {K6_WORDS, 32320, 4, 512}};
@@ -1400,18 +1419,19 @@ static void odds_out(place from, place split, int k) {
     matrix(by[k].k, WIDE, WORDS, output, half, out_odds, k, by[k].r1, by[k].tg, by[k].groups, 32, 2);
 }
 static void finish_run(void) {
-    id<MTLCommandBuffer> last = run; post(); if (gram_next >= 0) ngram_ask(history, gram_asked = gram_next, 0, NGRAMS), gram_next = -1; while (last.status < MTLCommandBufferStatusCompleted) if (!hear()) rest();
+    id<MTLCommandBuffer> last = run; post(); if (gram_next >= 0) ngram_ask(history, gram_asked = gram_next, 0, NGRAMS), gram_of = now_talk, gram_next = -1; while (last.status < MTLCommandBufferStatusCompleted) if (!hear()) rest();
     learn(clock_ms());
     if (last.status == MTLCommandBufferStatusError) die("the GPU: %s", last.error.localizedDescription.UTF8String);
     for (gpu_ms = 0; ran_n; ) { ran_n--; gpu_ms += 1e3 * (ran[ran_n].GPUEndTime - ran[ran_n].GPUStartTime); ran[ran_n] = nil; }
 }
 static int power = 100;
 static void breathe(double since) { if (power < 100) usleep((useconds_t)(1e3 * (clock_ms() - since) * (100 - power) / power)); }
-static void one_pass(int at, int k) {
-    const double begun = clock_ms(); memory_look();
+static void rows_pass(void) {
+    talk *const was = now_talk; const int k = whose[whose_n - 1].row + whose[whose_n - 1].k; const double begun = clock_ms(); memory_look();
     if (__atomic_load_n(at_(flag), __ATOMIC_ACQUIRE) != flag_said) die("lost");
-    rows_in(at, k); run_of = open_rows = k; heard_at = clock_ms(); slept = false; open_layer = 0; open_missing = 0; pass(at, k, box_ticket); odds_out(streams[0], split_ffn, k); if (d_on) { draft_learns(at, k, 0); } finish_run(); breathe(begun);
+    rows_in(k); now_talk = was; run_of = open_rows = k; heard_at = clock_ms(); slept = false; open_layer = 0; open_missing = 0; pass(k, box_ticket); odds_out(streams[0], split_ffn, k); if (d_on) EACH draft_learns(ITS_AT, ITS_K < 2 ? 2 : ITS_K, whose[j_].row); now_talk = was; finish_run(); breathe(begun);
 }
+static void one_pass(int at, int k) { whose_n = 0; rows_of(at, k); rows_pass(); }
 
 enum { BAD = 1, ASKED = 2, GONE = 4, GOES_ROUND = 8 };
 static bool ends_line[WORDS]; static uint64_t circles_held, circles_left; static bool circles_on = true;
@@ -1466,7 +1486,7 @@ static void prefix_only(int n) {
 static void words_back(int from, int n) {
     bool plain = from - n <= 48 && n > 16 && n >= own_from; for (int i = n; i < from && plain; i++) plain = plain_word[i & 63]; if (!plain) { prefix_only(n); return; }
     for (int i = from - 1; i >= n; i--) word_last[history[i]] = word_was[i & 63], last16[of_sixteen(i)] = last_was[i & 63];
-    if (short_at > n) short_at = n; pending_at = -1; lag_held = 0; list_hold = 0; window_now = WINDOW;
+    if (now_talk->short_to > n) now_talk->short_to = n; pending_at = -1; lag_held = 0; list_hold = 0; window_now = WINDOW;
 }
 static void lines_alike(int last) {
     static int line[512]; int n = last + 1, b = n, k = 0; list_hold = 0; if (n < 192 || nats_before[n] - nats_before[n - 128] >= .1) return;
@@ -1504,8 +1524,8 @@ static void circle_held(int at, const float *z, cut *c) {
     if (list_hold > hold && go == list_go && ends_line[history[at - 1]]) hold = list_hold; if (!(hold > 0)) return; const double o = all_others(z, go); held_open(c, z, &go, 1, fmin(.9, fmax(hold, o / (1 + o))));
 }
 static const float *shyly(const float *z, int at, int r) {
-    static float y[WORDS]; if (shy == 0) return z; memcpy(y, z, sizeof y); for (int i = 0; i < shown_n; i++) y[shown_all[i]] -= shy;
-    for (int i = 0; i <= r; i++) { const int w = history[at + i]; bool twice = shown[w]; for (int j = 0; j < i && !twice; j++) twice = history[at + j] == w; if (!twice) y[w] -= shy; } return y;
+    if (shy == 0) return z; memcpy(draw_scores, z, sizeof draw_scores); for (int i = 0; i < shown_n; i++) draw_scores[shown_all[i]] -= shy;
+    for (int i = 0; i <= r; i++) { const int w = history[at + i]; bool twice = shown[w]; for (int j = 0; j < i && !twice; j++) twice = history[at + j] == w; if (!twice) draw_scores[w] -= shy; } return draw_scores;
 }
 
 static float row_price = .42f, stands_from; static bool stands_coin, loose_now; static uint64_t rounds, guessed, stood; static double ms_draft, ms_draw, ms_check;
@@ -1564,7 +1584,7 @@ static int wide_round(int at, const int *from, int n, int kind) {
     int32_t only;float unit=1;cut one={&only,&unit,1,1}; const int rows = n + 1; const double t0 = clock_ms(); int r = 0, next = -1; bool again = false; cut *p = &answer_space; for (int i = 0; i < n; i++) history[at + 1 + i] = from[i]; wide_rows(at, rows);
     for (; next < 0; r++) {
         const int g = r % ROWS; if (!g) { odds_out((place){c_streams.b, c_streams.at + (uint64_t)r * STATE * 4}, (place){c_splits.b, c_splits.at + (uint64_t)r * 96}, rows - r < ROWS ? rows - r : ROWS); finish_run(); }
-        const float *z = (const float *)at_(out_odds) + (uint64_t)g * WORDS, *y = shyly(z, at, r); cut_behind(y, history[at + r], p); circle_held(at + r + 1, y, p);
+        const float *z = (const float *)at_(out_odds) + (uint64_t)g * WORDS, *y = shyly(z, at, r); y = cut_behind(y, history[at + r], p); circle_held(at + r + 1, y, p);
         if (r == n) { float x = throw_dice(); next = p->id[p->n - 1]; for (int i = 0; i < p->n; i++) if ((x -= p->p[i]) <= 0) { next = p->id[i]; break; } break; }
         const int w = history[at + r + 1]; float a = 0; for (int i = 0; i < p->n; i++) if (p->id[i] == w) a = p->p[i]; if (throw_dice() >= a) { one.id[0] = w; next = (again = !wait_for_all && a < .05f) ? w : from_the_rest(p, &one); break; } word_noted(at + r + 1, z);
     }
@@ -1574,11 +1594,13 @@ static int wide_round(int at, const int *from, int n, int kind) {
     if (lag_held && at + r + 1 > lag_held && next != history[at + r + 1 - lag_held]) circles_left++;
     copy_learns(kind, n, r); const double took = clock_ms() - t0; wide_ms += .2f * ((float)took / wide_part(rows) - wide_ms); wide_rounds++; wide_words += (uint64_t)r + 1; wide_took += took; rounds++; guessed += (uint64_t)n; stood += (uint64_t)r; ms_check += took; return r + 1;
 }
+static talk *at_work;
+static const float *odds_rows(void) { return now_talk == at_work ? (const float *)at_(out_odds) : now_talk->odds_kept[0]; }
 static int rows_again(int r, int room_left) {
     const int first = r; int next;
     for (;; r++) {
-        cut *p = &answer_space; const float *z = (const float *)at_(out_odds) + (uint64_t)r * WORDS; if (r > first) word_noted(odds_at + r, z - WORDS), asked_again++;
-        z = shyly(z, odds_at + first, r - first); cut_behind(z, history[odds_at + r], p); circle_held(odds_at + r + 1, z, p); float x = throw_dice(); next = p->id[p->n - 1]; for (int i = 0; i < p->n; i++) if ((x -= p->p[i]) <= 0) { next = p->id[i]; break; }
+        cut *p = &answer_space; const float *z = odds_rows() + (uint64_t)r * WORDS; if (r > first) word_noted(odds_at + r, z - WORDS), asked_again++;
+        z = cut_behind(shyly(z, odds_at + first, r - first), history[odds_at + r], p); circle_held(odds_at + r + 1, z, p); float x = throw_dice(); next = p->id[p->n - 1]; for (int i = 0; i < p->n; i++) if ((x -= p->p[i]) <= 0) { next = p->id[i]; break; }
         if (r + 1 == odds_n || r + 1 - first == room_left || next != history[odds_at + r + 1]) break;
     }
     history[odds_at + r + 1] = next; last_row = r; odds_n = r + 1; return r + 1 - first;
@@ -1586,41 +1608,52 @@ static int rows_again(int r, int room_left) {
 static uint64_t words_redone;
 static int judged_again(int at, int r, const cut *p, const cut *q) {
     static float let[64]; const int from = inside_from, to = inside_to; const float share = inside_share; for (int j = 0; j < q->n; j++) { let[j] = 0; for (int i = 0; i < p->n; i++) if (p->id[i] == q->id[j]) let[j] = fminf(p->p[i], q->p[j]); }
-    memset(row_spare, 0, sizeof row_spare); memset(row_inside, 0, sizeof row_inside); row_inside[0] = true; row_worth[0] = row_reach[0] = 1; row_worth[1] = 0; inside_from = 0; inside_to = LAYERS; inside_share = 0; one_pass(at + r, 2); inside_from = from; inside_to = to; inside_share = share; row_inside[0] = false; words_redone++;    cut *c = &answer_space; const float *z = shyly((const float *)at_(out_odds), at, r); cut_behind(z, history[at + r], c); circle_held(at + r + 1, z, c);
+    memset(row_spare, 0, sizeof row_spare); memset(row_inside, 0, sizeof row_inside); row_inside[0] = true; row_worth[0] = row_reach[0] = 1; row_worth[1] = 0; inside_from = 0; inside_to = LAYERS; inside_share = 0; one_pass(at + r, 2); inside_from = from; inside_to = to; inside_share = share; row_inside[0] = false; words_redone++;    cut *c = &answer_space; const float *z = cut_behind(shyly((const float *)at_(out_odds), at, r), history[at + r], c); circle_held(at + r + 1, z, c);
     float sum = 0, x; int last = c->id[0]; for (int i = 0; i < c->n; i++) { for (int j = 0; j < q->n; j++) if (q->id[j] == c->id[i]) c->p[i] = fmaxf(0, c->p[i] - let[j]); if (c->p[i] > 0) sum += c->p[i], last = c->id[i]; }
     x = throw_dice() * sum; for (int i = 0; i < c->n; i++) if (c->p[i] > 0 && (x -= c->p[i]) <= 0) { last = c->id[i]; break; } return last;
 }
-static int round_of_words(int at, int room_left) {
-    cut_n = 0; int n = 0, after = -1; double t0 = clock_ms(), t1; float reach = 1; const double draft_was = ms_draft;
-    way_of_writing = what_is_written(at); const float spares = way_of_writing == 1 ? spare_most : spare_else; look_for_circles(at); const int most = window_now < WINDOW ? 3 : way_of_writing == 1 ? thought_block : call_block;
-    const int *from = NULL; int copy_n = 0, kind = 0, can = 0, long_ = 0; if (copies_on && !known_n && at > 16) {
-        if (source[at] >= 0) from = history + source[at] + 1, can = at - source[at], long_ = at + 1 - chain[at]; int like = long_ < 64 ? long_ - 1 : 64; const int *b = bare_found(at, &can, &like); if (b) from = b, long_ = like;
-    }
-    if (from) {
-        if (can > room_left - 1) can = room_left - 1; if (can >= DS4_VERIFY_CAP) can = DS4_VERIFY_CAP - 1; if (window_now < WINDOW || lag_held) can = can < 3 ? can : 3; for (int i = 0; i < can; i++) if (from[i] == EOS || from[i] == USER || from[i] == ASSISTANT) can = i;
-        kind = long_ < 24 ? 0 : long_ < 48 ? 1 : 2; if (can >= 3) copy_n = copy_many(can, kind); if (copy_n > 5) return wide_round(at, from, copy_n, kind);
-    }
-    if (copy_n) for (const float p = 1 - (float)copy_ends(kind); n < copy_n; n++) {
-        const int w = from[n]; was_drawn_from[n].n = 1; was_drawn_from[n].id[0] = w; was_drawn_from[n].p[0] = was_drawn_from[n].most = 1; row_sure[n] = p; row_spare[n] = spares * (1 - reach * (1 - p)) * (1 - reach * (1 - p)); reach *= p; row_reach[n + 1] = 1; history[at + n + 1] = w;
+typedef struct { int at, n, k, row, copy_n, kind, way; uint64_t dice; } set_out;
+static const int *copy_at(int at, int room_left, int *many, int *kind) {
+    const int *from = NULL; int can = 0, long_ = 0; *many = *kind = 0; if (!copies_on || known_n || at <= 16) return NULL;
+    if (source[at] >= 0) from = history + source[at] + 1, can = at - source[at], long_ = at + 1 - chain[at]; int like = long_ < 64 ? long_ - 1 : 64; const int *b = bare_found(at, &can, &like); if (b) from = b, long_ = like; if (!from) return NULL;
+    if (can > room_left - 1) can = room_left - 1; if (can >= DS4_VERIFY_CAP) can = DS4_VERIFY_CAP - 1; if (window_now < WINDOW || lag_held) can = can < 3 ? can : 3; for (int i = 0; i < can; i++) if (from[i] == EOS || from[i] == USER || from[i] == ASSISTANT) can = i;
+    *kind = long_ < 24 ? 0 : long_ < 48 ? 1 : 2; if (can >= 3) *many = copy_many(can, *kind); return from;
+}
+static set_out round_begins(int at, int room_left, int row, int most_rows, const int *from, int copy_n, int kind, bool alone) {
+    int n = 0, after = -1; double t0 = clock_ms(), t1; float reach = 1; const float spares = way_of_writing == 1 ? spare_most : spare_else; if (room_left > most_rows) room_left = most_rows; cut_n = 0;
+    const int most = window_now < WINDOW || !alone ? 3 : way_of_writing == 1 ? thought_block : call_block; float *const worth = row_worth + row, *const reach_ = row_reach + row, *const spare_ = row_spare + row, *const sure = row_sure + row; cut *const drawn = was_drawn_from + row; reach_[0] = 1;
+    if (copy_n) for (const float p = 1 - (float)copy_ends(kind); n < copy_n && n + 1 < room_left; n++) {
+        const int w = from[n]; drawn[n].n = 1; drawn[n].id[0] = w; drawn[n].p[0] = drawn[n].most = 1; sure[n] = p; spare_[n] = spares * (1 - reach * (1 - p)) * (1 - reach * (1 - p)); reach *= p; reach_[n + 1] = 1; history[at + n + 1] = w;
     } else
     if (at && room_left > 1) {
         word_into(history[at], (float *)at_(d_state)); run_of = 0; heard_at = clock_ms(); gram_next = at; draft_guesses(at, most); finish_run(); t1 = clock_ms(); ms_draft += t1 - t0; t0 = t1;
-        for (; n < most && n + 1 < room_left; n++) { const int w = guess(n, at + n, &was_drawn_from[n]); if (w < 0) break; const float p = stands(n, was_drawn_from[n].most); if (n && reach * p < row_price) { after = w; break; } row_sure[n] = p; row_spare[n] = spares * (1 - reach * (1 - p)) * (1 - reach * (1 - p)); reach *= p; row_reach[n + 1] = n < 3 ? 1 : fmaxf(.1f, reach); history[at + n + 1] = w; }
+        for (; n < most && n + 1 < room_left; n++) { const int w = guess(n, at + n, &drawn[n]); if (w < 0) break; const float p = stands(n, drawn[n].most); if (n && reach * p < row_price) { after = w; break; } sure[n] = p; spare_[n] = spares * (1 - reach * (1 - p)) * (1 - reach * (1 - p)); reach *= p; reach_[n + 1] = n < 3 ? 1 : fmaxf(.1f, reach); history[at + n + 1] = w; }
         t1 = clock_ms(); ms_draw += t1 - t0; t0 = t1;
     }
-    const int k = n + 1 < 2 ? 2 : n + 1; for (int r = 0; r < k; r++) row_worth[r] = r && r == n ? 2.6f : 1; row_sure[n] = 0; row_spare[n] = spares * (1 - reach) * (1 - reach); if (!n) history[at + 1] = 0, row_worth[1] = 0, row_spare[1] = 1; for (int r = 0; r < k; r++) row_spare[r] = fmaxf(row_spare[r], spare_floor);
-    for (int r = 0; r <= n; r++) { const int u = history[at + r], v = r < n ? history[at + r + 1] : after; if ((row_inside[r] = inside_to > inside_from && ends_open[u] && (v < 0 ? starts_bare[u] : starts_letter[v]))) row_spare[r] = 0; }
-    const double stood_was = stood_ms; one_pass(at, k); memset(row_inside, 0, sizeof row_inside); t1 = clock_ms(); ms_check += t1 - t0; t0 = t1; rounds++; guessed += (uint64_t)n;
+    const int k = n || !alone ? n + 1 : 2; for (int r = 0; r < k; r++) worth[r] = r && r == n ? 2.6f : 1; sure[n] = 0; spare_[n] = spares * (1 - reach) * (1 - reach); if (!n && alone) history[at + 1] = 0, worth[1] = 0, reach_[1] = spare_[1] = 1; for (int r = 0; r < k; r++) spare_[r] = fmaxf(spare_[r], spare_floor);
+    for (int r = 0; r <= n; r++) { const int u = history[at + r], v = r < n ? history[at + r + 1] : after; if ((row_inside[row + r] = inside_to > inside_from && ends_open[u] && (v < 0 ? starts_bare[u] : starts_letter[v]))) spare_[r] = 0; }
+    guessed += (uint64_t)n; return (set_out){at, n, k, row, copy_n ? n : 0, kind, way_of_writing, dice};
+}
+static float lacks_[ROWS];
+static int round_ends(const set_out *b, const float *rows) {
+    const int at = b->at, n = b->n, copy_n = b->copy_n; const cut *const drawn = was_drawn_from + b->row; const double t0 = clock_ms(); way_of_writing = b->way;
     int r = 0; int32_t next = -1; bool redone = false; static int32_t was[ROWS + 1]; loose_now = stands_from > 0 && way_of_writing == 1 && (!stands_coin || rounds & 1);
-    odds_n = 0; if (known_n) { memcpy(was, history + at + 1, 4 * (size_t)n); memcpy(history + at + 1, known + at + 1, 4 * (size_t)(n + 1)); while (r < n && was[r] == known[at + 1 + r]) r++, stood++; for (int i = 0; !copy_n && i <= r && i < n; i++) stood_so(i, was_drawn_from[i].most, i < r); ms_draw += clock_ms() - t0; return r + 1; }
+    odds_n = 0; if (known_n) { memcpy(was, history + at + 1, 4 * (size_t)n); memcpy(history + at + 1, known + at + 1, 4 * (size_t)(n + 1)); while (r < n && was[r] == known[at + 1 + r]) r++, stood++; for (int i = 0; !copy_n && i <= r && i < n; i++) stood_so(i, drawn[i].most, i < r); ms_draw += clock_ms() - t0; return r + 1; }
     for (; r <= n && next < 0; r++) {
-        cut *p = &answer_space; const float *z = (const float *)at_(out_odds) + (uint64_t)r * WORDS; if (r) word_noted(at + r, z - WORDS); z = shyly(z, at, r); cut_behind(z, history[at + r], p); circle_held(at + r + 1, z, p);
-        if (r == n) { float x = throw_dice(); next = p->id[p->n - 1]; for (int i = 0; i < p->n; i++) if ((x -= p->p[i]) <= 0) { next = p->id[i]; break; } break; }
-        const cut *q = &was_drawn_from[r]; const int32_t w = history[at + r + 1]; if (bend_by > 1 && way_of_writing == 1 && !copy_n && !lag_held && list_hold <= 0 && pending_at != at + r + 1 && (source[at + r] < 0 || at + r + 1 - chain[at + r] < 8)) p = (cut *)bent(p, q); float a = 0, b = 1; for (int i = 0; i < p->n; i++) if (p->id[i] == w) a = p->p[i]; for (int i = 0; i < q->n; i++) if (q->id[i] == w) b = q->p[i]; if (!copy_n) stood_so(r, q->most, fminf(1, a / b));
-        if (loose_now && !copy_n && a >= stands_from * p->p[0] && a > 0 && !lag_held && list_hold <= 0 && pending_at != at + r + 1 && (source[at + r] < 0 || at + r + 1 - chain[at + r] < 8) || a >= b || throw_dice() * b < a) stood++; else { if (!wait_for_all && q->n <= 64 && ((row_lacks[r] > .3f && ((ends_open[history[at + r]] && starts_letter[w]) || starts_digit[w])) || (row_lacks[r] > .8f && !copy_n && b >= .8f && a < .05f))) next = judged_again(at, r, p, q), redone = true; else next = from_the_rest(p, q); break; }
+        cut *p = &answer_space; const float *z = rows + (uint64_t)r * WORDS; if (r) word_noted(at + r, z - WORDS); z = cut_behind(shyly(z, at, r), history[at + r], p); circle_held(at + r + 1, z, p);
+        if (r == n) { float x = throw_dice(); next = p->id[p->n - 1]; for (int i = 0; i < p->n; i++) if ((x -= p->p[i]) <= 0) { next = p->id[i]; break; }
+            if (next == history[at + r] && ends_open[next] && !wait_for_all && lacks_[b->row + r] > .2f) { static const cut none; next = judged_again(at, r, p, &none); redone = true; }
+            break; }
+        const cut *q = &drawn[r]; const int32_t w = history[at + r + 1]; if (bend_by > 1 && way_of_writing == 1 && !copy_n && !lag_held && list_hold <= 0 && pending_at != at + r + 1 && (source[at + r] < 0 || at + r + 1 - chain[at + r] < 8)) p = (cut *)bent(p, q); float a = 0, b_ = 1; for (int i = 0; i < p->n; i++) if (p->id[i] == w) a = p->p[i]; for (int i = 0; i < q->n; i++) if (q->id[i] == w) b_ = q->p[i]; if (!copy_n) stood_so(r, q->most, fminf(1, a / b_));
+        if (loose_now && !copy_n && a >= stands_from * p->p[0] && a > 0 && !lag_held && list_hold <= 0 && pending_at != at + r + 1 && (source[at + r] < 0 || at + r + 1 - chain[at + r] < 8) || a >= b_ || throw_dice() * b_ < a) stood++; else { const float lacks = lacks_[b->row + r]; if (!wait_for_all && q->n <= 64 && ((lacks > .3f && ((ends_open[history[at + r]] && starts_letter[w]) || starts_digit[w])) || (lacks > .8f && !copy_n && b_ >= .8f && a < .05f))) next = judged_again(at, r, p, q), redone = true; else next = from_the_rest(p, q); break; }
     }
     if (lag_held && at + r + 1 > lag_held && next != history[at + r + 1 - lag_held]) circles_left++;
-    history[at + r + 1] = next; last_row = r; odds_at = at; odds_n = r + 1; if (redone) last_row = 0, odds_at = at + r, odds_n = 1, open_rows = r + 2; if (copy_n) copy_learns(kind, copy_n, r); ms_draw += clock_ms() - t0; return r + 1;
+    history[at + r + 1] = next; last_row = r; odds_at = at; odds_n = r + 1; if (redone) { last_row = 0; odds_at = at + r; odds_n = 1; open_rows = r + 2 > b->k ? r + 2 : b->k; if (now_talk != at_work) memcpy(now_talk->odds_kept[0], at_(out_odds), WORDS * 4); } if (copy_n) copy_learns(b->kind, copy_n, r); ms_draw += clock_ms() - t0; return r + 1;
+}
+static int round_of_words(int at, int room_left) {
+    way_of_writing = what_is_written(at); look_for_circles(at); int copy_n, kind; const int *from = copy_at(at, room_left, &copy_n, &kind); if (copy_n > 5) return wide_round(at, from, copy_n, kind);
+    const double draft_was = ms_draft, stood_was = stood_ms; const set_out b = round_begins(at, room_left, 0, ROWS, from, copy_n, kind, true); const double t0 = clock_ms(); one_pass(at, b.k); memset(row_inside, 0, sizeof row_inside); memcpy(lacks_, row_lacks, sizeof lacks_); const double t1 = clock_ms(); ms_check += t1 - t0; rounds++;
+    return round_ends(&b, (const float *)at_(out_odds));
 }
 
 enum { ROWS_T = 256, HALF_T = 128, SLICE = 64, STRETCH = 2048, PAIRS_T = 6 * ROWS_T, XT = 6144 * SLICE * 2, PT = 2304 * 8 * SLICE * 4, SPLIT_ = 96 };
@@ -2036,7 +2069,7 @@ static bool read_from(int at, int n, bool resumed) { odds_n = 0; window_now = WI
 }
 static bool read_on(int at,int n) { return read_from(at,n,false); }
 
-static talk *inside, *at_work = &first_talk; static int deep; static void turn_to(const ds4_session *s);
+static talk *inside, *at_work = &first_talk; static int deep; static void turn_to(const ds4_session *s), nobody(void);
 static void visit_over(talk **was) { now_talk = *was; }
 static void turn_over(int *x) { if (!--deep) inside = NULL; }
 static int turn_of(const ds4_session *s) { while (inside && (const void *)inside != s && ds4_idle) ds4_idle(); inside = (talk *)(uintptr_t)s; deep++; turn_to(s); return 0; }
@@ -2099,8 +2132,8 @@ int ds4_session_sync_multimodal(ds4_session *s, const ds4_tokens *p, const ds4_v
 }
 int ds4_session_sync(ds4_session *s, const ds4_tokens *p, char *err, size_t n) { TURN(s); return ds4_session_sync_multimodal(s, p, NULL, 0, err, n); }
 static void ways_of_drawing(float t, int k, float p, float m) { temperature = t; top_k = k; top_p = p <= 0 ? 1 : p; min_p = m; }
-static const float *odds_now(void) { return now_talk == at_work ? (const float *)at_(out_odds) + (uint64_t)the_session.row * WORDS : now_talk->odds_kept; }
-int ds4_session_argmax_excluding(ds4_session *s, int not_) { odds_wanted(s); VISIT(s); const float *o = shyly(odds_now(), 0, -1); int b; for (;;) { b = -1; for (int i = 0; i < WORDS; i++) if (i != not_ && (b < 0 || o[i] > o[b])) b = i; if (!history_n || !echo_of(history[history_n - 1], b)) return b; ((float *)o)[b] = -1e30f; } }
+static const float *odds_now(void) { return odds_rows() + (uint64_t)the_session.row * WORDS; }
+int ds4_session_argmax_excluding(ds4_session *s, int not_) { odds_wanted(s); VISIT(s); const float *o = shyly(odds_now(), 0, -1); int b; for (;;) { b = -1; for (int i = 0; i < WORDS; i++) if (i != not_ && (b < 0 || o[i] > o[b])) b = i; if (!history_n || !echo_of(history[history_n - 1], b)) return b; o = exclude_score(o, b); } }
 int ds4_session_argmax(ds4_session *s) { VISIT(s); return ds4_session_argmax_excluding(s, -1); }
 int ds4_session_sample(ds4_session *s, float t, int k, float p, float m, uint64_t *rng) { odds_wanted(s); VISIT(s);
     ways_of_drawing(t,k,p,m);
@@ -2115,11 +2148,51 @@ int ds4_session_sample(ds4_session *s, float t, int k, float p, float m, uint64_
 int ds4_session_eval(ds4_session *s, int w, char *err, size_t n) { TURN(s); if (history_n + 2 >= s->ctx) return say_error(err, n, "the context is full");
     if (history_n >= odds_at && history_n < odds_at + odds_n && history[history_n] == w) { record_cost(history_n, nats[history_n]); s->row = history_n++ - odds_at; s->live = true; next_sure = -1; asked_again++; known_words(history_n - 1); return 0; }
     odds_wanted(s); const float *z = odds_now(); if (w != next_sure) pending_at = -1; history[history_n] = w; word_noted(history_n, history_n ? z : NULL); read_on(history_n, history_n + 1); known_words(history_n - 1); return 0; }
-int ds4_session_eval_speculative(ds4_session *s, int first, int most, int eos, float t, int k, float p, float m, uint64_t *rng, int *out, int cap, char *err, size_t n) { TURN(s);
-    int room_ = s->ctx - history_n - 8; if (most < room_) room_ = most; if (cap < room_) room_ = cap; if (room_ < 1) return say_error(err, n, "the context is full"), -1;
-    if (!s->live && history_n) read_on(history_n - 1, history_n); ways_of_drawing(t, k, p, m); if (rng && *rng) dice = *rng;
-    const int at = history_n, old = at > odds_at && at < odds_at + odds_n && history[at] == first ? at - odds_at : 0; history[at] = first; if (first != next_sure) pending_at = -1; word_noted(at, !at ? NULL : (const float *)at_(out_odds) + (uint64_t)s->row * WORDS); const int got = old ? rows_again(old, room_) : round_of_words(at, room_); history_n = at + got; if (!old) s->seen = at + open_rows; written_through(s->seen); s->row = last_row; s->live = true; next_sure = history[history_n]; extra_rule=rule_now(); if (rng) *rng = dice;
+static int first_word(ds4_session *s, int first) {
+    const int at = history_n, old = at > odds_at && at < odds_at + odds_n && history[at] == first ? at - odds_at : 0; history[at] = first; if (first != next_sure) pending_at = -1; word_noted(at, at ? odds_rows() + (uint64_t)s->row * WORDS : NULL); return old;
+}
+static int words_out(ds4_session *s, int at, int got, int written, int eos, uint64_t *rng, int *out) {
+    history_n = at + got; if (written) s->seen = at + written; written_through(s->seen); s->row = last_row; s->live = true; next_sure = history[history_n]; extra_rule = rule_now(); if (rng) *rng = dice;
     memcpy(out, history + at, sizeof(int) * (size_t)got); for (int i = 0; i < got; i++) if (out[i] == eos) { ds4_session_rewind(s, at + i + 1); known_words(at); return i + 1; } known_words(at); return got;
+}
+static int room_for_words(const ds4_session *s, int most, int cap) { int r = s->ctx - history_n - 8; if (most < r) r = most; return cap < r ? cap : r; }
+int ds4_session_eval_speculative(ds4_session *s, int first, int most, int eos, float t, int k, float p, float m, uint64_t *rng, int *out, int cap, char *err, size_t n) { TURN(s);
+    const int room_ = room_for_words(s, most, cap); if (room_ < 1) return say_error(err, n, "the context is full"), -1;
+    if (!s->live && history_n) read_on(history_n - 1, history_n); ways_of_drawing(t, k, p, m); if (rng && *rng) dice = *rng;
+    const int at = history_n, old = first_word(s, first), got = old ? rows_again(old, room_) : round_of_words(at, room_); return words_out(s, at, got, old ? 0 : open_rows, eos, rng, out);
+}
+
+static uint64_t rounds_shared, rows_shared;
+int ds4_sessions_eval_rounds(ds4_round *q, int count, char *err, size_t n) {
+    static int first_one; if (count < 1) return 0; TURN(q[0].session); int wrong = 0;
+    for (int from = 0; from < count; from += ROWS) {
+        const int m = count - from < ROWS ? count - from : ROWS; static set_out b[ROWS]; static ds4_round *of[ROWS]; static int olds[ROWS]; int going = 0, row = 0;
+        if (m == 1) { ds4_round *x = q + from; inside = (talk *)x->session; x->got = ds4_session_eval_speculative(x->session, x->first, x->most, x->eos, x->temperature, x->top_k, x->top_p, x->min_p, x->rng, x->out, x->cap, err, n); wrong |= x->got < 0; continue; }
+        first_one++; static const int *copies[ROWS]; static int many[ROWS], kinds[ROWS];
+        for (int i = 0; i < m; i++) {
+            ds4_round *x = q + from + (i + first_one) % m; ds4_session *s = x->session; inside = (talk *)s; now_talk = inside; x->got = -1;
+            const int room_ = room_for_words(s, x->most, x->cap); if (room_ < 1) { wrong = say_error(err, n, "the context is full"); continue; }
+            if (!s->live && history_n) { turn_to(s); read_on(history_n - 1, history_n); } ways_of_drawing(x->temperature, x->top_k, x->top_p, x->min_p); if (x->rng && *x->rng) dice = *x->rng;
+            const int at = history_n, old = first_word(s, x->first); if (old) { x->got = words_out(s, at, rows_again(old, room_), 0, x->eos, x->rng, x->out); continue; }
+            way_of_writing = what_is_written(at); look_for_circles(at); int c, kind; const int *copy_ = copy_at(at, room_, &c, &kind);
+            if (c > 5) { turn_to(s); const int got = wide_round(at, copy_, c, kind); x->got = words_out(s, at, got, open_rows, x->eos, x->rng, x->out); continue; }
+            b[going].at = at; b[going].dice = dice; b[going].way = way_of_writing; copies[going] = copy_; many[going] = c; kinds[going] = kind; olds[going] = room_; of[going++] = x;
+        }
+        if (!going) continue; nobody(); int way = 0; whose_n = 0;
+        for (int i = 0; i < going; i++) {
+            ds4_round *x = of[i]; now_talk = inside = (talk *)x->session; ways_of_drawing(x->temperature, x->top_k, x->top_p, x->min_p); dice = b[i].dice; way_of_writing = b[i].way; if (way_of_writing > way) way = way_of_writing;
+            const int left = ROWS - row - (going - i - 1) * (ROWS / going), most_ = many[i] || going == 1 || (going == 2 && !way_of_writing) ? left : 1;
+            b[i] = round_begins(b[i].at, olds[i], row, most_, copies[i], many[i], kinds[i], going == 1); rows_of(b[i].at, b[i].k); row += b[i].k;
+        }
+        const double t0 = clock_ms(); way_of_writing = way; rows_pass(); memset(row_inside, 0, sizeof row_inside); memcpy(lacks_, row_lacks, sizeof lacks_); ms_check += clock_ms() - t0; rounds++; rounds_shared += going > 1; rows_shared += going > 1 ? (uint64_t)row : 0;
+        for (int i = 0; i < going; i++) memcpy(((talk *)of[i]->session)->odds_kept[0], (const float *)at_(out_odds) + (uint64_t)b[i].row * WORDS, (size_t)b[i].k * WORDS * 4);
+        for (int i = 0; i < going; i++) {
+            nobody(); ds4_round *x = of[i]; ds4_session *s = x->session; now_talk = inside = (talk *)s; ways_of_drawing(x->temperature, x->top_k, x->top_p, x->min_p); dice = b[i].dice; s->row = 0; s->live = false; open_rows = b[i].k < 2 ? 2 : b[i].k;
+            const int got = round_ends(&b[i], now_talk->odds_kept[0]); x->got = words_out(s, b[i].at, got, open_rows, x->eos, x->rng, x->out);
+        }
+        nobody();
+    }
+    return wrong;
 }
 
 enum { SAVED = 0x31343231, SAVED_FORM = 7 };
@@ -2226,9 +2299,10 @@ int ds4_engine_open(ds4_engine **out, const ds4_engine_options *o) {
 }
 int ds4_engine_create_with_gpu_config(ds4_engine **out, const ds4_engine_options *o, const struct ds4_gpu_config *g) { return ds4_engine_open(out, o); }
 void ds4_engine_close(ds4_engine *e) {}
+static size_t kept_rows(void) { return (size_t)(the_session.row + 1 > odds_n ? the_session.row + 1 : odds_n) * WORDS * 4; }
+static void nobody(void) { if (!at_work) return; now_talk = at_work; if (the_session.live) memcpy(now_talk->odds_kept, at_(out_odds), kept_rows()); at_work = NULL; }
 static void turn_to(const ds4_session *s) {
-    now_talk = at_work; if ((const void *)s == (void *)at_work) return; if (the_session.live) memcpy(now_talk->odds_kept, (const float *)at_(out_odds) + (uint64_t)the_session.row * WORDS, sizeof now_talk->odds_kept); the_session.row = 0; odds_n = 0;
-    now_talk = at_work = (talk *)(uintptr_t)s; if (the_session.live) memcpy(at_(out_odds), now_talk->odds_kept, sizeof now_talk->odds_kept); while (short_n > SHORT) in_short[short_word[--short_n]] = 0; short_at = 0; gram_next = gram_asked = -1;
+    if ((const void *)s != (const void *)at_work) { nobody(); now_talk = at_work = (talk *)(uintptr_t)s; if (the_session.live) memcpy(at_(out_odds), now_talk->odds_kept, kept_rows()); gram_next = gram_asked = -1; } now_talk = at_work;
 }
 int ds4_session_create(ds4_session **out, ds4_engine *e, int ctx) {
     int i = 0; while (i < TALKS && talk_of[i] && talk_of[i]->open) i++; if (i == TALKS) { fprintf(stderr, "ds4: %d conversations at a time are the most\n", TALKS); return 1; } if (ctx > longest_text - 64) { fprintf(stderr, "ds4: the engine was started for %d tokens of context\n", longest_text - 64); return 1; }
@@ -2266,7 +2340,10 @@ int ds4_session_argmax_ignoring_eos(ds4_session *s, ds4_think_mode m) { odds_wan
 int ds4_session_eval_speculative_argmax_ignoring_eos(ds4_session *s, int first, int most, int eos, ds4_think_mode m, int *out, int cap, char *err, size_t n) { TURN(s); if (most < 1 || cap < 1) return 0; if (ds4_session_eval(s, first, err, n)) return -1; out[0] = first; return 1; }
 bool ds4_session_can_eval_argmax(const ds4_session *s) { return false; }
 int ds4_session_eval_argmax(ds4_session *s, int w, char *err, size_t n) { TURN(s); return ds4_session_eval(s, w, err, n) ? -1 : ds4_session_argmax(s); }
-int ds4_sessions_eval_batch(ds4_decode_item *i, int c, char *err, size_t n) { for (int j = 0; j < c; j++) if (ds4_session_eval(i[j].session, i[j].token, err, n)) return 1; return 0; }
+int ds4_sessions_eval_batch(ds4_decode_item *i, int c, char *err, size_t n) {
+    static ds4_round q[TALKS]; static int out[TALKS]; if (c > TALKS) return say_error(err, n, "too many conversations"); for (int j = 0; j < c; j++) q[j] = (ds4_round){.session = i[j].session, .first = i[j].token, .most = 1, .cap = 1, .eos = -1, .temperature = temperature, .top_k = top_k, .top_p = top_p, .min_p = min_p, .out = out + j};
+    const int wrong = ds4_sessions_eval_rounds(q, c, err, n); for (int j = 0; j < c; j++) { VISIT(i[j].session); next_sure = -1; } return wrong;
+}
 int ds4_sessions_eval_batch_speculative_argmax(ds4_decode_item *i, int c, int (*got)[2], int *many, char *err, size_t n) { if (ds4_sessions_eval_batch(i, c, err, n)) return 1; for (int j = 0; j < c; j++) got[j][0] = i[j].token, many[j] = 1; return 0; }
 int ds4_session_token_logprob(ds4_session *s, int w, ds4_token_score *out) { odds_wanted(s); VISIT(s);
     if (!out || w < 0 || w >= WORDS) return 0; const float *o = odds_now(); float top = -INFINITY; double sum = 0; for (int i = 0; i < WORDS; i++) top = fmaxf(top, o[i]); for (int i = 0; i < WORDS; i++) sum += exp((double)o[i] - top);

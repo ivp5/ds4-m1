@@ -577,6 +577,15 @@ typedef struct {
     int token;
 } ds4_decode_item;
 
+typedef struct {
+    ds4_session *session;
+    int first, most, eos, top_k;
+    float temperature, top_p, min_p;
+    uint64_t *rng;
+    int *out, cap, got;
+} ds4_round;
+int ds4_sessions_eval_rounds(ds4_round *rounds, int count, char *err, size_t errlen);
+
 /* Advance independent sessions by one token each. Batch size one is exactly
  * ds4_session_eval(). Backends without native batching use a correctness-first
  * sequential fallback. */

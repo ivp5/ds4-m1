@@ -132,12 +132,27 @@ one_task one_self(void) { return now_runs; }
 
 int one_lock(one_mutex *m) {
     const int me = now_runs + 1;
-    while (m->owner && m->owner != me) { tasks[now_runs].until = clock_ns() + 1000000; tasks[now_runs].state = WAITING; give_way(); tasks[now_runs].until = 0; }
+    if (m->owner && m->owner != me) {
+        int *last = &m->first;
+        while (*last) last = &tasks[*last - 1].next;
+        *last = me;
+        tasks[now_runs].next = 0;
+        while (m->owner != me) { tasks[now_runs].state = WAITING; give_way(); }
+    }
     m->owner = me;
     m->depth++;
     return 0;
 }
-int one_unlock(one_mutex *m) { if (m->depth > 0 && !--m->depth) m->owner = 0; return 0; }
+static void hand_over(one_mutex *m) {
+    m->depth = 0;
+    m->owner = m->first;
+    if (!m->first) return;
+    task *t = tasks + m->first - 1;
+    m->first = t->next;
+    t->next = 0;
+    t->state = READY;
+}
+int one_unlock(one_mutex *m) { if (m->depth > 0 && !--m->depth) hand_over(m); return 0; }
 
 static int wait_for(one_cond *c, one_mutex *m, uint64_t until) {
     task *t = tasks + now_runs;
@@ -149,7 +164,7 @@ static int wait_for(one_cond *c, one_mutex *m, uint64_t until) {
     t->woken = 0;
     t->until = until;
     t->state = WAITING;
-    m->owner = m->depth = 0;
+    hand_over(m);
     give_way();
     t->until = 0;
     if (!t->woken) for (int *p = &c->first; *p; p = &tasks[*p - 1].next) if (*p == now_runs + 1) { *p = t->next; break; }
