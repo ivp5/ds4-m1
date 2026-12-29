@@ -995,6 +995,10 @@ if (!hits) die("replace: %s stands as a whole word in none of these files", was)
         if (argc < 2) for (int i = 0; i < nfiles; i++) if (!strchr(files[i], '/') && !strncasecmp(files[i], "readme", 6) && !no_text(files[i]) && load(&now, files[i]) && now.lines) {
             int b = now.lines; if (now.n > 9000) for (b = 1; b < now.lines && now.at[b + 1] < 5000; b++) {} if (now.at[b] > 9000) break;
             printf(b == now.lines ? "%s: lines 1-%d (end of file)\n" : "%s: lines 1-%d of %d\n", files[i], b, now.lines); show(&now, 1, b); if (b == now.lines) seen(&now, files[i]); break; }
+        if (argc < 2) {
+            static const char *const not_[] = {"readme", "licen", "copying", "change", "history", "news", "authors", "contributors", "agents", "clau", "requirements", "security", "code_of", NULL}; int room = 8000, docs = 0;
+            for (int i = 0; i < nfiles && docs < 4; i++) { const char *f_ = files[i]; t = tail_of(f_); bool no = strchr(f_, '/') || (strcasecmp(t, ".md") && strcasecmp(t, ".txt") && strcasecmp(t, ".rst")); for (int j = 0; not_[j] && !no; j++) no = !strncasecmp(f_, not_[j], strlen(not_[j])); if (no || no_text(f_) || !load(&now, f_) || !now.lines || now.n > 4000 || now.n > room || !as_is(f_, &now)) continue; room -= now.n; docs++; if (nprinted < 8192) printed[nprinted][0] = 1, printed[nprinted++][1] = now.lines; seen(&now, f_); }
+        }
         return 0;
     }
     if (!strcmp(me, "place")) { const struct rlimit most = {10, 10}; setrlimit(RLIMIT_CPU, &most);
