@@ -29,7 +29,7 @@ The speeds come from real requests to the agent, four for this engine and eight 
 - **`--batch on`,** off from the start: the model writes one script a step in the place of single calls. In it, it reads, searches, edits, tests and ends its work. It sees the project before your first request, and reads it while you type. Your screen, the commands and the options stay antirez's; a script looks like a call of his `bash`. An edit is a SEARCH and REPLACE block: the old lines word for word, and they must stand in the file exactly once, which is his rule. In the directory of a project: `~/ds4-m1/m1max/ds4-agent --batch on`.
 - **A better draft model** (300 MB to fetch).
 
-Thirteen requests say who is quicker, not who solves more. In one of them this version without `--batch` wrote an amount of the request, 61,30, as 61,40 into the list and said it was done; the cause is being looked for. Check numbers it has copied for you.
+Thirteen requests say who is quicker, not who solves more. In one of them this version without `--batch` wrote an amount of the request, 61,30, as 61,40 into the list and said it was done. Looking for the cause we found a fault that every version before 29 December, 06:30, had: in about one of a hundred passes a sum on the GPU was made before all of its parts were visible, and one number of a word came from the layer before. It is mended; whether it was the cause of that amount is not known. Check numbers it has copied for you.
 
 ## Start
 

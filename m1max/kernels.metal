@@ -2717,16 +2717,18 @@ static inline void llms_k2m_mix_tg(constant llms_k2m_args & p, device const floa
     sr = simd_sum(sr);
     if (tiisg == 0) atomic_store_explicit(&sr_row[8u * j + (uint)vs], as_type<uint>(sr), memory_order_relaxed);
     threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
-    if (sgitg == 0 && tiisg == 0) { const uint old = atomic_fetch_add_explicit(&sr_row[216u + j], 1u, memory_order_relaxed); flag[0] = old == 3u ? 1u : 0u; }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sgitg == 0 && tiisg == 0) { atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device); const uint old = atomic_fetch_add_explicit(&sr_row[216u + j], 1u, memory_order_relaxed); flag[0] = old == 3u ? 1u : 0u; if (old == 3u) atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device); }
+    threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
     if (flag[0] == 0u || sgitg != 0) return;
     const float v = tiisg < 8 ? as_type<float>(atomic_load_explicit(&sr_row[8u * j + tiisg], memory_order_relaxed)) : 0.0f;
     const float tot = simd_sum(v);
     if (tiisg != 0) return;
     atomic_store_explicit(&sr_row[216u + j], 0u, memory_order_relaxed);
     atomic_store_explicit(&sr_row[192u + j], as_type<uint>(tot), memory_order_relaxed);
+    atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
     const uint oldr = atomic_fetch_add_explicit(&sr_row[255u], 1u, memory_order_relaxed);
     if (oldr != 23u) return;
+    atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
     atomic_store_explicit(&sr_row[255u], 0u, memory_order_relaxed);
     device float * mrow = mixo + 24ul * row;
     for (int k = 0; k < 24; ++k) mrow[k] = as_type<float>(atomic_load_explicit(&sr_row[192u + (uint)k], memory_order_relaxed));
@@ -3228,16 +3230,18 @@ static inline void llms_k2m_mix_tg4(constant llms_k2m_args & p, device const flo
     sr = simd_sum(sr);
     if (tiisg == 0) atomic_store_explicit(&sr_row[8u * j + (uint)vs], as_type<uint>(sr), memory_order_relaxed);
     threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
-    if (sgitg == 0 && tiisg == 0) { const uint old = atomic_fetch_add_explicit(&sr_row[216u + j], 1u, memory_order_relaxed); flag[0] = old == 1u ? 1u : 0u; }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sgitg == 0 && tiisg == 0) { atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device); const uint old = atomic_fetch_add_explicit(&sr_row[216u + j], 1u, memory_order_relaxed); flag[0] = old == 1u ? 1u : 0u; if (old == 1u) atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device); }
+    threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
     if (flag[0] == 0u || sgitg != 0) return;
     const float v = tiisg < 8 ? as_type<float>(atomic_load_explicit(&sr_row[8u * j + tiisg], memory_order_relaxed)) : 0.0f;
     const float tot = simd_sum(v);
     if (tiisg != 0) return;
     atomic_store_explicit(&sr_row[216u + j], 0u, memory_order_relaxed);
     atomic_store_explicit(&sr_row[192u + j], as_type<uint>(tot), memory_order_relaxed);
+    atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
     const uint oldr = atomic_fetch_add_explicit(&sr_row[255u], 1u, memory_order_relaxed);
     if (oldr != 23u) return;
+    atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
     atomic_store_explicit(&sr_row[255u], 0u, memory_order_relaxed);
     device float * mrow = mixo + 24ul * row;
     for (int k = 0; k < 24; ++k) mrow[k] = as_type<float>(atomic_load_explicit(&sr_row[192u + (uint)k], memory_order_relaxed));
@@ -5978,8 +5982,8 @@ kernel void kernel_llms_hc_pre_fused_rows(
         }
         if (args.canary >= 2) return;
         threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
-        if (tid == 0) { const uint old = atomic_fetch_add_explicit(&scr[24], 1u, memory_order_relaxed); flag[0] = old == 23u ? 1u : 0u; }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid == 0) { atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device); const uint old = atomic_fetch_add_explicit(&scr[24], 1u, memory_order_relaxed); flag[0] = old == 23u ? 1u : 0u; if (old == 23u) atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device); }
+        threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
         if (flag[0] == 0u || tid != 0) return;
         atomic_store_explicit(&scr[24], 0u, memory_order_relaxed);
         float m[24];
