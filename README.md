@@ -17,6 +17,10 @@
 
 The speeds come from real requests to the agent, four for this engine and eight for the one before; reading is a line fitted through their reads. They are with experts of negligible effect left out, which is how the programs start (`--skip-negligible on`); with every expert waited for the engine before wrote about half as fast. Eight repairs were given to both engines, to this one in an earlier build of the same day: each solved four, in 257 and 258 s for each one solved, and neither said it was done when it was not.
 
+## 30 December 2026: please update if your copy is from 29 December, 16:13 or later
+
+`git pull`, then `make deepseek-setup`; nothing is fetched anew. Since that hour the draft model had worked without its list of rows. Its guesses were bad (1.5 words came out of a round, 2.1 now), so writing was a quarter slower. And now and then a row of its numbers was written over an expert in memory, four to nine times in 3,000 words, which could lead a long thought astray. After the repair none of 3,200 experts in memory differed from the pack.
+
 ## New on 29 December 2026
 
 **Please update if you use an earlier version.** Until 18:00 the rule against loops hid a path, a line of code or a number that the model had written once, and it could get it wrong the next time. Until 10:45 the shell ran whatever stood between backticks in a closing sentence of `--batch on`.

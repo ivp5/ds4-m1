@@ -1081,7 +1081,7 @@ static void draft_guesses(int at, int k) {
         const uint32_t d[34] = {3, (uint32_t)k, 12, 0, INNER, WIDE, E_, 0, 136, 0, 1224, 0, 6266880, 0, INNER, 3, (uint32_t)k, 1, 4, 0, 9216, 0, 27648, 0, WIDE, 3, 20480, 0, 2};
                 K(PLANES); B(0, normed, 0); B(1, planes_a, 0); B(2, planes_b, 0); C(3, p, 16); E(WIDE * R, 1, 1, 256);
         K(D_UP); C(0, u, 136); C(1, v, 48); B(2, d_gate_bank[s], 0); B(3, d_up_bank[s], 0); B(4, normed, 0); B(5, d_mid[0], 0); B(6, d_mid[1], 0); B(7, d_mid[2], 0); B(8, picked, 0); B(9, picked_weight, 0); B(10, d_order, 0); B(12, planes_a, 0); B(13, planes_b, 0); T(1280); G(72, 1, W, 32, 5, 1);
-        K(D_PLANES); B(0, d_mid[2], 0); B(1, planes_a, 0); B(2, planes_b, 0); C(3, q, 16); E(INNER, W, 1, 128);
+        K(D_PLANES); B(0, d_mid[2], 0); B(1, planes_a, 0); B(2, planes_b, 0); C(3, q, 16); B(4, d_order, 0); E(INNER, W, 1, 128);
         K(D_DOWN_); C(0, d, 136); B(1, d_down_bank[s], 0); B(2, planes_a, 0); B(3, planes_b, 0); B(4, tails, 0); B(5, picked, 0); G(40, R, 3, 32, 4, 1);
         const uint32_t s6[8] = {WIDE, 3, (uint32_t)k, D_NAMES, 12, 0, 20480, 0}; K(SUM_SIX); C(0, s6, 32); B(1, d_down_bank[s], 0); B(2, tails, 0); B(3, block, 0); B(4, picked, 0); B(5, next_x, 0); B(6, block, 0); E(WIDE, R, 1, 256);
         spread_rows(k, block, d_streams[1], d_split_b, d_streams[0]);
