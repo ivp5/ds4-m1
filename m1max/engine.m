@@ -1457,10 +1457,12 @@ static void record_cost(int at, float cost) {
     const int w = history[at], i_ = at & 63; word_was[i_] = word_last[w]; plain_word[i_] = !(evidence[at] & 0x7fffffffu);
     if (evidence[at] & 0x7fffffffu) short_leave(at, (int)(evidence[at] & 0x7fffffffu) - 1, saved_leave[at], true);
     word_last[w] = at + 1; nats[at] = cost; nats_before[at + 1] = nats_before[at] + cost; copy_kind[at] = 0; source[at] = -1; chain[at] = at + 1; new_until[at + 1] = new_until[at] + 1; if (at < 15) return;
-    const uint32_t h = of_sixteen(at); const int q = last16[h] - 1; int b = at > 15 && source[at - 1] >= 0 && history[source[at - 1] + 1] == w ? source[at - 1] + 1 : -1; last_was[i_] = last16[h]; last16[h] = at + 1;
-    if (b < 0 && q >= 15 && q < at && !memcmp(history + q - 15, history + at - 15, 64)) b = q; if (b < 0) return; plain_word[i_] = false;
-    const bool on = b > 15 && history[b - 16] == history[at - 16]; const int lag = at - b, first = lag > 16 ? lag : 16, from = chain[at] = on && chain[at - 1] < at ? chain[at - 1] : at - 15, run = at + 1 - from; source[at] = b;
+    const uint32_t h = of_sixteen(at); const int q = last16[h] - 1, goes_on = at > 15 && source[at - 1] >= 0 && history[source[at - 1] + 1] == w ? source[at - 1] + 1 : -1; last_was[i_] = last16[h]; last16[h] = at + 1;
+    const int b = q >= 15 && q < at && !memcmp(history + q - 15, history + at - 15, 64) ? q : goes_on; if (b < 0) return; plain_word[i_] = false;
+    const bool on = b > 15 && history[b - 16] == history[at - 16]; const int lag = at - b, first = lag > 16 ? lag : 16; int from = at - 15; if (on && b == goes_on && chain[at - 1] < at) from = chain[at - 1]; else while (from > lag && history[from - 1] == history[from - 1 - lag]) from--;
+    chain[at] = from; source[at] = b; const int run = at + 1 - from;
     for (int j = at - 15; j <= at; j++) { if (source[j] < 0 && j >= lag) source[j] = j - lag; new_until[j + 1] = new_until[j] + (source[j] < 0); }
+    if (own_since[at] > at) return;
     if ((copy_kind[b] | (on ? copy_kind[at - 1] : 0)) & ASKED) { copy_kind[at] = ASKED; return; }
     if (run == 2 * first && nats_before[at + 1] - nats_before[from + lag] < .02) { circles_back(from); for (int j = from; j < at; j++) copy_kind[j] = 0; copy_kind[at] = ASKED; return; }
     if (run != 2 * first && nats_before[at + 1] - nats_before[at - 15] <= .05 && !((copy_kind[b] | (on ? copy_kind[at - 1] : 0)) & BAD)) return;
