@@ -1628,7 +1628,7 @@ static void tile_remembers(int l, int o, int at, int n, bool one) {
     norm(pooled, KEYVALUE, pool_norm[l], pooled, half, false, m, 128);
     matrix_args(say, KEYVALUE, INDEX, 1024, 2, (uint32_t)m, 1); K(MATRIX_F16_1); C(0, say, 112); B(1, index_k[l], 0); B(2, pooled, 0); B(3, index_key, 0); T(128); G(INDEX, (uint64_t)m, 1, 32, 1, 1);
     norm(index_key, INDEX, index_norm[l], index_key, half, false, m, 32);
-    for (int j = 0; j < 2; j++) { uint32_t r[38] = {j ? KEYVALUE : INDEX, 1, (uint32_t)m, (uint32_t)first, 0, one ? 1 : 2}; memcpy(r + 6, speed_far, 128); beside = true; K(T_ROPE); C(0, r, 152); B(1, j ? pooled : index_key, 0); G(1, (uint64_t)m, 1, 32, 1, 1); }
+    for (int j = 0; j < 2; j++) { uint32_t r[38] = {j ? KEYVALUE : INDEX, 1, (uint32_t)m, (uint32_t)first, 0, one ? 1 : 2}; memcpy(r + 6, speed_far, 128); beside = j != 0; K(T_ROPE); C(0, r, 152); B(1, j ? pooled : index_key, 0); G(1, (uint64_t)m, 1, 32, 1, 1); }
     round_to(index_key, 0, INDEX, (uint32_t)m, 2); beside = true; round_to(pooled, 0, KEYVALUE, (uint32_t)m, 3);
     for (int j = 0; j < 2; j++) { const uint32_t w = (uint32_t)m * (j ? KEYVALUE : INDEX); beside = j; K(COPY_HALF); C(0, &w, 4); B(1, j ? pooled : index_key, 0); B(2, j ? long_kv[o] : long_index[o], to * (j ? 1024 : 256)); G((w + 1023) / 1024, 1, 1, 256, 1, 1); }
 keep:
@@ -1782,7 +1782,7 @@ static bool read_text(const int *w, int at, int n, int end) {
     static id<MTLCommandBuffer> names[2], done_[2]; bool stopped = false; double tile_begun = 0;
     for (int done = 0, many; done < n && !stopped; done += many, at += many) {
         many = stretch_of(n - done); const bool last = done + many == n; ng_text = w; ng_now ^= 1; if (!done) stretch_words(ng_now, at, many); stretch_words(ng_now ^ 1, at + many, stretch_of(n - done - many)); for (int r = 0; r < many; r++) { row_into(at + r, (float *)at_(c_streams) + (uint64_t)r * STATE); if (r < 64) ngram_next(); }
-        memory_look(); in_tiles = true; const int seen = many > HALF_T ? many - HALF_T : 0; oldest = many > HALF_T ? at + seen : 0; int todo_n = 0; done_[0] = done_[1] = nil;
+        memory_look(); in_tiles = true; const int seen = many > HALF_T ? many - HALF_T : 0; oldest = done || many > HALF_T ? at + seen : 0; int todo_n = 0; done_[0] = done_[1] = nil;
         for (int l = 0, k; l < (last ? LAYERS : 21); l++) for (int off = l > 20 ? seen : 0; off < many; off += k) { k = many - off < ROWS_T ? many - off : ROWS_T; if (l == 20 && off < seen && off + k > seen) k = seen - off; if (pictures) k = until_border(at + off, k); todo[todo_n++] = (typeof(todo[0])){l, off, k, l < 20 || (last && off >= seen), pictures && picture_of(at + off) >= 0}; }
         for (int i = 0, sent = 0; i < todo_n && !stopped; i++) {
             for (; sent < todo_n && sent <= i + 1 && (sent <= i || todo[sent].l == todo[i].l || todo[sent].off + todo[sent].k <= todo[i].off); sent++) {
