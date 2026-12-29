@@ -673,6 +673,23 @@ static bool nearest(const char *his_) {
     const int b_ = q->b > q->a + 44 ? q->a + 44 : q->b; printf("(Nearest to his words here:)\n%s: lines %d-%d of %d\n", files[q->file], q->a, b_, now.lines); show(&now, q->a, b_); seen(&now, files[q->file]); return true;
 }
 
+static void glance_(const char *his_, const char *file) {
+    static const char *const CODE[] = {".py", ".js", ".ts", ".mjs", ".cjs", ".jsx", ".tsx", ".c", ".h", ".m", ".mm", ".cpp", ".cc", ".hpp", ".rb", ".go", ".rs", ".java", ".kt", ".php", ".swift", ".sh", ".lua", ".cs", ".scala", ".pl", NULL}, *const AWAY[] = {"test", "spec", "example", "bench", "docs/", "doc/", "dist/", "vendor", "fuzz", ".min.", ".d.ts", NULL};
+    enum { TOP = 48, HEADS = 130 }; static struct { int i; double v; } top[HEADS + 1]; static unsigned char has[FILES][24]; static double v_[FILES]; int n = 0, m = 0; his_words(his_); memset(held_, 0, sizeof held_); if (!wants_) return;
+    struct timespec t0, t1; clock_gettime(CLOCK_MONOTONIC, &t0);
+    if (!file) {
+        project(NULL, 0, NULL, ""); for (int f = 0; f < nfiles; f++) {
+            v_[f] = -1; bool off = !in(CODE, tail_of(files[f])); for (int k = 0; AWAY[k] && !off; k++) off = strcasestr(files[f], AWAY[k]) != NULL; if (off || away(files[f])) continue; clock_gettime(CLOCK_MONOTONIC, &t1); if (t1.tv_sec - t0.tv_sec > 2) break; if (!load(&now, files[f])) continue;
+            v_[f] = 0; m++; for (const char *c = now.b, *e = now.b + now.n; c < e; c++) { const int k = hit(c, now.b); if (k >= 0) { if (has[f][k] < 200) has[f][k]++; c += want_n[k] - 1; } } for (int k = 0; k < wants_; k++) held_[k] += has[f][k] > 0; for (const char *c = files[f]; *c; c++) { const int k = hit(c, files[f]); if (k >= 0) has[f][k] = 255; } }
+        for (int f = 0; f < nfiles; f++) if (v_[f] >= 0) { for (int k = 0; k < wants_; k++) if (has[f][k]) v_[f] += log(1 + (m - held_[k] + .5) / (held_[k] + .5)) * (has[f][k] == 255 ? 3 : 1 + .3 * log(has[f][k])); int j = n < TOP ? n++ : TOP; for (; j && top[j - 1].v < v_[f]; j--) top[j] = top[j - 1]; top[j].i = f; top[j].v = v_[f]; }
+        for (int i = 0; i < n; i++) printf("%s\n", files[top[i].i]); return;
+    }
+    if (!load(&now, file)) return; ndefs = 0; for (int l = 1; l <= now.lines && ndefs < 40000; l++) if (indent(&now, l) <= 8 && defines(&now, l)) { defs[ndefs].l = l; defs[ndefs].e = closes(&now, l); defs[ndefs].n = width(&now, l) > 100 ? 100 : width(&now, l); defs[ndefs].in_ = false; ndefs++; }
+    for (int i = 0; i < ndefs; i++) { memset(has[i], 0, 24); for (const char *c = now.b + now.at[defs[i].l], *e = now.b + now.at[defs[i].e + 1], *h = c + width(&now, defs[i].l); c < e; c++) { const int k = hit(c, now.b); if (k >= 0) { if (c < h) has[i][k] = 255; else if (has[i][k] < 200) has[i][k]++; c += want_n[k] - 1; } } for (int k = 0; k < wants_; k++) held_[k] += has[i][k] > 0; }
+    for (int i = 0; i < ndefs; i++) { v_[i] = 0; for (int k = 0; k < wants_; k++) if (has[i][k]) v_[i] += log(1 + (ndefs - held_[k] + .5) / (held_[k] + .5)) * (has[i][k] == 255 ? 3 : 1 + .3 * log(has[i][k])); int j = n < HEADS ? n++ : HEADS; for (; j && top[j - 1].v < v_[i]; j--) top[j] = top[j - 1]; top[j].i = i; top[j].v = v_[i]; }
+    for (int i = 0; i < n; i++) defs[top[i].i].in_ = true; for (int i = 0; i < ndefs; i++) if (defs[i].in_) { const char *h = now.b + now.at[defs[i].l]; int k = defs[i].n; while (k && (*h == ' ' || *h == '\t')) h++, k--; printf("%d-%d %.*s\n", defs[i].l, defs[i].e, k, h); }
+}
+
 enum { PLACES = 30 }; static struct { char kind, file[256], before[1200], after[1200]; int l; } place_[PLACES + 1]; static int places_, first_;
 static void place(char kind, const char *file, int l, const char *b, int nb, const char *a, int na) {
     if (places_ > PLACES) return; if (nb >= 1200 || na >= 1200 || strlen(file) > 255 || memchr(b, 31, (size_t)nb)) { places_ = PLACES + 1; return; }
@@ -1079,6 +1096,7 @@ if (!hits) die("replace: %s stands as a whole word in none of these files", was)
         }
         return 0;
     }
+    if (!strcmp(me, "glance")) { glance_(argc > 1 ? argv[1] : "", argc > 2 ? argv[2] : NULL); return 0; }
     if (!strcmp(me, "place")) { const struct rlimit most = {10, 10}; setrlimit(RLIMIT_CPU, &most);
         int left = argc > 2 ? atoi(argv[2]) : SHOWN, shown = 0;
         for (const char *p = argc > 1 ? argv[1] : ""; *p && asked < ASKED;) {

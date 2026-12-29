@@ -429,7 +429,7 @@ static void agent_trace(agent_worker *w, const char *fmt, ...);
 static void agent_trace_text(agent_worker *w, const char *label,
                              const char *text, size_t len);
 static bool agent_stream_wants_greedy_sampling(const agent_stream_renderer *sr);
-static bool batch_on;
+static bool batch_on, inside_on;
 static void agent_publish_system_status(agent_worker *w, const char *msg);
 static int agent_web_confirm(void *privdata, const char *message,
                              char *err, size_t err_len);
@@ -945,6 +945,8 @@ static agent_config parse_options(int argc, char **argv) {
             c.engine.n_threads = parse_int(need_arg(&i, argc, argv, arg), arg);
         } else if (!strcmp(arg, "--batch")) {
             c.engine.read_quickly = batch_on = on_off_arg(need_arg(&i, argc, argv, arg), arg);
+        } else if (!strcmp(arg, "--inside")) {
+            inside_on = on_off_arg(need_arg(&i, argc, argv, arg), arg);
         } else if (!strcmp(arg, "--trash")) {
             c.trash = on_off_arg(need_arg(&i, argc, argv, arg), arg);
         } else if (!strcmp(arg, "--chdir")) {
@@ -1638,6 +1640,22 @@ static void agent_hints_compacted(agent_hints *h) {
 static void agent_e5b_append_note(agent_worker *w);
 static void agent_vision_append_note(agent_worker *w);
 
+static FILE *inside_; static char inside_path[PATH_MAX];
+static void inside_open(int argc, char **argv) {
+    if (!inside_on) return; struct stat st; const char *h = getenv("HOME"); snprintf(inside_path, sizeof inside_path, "%s/.ds4", h && *h ? h : "."); mkdir(inside_path, 0755); strlcat(inside_path, "/inside.log", sizeof inside_path);
+    if (!stat(inside_path, &st) && st.st_size > 20 << 20) { static char old[PATH_MAX]; snprintf(old, sizeof old, "%.*s.1.log", (int)strlen(inside_path) - 4, inside_path); rename(inside_path, old); }
+    const int fd = open(inside_path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0600); inside_ = fd < 0 ? NULL : fdopen(fd, "a"); if (!inside_) { fprintf(stderr, "ds4-agent: %s cannot be written\n", inside_path); return; }
+    time_t t = time(NULL); static char d[PATH_MAX]; if (!getcwd(d, sizeof d)) d[0] = 0; fprintf(inside_, "\n\n================ %.24s, in %s\n               ", ctime(&t), d); for (int i = 0; i < argc; i++) fprintf(inside_, " %s", argv[i]); fputc('\n', inside_); fflush(inside_);
+}
+static void inside_text(const char *what, const char *s, size_t n) {
+    if (!inside_) return; time_t t = time(NULL); struct tm z; localtime_r(&t, &z); fprintf(inside_, "\n%02d:%02d:%02d  %s\n", z.tm_hour, z.tm_min, z.tm_sec, what); bool fresh = true;
+    for (size_t i = 0; i < n; i++) { const unsigned char c = (unsigned char)s[i]; if (fresh) fputs("    ", inside_); fresh = c == '\n'; if (c >= 32 || c == '\n' || c == '\t') fputc(c, inside_); } if (!fresh) fputc('\n', inside_); fflush(inside_);
+}
+static void inside(const char *what, const char *fmt, ...) { if (!inside_) return; static char b[1 << 17]; va_list a; va_start(a, fmt); const int n = vsnprintf(b, sizeof b, fmt, a); va_end(a); inside_text(what, b, n < 0 ? 0 : (size_t)n < sizeof b ? (size_t)n : sizeof b - 1); }
+static void inside_once(const char *s) { static bool done; if (!done) inside_text("INSTRUCTIONS, IN FRONT OF EVERYTHING", s, strlen(s)); done = done || inside_; }
+static void inside_reply(agent_worker *w, int from) {
+    if (!inside_) return; static char b[1 << 20]; size_t n = 0; for (int i = from; i < w->transcript.len; i++) { size_t k = 0; char *x = ds4_token_text(w->engine, w->transcript.v[i], &k); if (n + k < sizeof b) { memcpy(b + n, x, k); n += k; } free(x); } if (n) inside_text("THE MODEL WROTE", b, n); inside("THE ENGINE", "%s", ds4_inside());
+}
 #include "ds4_batch.h"
 
 static void agent_worker_append_hints_context(agent_worker *w) {
@@ -1675,11 +1693,12 @@ static void agent_append_system_prompt(ds4_engine *engine, ds4_tokens *tokens,
      * ｜DSML｜ must remain plain content, not control tokens. */
     if (batch_on) {
         ds4_chat_append_message(engine, tokens, "system", "");
-        ds4_tokenize_rendered_chat(engine, batch_text, tokens);
+        ds4_tokenize_rendered_chat(engine, batch_text, tokens); inside_once(batch_text);
         if (extra && extra[0] && strcmp(extra, "You are a helpful coding assistant running inside ds4-agent.")) ds4_chat_append_message(engine, tokens, "system", extra);
         return;
     }
     char *tools_prompt = agent_build_tools_prompt(engine, edit_upto);
+    inside_once(tools_prompt);
     if (ds4_engine_is_mistral5(engine)) {
         if (extra && *extra) {
             size_t len = strlen(tools_prompt);
@@ -1781,6 +1800,7 @@ static void agent_wake_locked(agent_worker *w) {
  * to the terminal, which keeps linenoise redraws serialized in one place. */
 static void agent_publish(agent_worker *w, const char *s, size_t n) {
     if (!n) return;
+    if (batch_hide) { batch_hid(s, n); return; }
     pthread_mutex_lock(&w->mu);
     if (w->out_len + n + 1 > w->out_cap) {
         size_t cap = w->out_cap ? w->out_cap * 2 : 4096;
@@ -1922,6 +1942,7 @@ static void agent_trace_tokens(agent_worker *w, const char *label,
 
 static void agent_trace_text(agent_worker *w, const char *label,
                              const char *text, size_t len) {
+    if (inside_ && label && text) inside_text(!strcmp(label, "user") || !strcmp(label, "queued_user") ? "YOU" : !strcmp(label, "assistant") ? "YOU READ" : !strcmp(label, "compaction-summary") ? "THE CONVERSATION IS SHORTENED: this summary by the model stands in its place" : "THE MODEL IS TOLD, NOT BY YOU", text, len);
     if (!w || !w->trace) return;
     pthread_mutex_lock(&w->mu);
     agent_trace_time(w->trace);
@@ -10584,6 +10605,7 @@ static bool agent_tool_observation_commit(agent_worker *w,
     ds4_vision_span *spans = NULL;
     if (!agent_tool_observation_build(w, obs, &next, &spans, err, err_len))
         return false;
+    for (size_t i = 0; i < obs->part_count; i++) if (obs->parts[i].len) inside_text("THE MODEL READS", obs->parts[i].text, obs->parts[i].len);
     ds4_tokens_free(&w->transcript);
     w->transcript = next;
     for (size_t i = 0; i < obs->image_count; i++) {
@@ -11416,7 +11438,7 @@ static int worker_break_thinking_loop(agent_worker *w, agent_stream_renderer *st
         return 0;
     }
     agent_trace(w, "thinking loop period=%d position=%d injecting=%d",
-                period, w->transcript.len, forced.len);
+                period, w->transcript.len, forced.len); inside("A CIRCLE IN THE THOUGHT", "The same %d tokens again and again; this is put into its thought: Wait, I'm stuck in a loop and I need to stop repeating myself immediately.", period);
     int rc = worker_accept_generated_tokens(w, &forced, generated, t0, stream, err, err_len);
     ds4_tokens_free(&forced);
     return rc ? -1 : 1;
@@ -11495,6 +11517,7 @@ static int worker_run_turn(agent_worker *w, const char *user_text) {
     const ds4_think_mode think_his = think_mode;
     const float temp_his = cfg->gen.sampling.temperature, min_p_his = cfg->gen.sampling.min_p;
     bool batch_quick = batch_on && ds4_think_mode_enabled(think_mode), batch_again = false;
+    shy_run = 0; batch_hide = false;
     for (int tool_round = 0; ; tool_round++) {
         if (batch_on) think_mode = batch_quick ? DS4_THINK_NONE : think_his;
         if (!resume_assistant && agent_worker_should_compact(w, longest_tool)) {
@@ -11620,6 +11643,7 @@ static int worker_run_turn(agent_worker *w, const char *user_text) {
         int compaction_lookahead = 0;
         bool rescued_call = false;
         batch_state = batch_held_n = sent_n = 0;
+        if (batch_quick) shy_begins(w);
         double t0 = now_sec();
         pthread_mutex_lock(&w->mu);
         w->status.state = AGENT_WORKER_GENERATING;
@@ -11733,11 +11757,12 @@ static int worker_run_turn(agent_worker *w, const char *user_text) {
                     ds4_tokens_push(&shut, agent_special_token_id(w->engine, "</think>"));
                     const int bad = agent_worker_rewind(w, block_start + ti, err, sizeof(err)) != 0 || worker_accept_generated_tokens(w, &shut, &generated, t0, &stream, err, sizeof(err)) != 0;
                     ds4_tokens_free(&shut);
-                    agent_trace(w, "it has said what it looks at");
+                    agent_trace(w, "it has said what it looks at"); inside("A THOUGHT IS CUT SHORT", "It has said what it looks at, so the look comes now:\n%s", sent_);
                     if (bad) { agent_dsml_parser_free(&dsml); agent_set_error(w, err); return 1; }
                     restart_sampling = true;
                     break;
                 }
+                if (batch_quick && batch_state == 2 && shy_meets(text, text_len)) { free(text); batch_again = stop_block = true; break; }
                 if (cfg->edit_upto &&
                     agent_edit_upto_forcer_should_replace(&upto_forcer,
                                                            &dsml,
@@ -11882,7 +11907,10 @@ static int worker_run_turn(agent_worker *w, const char *user_text) {
         }
 
         if (batch_on) cfg->gen.sampling.temperature = temp_his, cfg->gen.sampling.min_p = min_p_his;
+        if (batch_quick && got_tool && tool_round && shy_same()) batch_again = true;
+        shy_ends(w, batch_again);
         if (batch_again) {
+            agent_trace(w, "thrown away after %d tokens", generated); inside("THROWN AWAY", "%d tokens written without a thought in front; it thinks first now. %s\n%s", generated, generated ? "The script wanted to change something, to end the work, or was the one before once more:" : "It began with words and not with a script.", generated ? shy_all : "");
             batch_again = batch_quick = false;
             w->transcript.len = assistant_start;
             agent_dsml_parser_free(&dsml);
@@ -11890,7 +11918,7 @@ static int worker_run_turn(agent_worker *w, const char *user_text) {
             continue;
         }
         agent_trace(w, "generation finished tool_round=%d generated=%d carried=%d context_limited=%d",
-                    tool_round, generated, carried_generation, context_limited);
+                    tool_round, generated, carried_generation, context_limited); inside_reply(w, assistant_start);
         bool interrupted = worker_should_interrupt(w);
         const bool partial_tool = stream.dsml_active || stream.dsml_start_len > 0 ||
                                   dsml.state != AGENT_DSML_SEARCH;
@@ -12088,7 +12116,7 @@ static int worker_run_turn(agent_worker *w, const char *user_text) {
             goto observation_error;
         agent_tool_observation_free(&observation);
         agent_dsml_parser_free(&dsml);
-        batch_quick = false;
+        batch_quick = batch_on && ds4_think_mode_enabled(think_his) && (batch_quick ? ++shy_run : (shy_run = 0)) < 1 && shy_may();
         if (batch_on && got_tool && batch_finished(w)) {
             agent_set_status(w, AGENT_WORKER_IDLE);
             return 0;
@@ -14899,6 +14927,7 @@ int main(int argc, char **argv) {
             return 1;
         }
     }
+    inside_open(argc, argv);
     cfg.engine.context_size = cfg.gen.ctx_size;
     cfg.engine.placement_ctx_hint = cfg.gen.ctx_size;
     if (cfg.gpu_vram_arg || cfg.gpu_devices_arg) {

@@ -118,7 +118,7 @@ enum { FIRST_MIX, SPREAD, MIX_DOWN, PLAIN_NORM, SINKHORN, NORM, NORM_HALF, MATRI
        K2_NGRAM, K3_NGRAM, K4_NGRAM, K5_NGRAM, K6_NGRAM, K2_F16, K3_F16, K4_F16, K5_F16, K6_F16, K2_F16_4, K3_F16_4, K4_F16_4, K5_F16_4, K6_F16_4, K2_WORDS, K3_WORDS, K4_WORDS, K5_WORDS, K6_WORDS,
        FIR_UP_2, FIR_UP_4, FIR_DOWN_2, FIR_DOWN_4,
        MATRIX_F32, RING_MIX, K2_ONE, K3_ONE, K4_ONE, D_BACK, D_BACK_SUM, D_ROUTER, D_UP, D_PLANES, D_DOWN_, D_WORDS, D_WORDS3,
-       T_MIX, T_MIX_SUM, T_TURNED, T_SPLIT, T_SPLIT_SUM, T_WHOLE, T_BACK, T_OUT_X, T_OUT_A, T_OUT_B, T_OUT_SUM, T_ROUTE, T_UP_1, T_UP_2, T_UP_4, T_PLANES, T_JOBS, T_DOWN, T_SIX, T_NGRAM, T_HIDE, T_PACK, T_SCORES, T_F16_2, T_F16_4, T_ROPE, LEAN, LEAN_FAR, LEAN_ADD, NGRAM_OPEN, ONCE_OUT, MIX_NEXT, SUM_READY, ADD_SIZED, SIZED, LOW_READY, KEYS_READY, QUERY_READY, HEADS_READY, GATE_READY, QUERY_HALVES, LOOK_HALVES, HEADS_HALVES,
+       T_MIX, T_MIX_SUM, T_TURNED, T_SPLIT, T_SPLIT_SUM, T_WHOLE, T_BACK, T_OUT_X, T_OUT_A, T_OUT_B, T_OUT_SUM, T_ROUTE, T_UP_1, T_UP_2, T_UP_4, T_PLANES, T_DOWN, T_NGRAM, T_HIDE, T_PACK, T_SCORES, T_F16_2, T_F16_4, T_ROPE, LEAN, LEAN_FAR, LEAN_ADD, NGRAM_OPEN, ONCE_OUT, MIX_NEXT, SUM_READY, SIZED, LOW_READY, KEYS_READY, QUERY_READY, HEADS_READY, GATE_READY, QUERY_HALVES, LOOK_HALVES, HEADS_HALVES,
        V_MATRIX, V_ROUND, V_ADD_BIAS, V_NORM, V_THREE, V_LOOK, V_BIAS_ADD, V_SWIGLU, V_ADD, V_THREE_BY_THREE, V_GELU, CURVED_B, KERNELS };
 static id<MTLComputePipelineState> kernel[KERNELS];
 static const struct { const char *name; short groups; } kernel_is[KERNELS] = {
@@ -144,8 +144,8 @@ static const struct { const char *name; short groups; } kernel_is[KERNELS] = {
     [D_BACK] = {"llms_mqa_partial"}, [D_BACK_SUM] = {"llms_mqa_reduce"}, [D_ROUTER] = {"llms_draft_route"}, [D_UP] = {"kernel_llms_bs64_k1_p5_f32"}, [D_PLANES] = {"kernel_llms_g32d_xplanes"}, [D_DOWN_] = {"kernel_llms_g32d_down1_p5_f32"}, [D_WORDS] = {"llms_q2s_k5_ix"}, [D_WORDS3] = {"llms_q2s_k3_ix"},
     [T_MIX] = {"llms_mix24"}, [T_MIX_SUM] = {"llms_mix24_sum"}, [T_TURNED] = {"kernel_llms_x2ht"}, [T_SPLIT] = {"kernel_llms_q4g64_kspr5le_xt"}, [T_SPLIT_SUM] = {"kernel_llms_q4g_ksred"}, [T_WHOLE] = {"kernel_llms_q4g64rb5le_xt"}, [T_BACK] = {"kernel_llms_att2_h32pv2"},
     [T_OUT_X] = {"kernel_llms_duo933_x"}, [T_OUT_A] = {"kernel_llms_duo933_a2"}, [T_OUT_B] = {"kernel_llms_duo933_s2"}, [T_OUT_SUM] = {"kernel_llms_duo933_end"}, [T_ROUTE] = {"kernel_llms_router_bf16_tile32"}, [T_UP_1] = {"kernel_fir739_k1_p4_f32_prompt6"}, [T_UP_2] = {"kernel_fir739_k2_p4_f32_prompt6"}, [T_UP_4] = {"kernel_fir739_k4_p4_f32_prompt6"},
-    [T_PLANES] = {"kernel_llms_g32d_xplanes"}, [T_JOBS] = {"kernel_llms_g32d_group"}, [T_DOWN] = {"kernel_fir739_packet"}, [T_SIX] = {"kernel_llms_sum6_partials_f32"}, [T_NGRAM] = {"m1_x8_g64"}, [T_HIDE] = {"llms_minus_inf_tails"}, [T_PACK] = {"m1_ix_pack"}, [T_SCORES] = {"m1_ix_scores"},
-    [T_F16_2] = {"kernel_llms_mul_mv_f16_f32_sgmt32a_k4r2"}, [T_F16_4] = {"kernel_llms_mul_mv_f16_f32_sgmt32a_k4r4"}, [T_ROPE] = {"kernel_dsv41_rope"}, [CURVED_B] = {"kernel_ds41_curved_b"}, [LEAN] = {"lean"}, [LEAN_FAR] = {"lean_far"}, [LEAN_ADD] = {"lean_add"}, [NGRAM_OPEN] = {"ngram_open"}, [ONCE_OUT] = {"once_out"}, [MIX_NEXT] = {"mix_next"}, [SUM_READY] = {"sum_ready"}, [ADD_SIZED] = {"add_sized"}, [SIZED] = {"sized"}, [LOW_READY] = {"low_ready"}, [KEYS_READY] = {"keys_ready"}, [QUERY_READY] = {"query_ready"}, [HEADS_READY] = {"heads_ready"}, [QUERY_HALVES] = {"query_halves"}, [LOOK_HALVES] = {"look_halves"}, [HEADS_HALVES] = {"heads_halves"}, [GATE_READY] = {"gate_ready"},
+    [T_PLANES] = {"kernel_llms_g32d_xplanes"}, [T_DOWN] = {"kernel_fir739_packet"}, [T_NGRAM] = {"m1_x8_g64"}, [T_HIDE] = {"llms_minus_inf_tails"}, [T_PACK] = {"m1_ix_pack"}, [T_SCORES] = {"m1_ix_scores"},
+    [T_F16_2] = {"kernel_llms_mul_mv_f16_f32_sgmt32a_k4r2"}, [T_F16_4] = {"kernel_llms_mul_mv_f16_f32_sgmt32a_k4r4"}, [T_ROPE] = {"kernel_dsv41_rope"}, [CURVED_B] = {"kernel_ds41_curved_b"}, [LEAN] = {"lean"}, [LEAN_FAR] = {"lean_far"}, [LEAN_ADD] = {"lean_add"}, [NGRAM_OPEN] = {"ngram_open"}, [ONCE_OUT] = {"once_out"}, [MIX_NEXT] = {"mix_next"}, [SUM_READY] = {"sum_ready"}, [SIZED] = {"sized"}, [LOW_READY] = {"low_ready"}, [KEYS_READY] = {"keys_ready"}, [QUERY_READY] = {"query_ready"}, [HEADS_READY] = {"heads_ready"}, [QUERY_HALVES] = {"query_halves"}, [LOOK_HALVES] = {"look_halves"}, [HEADS_HALVES] = {"heads_halves"}, [GATE_READY] = {"gate_ready"},
     [V_MATRIX] = {"kernel_glm53_mul_mm_bf16_f32"}, [V_ROUND] = {"kernel_deepseek4_vision_round_bf16"}, [V_ADD_BIAS] = {"kernel_glm53_vision_add_bias"}, [V_NORM] = {"kernel_glm53_vision_rms_bf16"}, [V_THREE] = {"kernel_deepseek4_vision_qkv_rope"}, [V_LOOK] = {"kernel_glm53_vision_attention"},
     [V_BIAS_ADD] = {"kernel_deepseek41_vision_bias_residual"}, [V_SWIGLU] = {"kernel_deepseek41_vision_swiglu_split"}, [V_ADD] = {"kernel_deepseek4_vision_add_residual"}, [V_THREE_BY_THREE] = {"kernel_deepseek4_vision_aligner_reorder"}, [V_GELU] = {"kernel_deepseek4_vision_gelu_bias"} };
 static id<MTLCommandBuffer> run; static id<MTLComputeCommandEncoder> now;
@@ -1079,6 +1079,7 @@ static void draft_guesses(int at, int k) {
 }
 
 enum { CUT = 512, NEXT = 256 };
+static float bend_by = 2;
 typedef struct { int32_t *id; float *p; int n; float most; } cut;
 static int32_t answer_id[WORDS], offer_id[GUESSES][CUT];
 static float answer_p[WORDS], offer_p[GUESSES][CUT];
@@ -1199,6 +1200,13 @@ static int guess(int row, int last, cut *c) {
     refine_proposed(c,(const float*)at_(normed)+(uint64_t)row*WIDE,z,(const uint8_t*)at_(output),refine_rows);
     if (temperature > 0) settle(c,0); else { float all = 0; for (int i = 0; i < c->n; i++) all += expf(c->p[i] - c->p[0]); c->most = 1 / all; c->n = 1; c->p[0] = 1; return c->id[0]; }
     float r = throw_dice(); for (int i = 0; i < c->n; i++) if ((r -= c->p[i]) <= 0) return c->id[i]; return c->id[c->n - 1];
+}
+static const cut *bent(const cut *p, const cut *q) {
+    static float of_q[4096], p_[4096]; static cut b; float lo = 1 / bend_by, hi = 1; if (p->n > 4096) return p;
+    for (int i = 0; i < p->n; i++) { of_q[i] = 0; for (int j = 0; j < q->n; j++) if (q->id[j] == p->id[i]) { of_q[i] = q->p[j]; break; } }
+    for (int t = 0; t < 20; t++) { const float c = (lo + hi) / 2; float s = 0; for (int i = 0; i < p->n; i++) s += fminf(fmaxf(of_q[i], c * p->p[i]), c * bend_by * p->p[i]); if (s < 1) lo = c; else hi = c; }
+    float s = 0; for (int i = 0; i < p->n; i++) s += p_[i] = fminf(fmaxf(of_q[i], hi * p->p[i]), hi * bend_by * p->p[i]); for (int i = 0; i < p->n; i++) p_[i] /= s;
+    b = *p; b.p = p_; return &b;
 }
 static int from_the_rest(const cut *p, const cut *q) {
     static float by_id[WORDS];float sum=0;
@@ -1608,7 +1616,7 @@ static int round_of_words(int at, int room_left) {
     for (; r <= n && next < 0; r++) {
         cut *p = &answer_space; const float *z = (const float *)at_(out_odds) + (uint64_t)r * WORDS; if (r) word_noted(at + r, z - WORDS); z = shyly(z, at, r); cut_behind(z, history[at + r], p); circle_held(at + r + 1, z, p);
         if (r == n) { float x = throw_dice(); next = p->id[p->n - 1]; for (int i = 0; i < p->n; i++) if ((x -= p->p[i]) <= 0) { next = p->id[i]; break; } break; }
-        const cut *q = &was_drawn_from[r]; const int32_t w = history[at + r + 1]; float a = 0, b = 1; for (int i = 0; i < p->n; i++) if (p->id[i] == w) a = p->p[i]; for (int i = 0; i < q->n; i++) if (q->id[i] == w) b = q->p[i]; if (!copy_n) stood_so(r, q->most, fminf(1, a / b));
+        const cut *q = &was_drawn_from[r]; const int32_t w = history[at + r + 1]; if (bend_by > 1 && way_of_writing == 1 && !copy_n && !lag_held && list_hold <= 0 && pending_at != at + r + 1 && (source[at + r] < 0 || at + r + 1 - chain[at + r] < 8)) p = (cut *)bent(p, q); float a = 0, b = 1; for (int i = 0; i < p->n; i++) if (p->id[i] == w) a = p->p[i]; for (int i = 0; i < q->n; i++) if (q->id[i] == w) b = q->p[i]; if (!copy_n) stood_so(r, q->most, fminf(1, a / b));
         if (loose_now && !copy_n && a >= stands_from * p->p[0] && a > 0 && !lag_held && list_hold <= 0 && pending_at != at + r + 1 && (source[at + r] < 0 || at + r + 1 - chain[at + r] < 8) || a >= b || throw_dice() * b < a) stood++; else { if (!wait_for_all && q->n <= 64 && ((row_lacks[r] > .3f && ((ends_open[history[at + r]] && starts_letter[w]) || starts_digit[w])) || (row_lacks[r] > .8f && !copy_n && b >= .8f && a < .05f))) next = judged_again(at, r, p, q), redone = true; else next = from_the_rest(p, q); break; }
     }
     if (lag_held && at + r + 1 > lag_held && next != history[at + r + 1 - lag_held]) circles_left++;
@@ -1616,7 +1624,12 @@ static int round_of_words(int at, int room_left) {
 }
 
 enum { ROWS_T = 256, HALF_T = 128, SLICE = 64, STRETCH = 2048, PAIRS_T = 6 * ROWS_T, XT = 6144 * SLICE * 2, PT = 2304 * 8 * SLICE * 4, SPLIT_ = 96 };
-static place c_chosen, t_turned, t_parts, t_out, t_pool[2], t_pack, t_none, t_jobs, t_job_n, t_lists, t_next_ids, t_next_weights, t_next_odds;
+
+enum { T_ONE=0, T_TWO=NAMES, T_FOUR=3*NAMES, T_LIVE=T_FOUR+PAIRS_T+NAMES,
+       T_PACKETS=T_LIVE+PAIRS_T, T_CLASS=(T_PACKETS+10*((PAIRS_T+7*NAMES)/8)+63)&~63, T_WORDS=2*T_CLASS };
+static uint32_t pairs_[PAIRS_T], gates_[2][3], used_[2], packets_[2];
+static int t_begin[NAMES+1];
+static place c_chosen, t_turned, t_parts, t_out, t_pool[2], t_pack, t_none, t_lists, t_next_ids, t_next_weights, t_next_odds;
 static place set_of[2][7];
 static const int *ng_text; static int ng_at[2], ng_n[2], ng_asked[2][NGRAMS], ng_have[2][NGRAMS], ng_now;
 static bool wide_now;
@@ -1626,9 +1639,9 @@ static place staging;
 static void tiles_lay(void) {
     staging=room(sizeof mark[MARKS-1].span);
     const uint64_t t = ROWS_T, f = 4; c_streams = room((STRETCH + 8) * (uint64_t)STATE * f); c_splits = room(STRETCH * SPLIT_); c_chosen = room(STRETCH * CHOSEN * f);
-    t_turned = room(4 * XT); t_parts = room(4 * PT); t_out = room(12 << 20); t_pool[0] = room(t * 2048); t_pool[1] = room(t * 2048); t_pack = room(HALF_T * 8192); t_none = room(CHOSEN * f); t_jobs = room(1 << 16); t_job_n = room(64); t_lists = room(1 << 16); t_next_ids = room(t * 24); t_next_weights = room(t * 24); t_next_odds = room(2 * t * NAMES * f);
+    t_turned = room(4 * XT); t_parts = room(4 * PT); t_out = room(12 << 20); t_pool[0] = room(t * 2048); t_pool[1] = room(t * 2048); t_pack = room(HALF_T * 8192); t_none = room(CHOSEN * f); t_lists = room(T_WORDS * 4); t_next_ids = room(t * 24); t_next_weights = room(t * 24); t_next_odds = room(2 * t * NAMES * f);
     for (uint32_t i = 0; i < CHOSEN; i++) at_(t_none)[i] = i;
-    const place a[7] = {normed, streams[1], picked, picked_weight, t_lists, t_next_ids, t_next_weights}, b[7] = {room(t * WIDE * f), room(t * STATE * f), room(t * 24), room(t * 24), room(1 << 16), room(t * 24), room(t * 24)}; memcpy(set_of[0], a, sizeof a); memcpy(set_of[1], b, sizeof b);
+    const place a[7] = {normed, streams[1], picked, picked_weight, t_lists, t_next_ids, t_next_weights}, b[7] = {room(t * WIDE * f), room(t * STATE * f), room(t * 24), room(t * 24), room(T_WORDS * 4), room(t * 24), room(t * 24)}; memcpy(set_of[0], a, sizeof a); memcpy(set_of[1], b, sizeof b);
 }
 static void use_set(int z) { const place *s = set_of[z]; normed = s[0]; streams[1] = s[1]; picked = s[2]; picked_weight = s[3]; t_lists = s[4]; t_next_ids = s[5]; t_next_weights = s[6]; }
 static void tile_matrix(place w, place x, uint32_t in, uint32_t out, uint32_t parts, place y, int n) {
@@ -1731,16 +1744,18 @@ static void tile_experts(int l, int off, int n) {
     K(GATE); C(0, g_, 64); B(1, query, 0); B(2, query, ROWS_T * INNER * 4); B(3, query, 2 * ROWS_T * INNER * 4); B(4, t_parts, 0); G(9 * (uint64_t)n, 1, 1, 256, 1, 1);
     beside = true; K(PLANES); B(0, normed, 0); B(1, planes_a, 0); B(2, planes_b, 0); C(3, p, 16); E(WIDE * (uint64_t)n, 1, 1, 256);
     tile_matrix(shared_down[l], (place){query.b, query.at + 2 * ROWS_T * INNER * 4}, INNER, WIDE, 0, low, n); leans(l, L_DOWN, (place){query.b, query.at + 2 * ROWS_T * INNER * 4}, low, n);
-    for (int late = 0; late < 2; late++) for (int j = 0; j < 3; j++) {
-        if (!j) { beside = true; K(WAIT); B(0, flag, 0); B(1, flag_marks, 0); C(2, wait[late], 8); E(32, 1, 1, 32); }
-        beside = j; K(T_UP_1 + j); C(0, g, 136); C(1, h, 48); B(2, gate_table, T_); B(3, up_table, T_); B(4, normed, 0); B(5, heads, 0); B(6, second_, 0); B(7, middle, 0); B(8, picked, 0); B(9, picked_weight, 0); B(10, t_lists, (uint64_t)late * 32768 + 256 + (uint64_t)j * PAIRS_T * 4); B(12, planes_a, 0); B(13, planes_b, 0); B(15, middle, 0); B(16, middle, 7077888);
-        T(1280u << j); I(t_lists, (uint64_t)late * 32768 + 16 * (uint64_t)j, 32, 5);
+    for (int late=0;late<2;late++) if(used_[late]){
+        const uint64_t first=(uint64_t)late*T_CLASS;
+        if(late && late_flag){beside=true;K(WAIT);B(0,flag,0);B(1,flag_marks,0);C(2,wait[1],8);E(32,1,1,32);}
+        bool has_up=false;
+        for(int j=0;j<3;j++) if(gates_[late][j]){
+            beside=has_up;has_up=true; K(T_UP_1 + j); C(0, g, 136); C(1, h, 48); B(2, gate_table, T_); B(3, up_table, T_); B(4, normed, 0); B(5, heads, 0); B(6, second_, 0); B(7, middle, 0); B(8, picked, 0); B(9, picked_weight, 0); B(10, t_lists, 4ull * (late*T_CLASS + (j==0 ? T_ONE : j==1 ? T_TWO : T_FOUR))); B(12, planes_a, 0); B(13, planes_b, 0); B(15, middle, 0); B(16, middle, 7077888);
+            T(1280u<<j); G(INNER/32,1,gates_[late][j],32,5,1);
+        }
+        K(T_PLANES); B(0,middle,0); B(1,tails_b,0); B(2,middle_scales,0); C(3,q,16); B(4,t_lists,4*(first+T_LIVE)); G(INNER/128,used_[late],1,128,1,1);
+        K(T_DOWN); C(0,d,136); B(1,down_table,T_); B(2,t_lists,4*(first+T_PACKETS)); B(3,tails_b,0); B(4,middle_scales,0); B(5,tails,0); G(WIDE/128,packets_[late],1,32,4,1);
     }
-    K(T_PLANES); B(0, middle, 0); B(1, tails_b, 0); B(2, middle_scales, 0); C(3, q, 16); E(INNER, 6 * (uint64_t)n, 1, 128);
-    beside = true; K(T_JOBS); C(0, d, 136); B(1, picked, 0); B(2, t_jobs, 0); B(3, t_job_n, 0); G(1, 1, 1, 1024, 1, 1);
-    K(T_DOWN); C(0, d, 136); B(1, down_table, T_); B(2, t_jobs, 0); B(3, tails_b, 0); B(4, middle_scales, 0); B(5, tails, 0); I(t_job_n, 0, 32, 4);
-    K(T_SIX); C(0, d, 136); B(1, down_table, T_); B(2, tails, 0); B(3, block, 0); B(4, picked, 0); E(WIDE, (uint64_t)n, 1, 256);
-    K(ADD_SIZED); B(0, block, 0); B(1, low, 0); B(2, sizes[l], 0); E(WIDE / 4, (uint64_t)n, 1, 256); own_way(l, n, own_ffn);
+    K(SUM_READY); B(0, picked, 0); B(1, down_table, T_); B(2, tails, 0); B(3, low, 0); B(4, block, 0); B(5, sizes[l], 0); E(WIDE / 4, (uint64_t)n, 1, 256); own_way(l, n, own_ffn);
     tile_spread(n, block, streams[1], c_splits, (uint64_t)off * SPLIT_, (place){c_streams.b, c_streams.at + (uint64_t)off * STATE * 4});
 }
 static int near_rows = 32; static float near_part = .2f;
@@ -1773,19 +1788,40 @@ static void read_ahead(int l, int n, const int *w, int at, int end, int tile) {
     int32_t fresh[NAMES]; const int m = bids(l, n, w, at, end, (int32_t *)at_(t_next_ids), (float *)at_(t_next_weights), fresh, lines_of[SOON] > 24 ? 0 : (int)((float)(n + 42) / 43 * read_more)); fetched[tile] = m; for (int i = 0; i < m; i++) { const int32_t x = l * NAMES + fresh[i]; open_line(x, SOON); used_at[place_of[x] & ~ON_ITS_WAY] = clock_of_layers + 3; }
 }
 static void tile_serve(int l, int n) {
-    const int32_t *id = (const int32_t *)at_(picked); static uint16_t of[NAMES][PAIRS_T]; static int many[NAMES]; uint32_t c[2][3] = {{0}};
-    clock_of_layers++; busy_since = clock_of_layers - 1; open_layer = l; open_missing = 0; memset(many, 0, sizeof many); memset(waits_for, 0, sizeof waits_for);
-    for (int i = 0; i < 6 * n; i++) if (id[i] >= 0) of[id[i]][many[id[i]]++] = (uint16_t)i;
-    for (int e = 0; e < NAMES; e++) if (many[e]) { const int32_t x = l * NAMES + e; asked++; if (here(x)) used_at[place_of[x] & ~ON_ITS_WAY] = clock_of_layers; }
-    for (int e = 0; e < NAMES; e++) if (many[e]) {
+    const int32_t *id = (const int32_t *)at_(picked);
+    uint32_t *base=at_(t_lists);
+    memset(gates_,0,sizeof gates_); memset(used_,0,sizeof used_); memset(packets_,0,sizeof packets_);
+    clock_of_layers++; busy_since=clock_of_layers-1; open_layer=l; open_missing=0;
+    memset(t_begin,0,sizeof t_begin); memset(waits_for,0,sizeof waits_for);
+    for(int i=0;i<6*n;i++) if(id[i]>=0) t_begin[id[i]]++;
+    int count=0;
+    for(int e=0;e<NAMES;e++) {
+        if(t_begin[e]) { const int x=l*NAMES+e; asked++; if(here(x)) used_at[place_of[x]&~ON_ITS_WAY]=clock_of_layers; }
+        t_begin[e]=(count+=t_begin[e]);
+    }
+    t_begin[NAMES]=count;
+    for(int i=6*n;i-->0;) if(id[i]>=0) pairs_[--t_begin[id[i]]]=(uint32_t)i;
+    for(int e=0;e<NAMES;e++) if(t_begin[e+1]>t_begin[e]){
         const int32_t x = l * NAMES + e; while (lines_of[URGENT] > 40) { hear_drive(); bring(); }
         if (place_of[x] < 0) open_line(x, URGENT); else if (place_of[x] & ON_ITS_WAY) for (int j = 0; j < FLYING; j++) if (flying[j].expert == x && flying[j].kind) { lines_of[flying[j].kind]--; lines_of[URGENT]++; flying[j].kind = URGENT; break; }
         const int late = (place_of[x] & ON_ITS_WAY) != 0; if (late) { waits_for[e] = true; open_missing++; } else asked_here++;
-        uint32_t *one = at_(t_lists) + late * 8192 + 64, *two = one + PAIRS_T, *four = two + PAIRS_T, *k = c[late]; int i = 0;
-        for (; many[e] - i > 2; i += 4) for (uint32_t j = 4 * k[2]++, z = 0; z < 4; z++) four[j + z] = i + (int)z < many[e] ? of[e][i + (int)z] : UINT32_MAX;
-        if (many[e] - i == 2) { two[2 * k[1]] = of[e][i]; two[2 * k[1]++ + 1] = of[e][i + 1]; } else if (many[e] - i == 1) one[k[0]++] = of[e][i];
+        uint32_t *list=base+late*T_CLASS, *k=gates_[late];
+        const uint32_t *v=pairs_+t_begin[e];int m=t_begin[e+1]-t_begin[e];
+        memcpy(list+T_LIVE+used_[late],v,4u*m); used_[late]+=m;
+        for(int i=0;i<m;i+=8) {
+            const int width=m-i<8 ? m-i : 8;
+            uint32_t *job=list+T_PACKETS+10*packets_[late]++;
+            job[0]=e; job[1]=width; memcpy(job+2,v+i,4u*width);
+        }
+        while(m>2) {
+            uint32_t *four=list+T_FOUR+4*k[2]++;
+            four[0]=v[0]; four[1]=v[1]; four[2]=v[2]; four[3]=m==3?UINT32_MAX:v[3];
+            if(m==3){ m=0; break; }
+            v+=4; m-=4;
+        }
+        if(m==2) memcpy(list+T_TWO+2*k[1]++,v,8);
+        if(m==1) list[T_ONE+k[0]++]=*v;
     }
-    for (int late = 0; late < 2; late++) { uint32_t *r = at_(t_lists) + late * 8192; for (int j = 0; j < 3; j++) { r[4 * j] = 72; r[4 * j + 1] = 1; r[4 * j + 2] = c[late][j]; } }
     __atomic_thread_fence(__ATOMIC_SEQ_CST); say_flag(tile_flag); late_flag = tile_flag + 1;
 }
 static bool tend(void) {
@@ -2328,6 +2364,11 @@ float ds4_e5b_strength(void) { return steering; }
 float ds4_bf_strength(void) { return frost; }
 unsigned long long ds4_e5b_rows(void) { return steered_rows; }
 
+const char *ds4_inside(void) {
+    static uint64_t was[10]; static double stood_was; static char s[900]; const uint64_t is[10] = {rounds, guessed, stood, words_redone, circles_held, circles_left, left_out, waited_for, reads, read_bytes}; uint64_t d[10]; for (int i = 0; i < 10; i++) { d[i] = is[i] - was[i]; was[i] = is[i]; } const double w = stood_ms - stood_was; stood_was = stood_ms;
+    snprintf(s, sizeof s, "%llu passes to write; %llu words guessed by the draft model, %llu of them kept (%.0f in 100); %llu words judged again with all their experts; a repetition held down at %llu words, left %llu times; experts left out as too light %llu, waited for %llu, fetched from the SSD %llu (%.2f GB), %.2f s of waiting for it", d[0], d[1], d[2], d[1] ? 100. * (double)d[2] / (double)d[1] : 0., d[3], d[4], d[5], d[6], d[7], d[8], (double)d[9] / 1e9, w / 1e3); return s;
+}
+void ds4_read_quickly(bool on) { quick_rule = on; read_more = on ? 1 : 4; }
 void ds4_session_reproject(ds4_session *s) { TURN(s); pending_at = next_sure = -1; odds_n = 0; }
 
 void ds4_pack_defaults(ds4_engine_options *o) {}

@@ -5071,25 +5071,6 @@ typedef decltype(kernel_mul_mm_id<32, half, half4x4, simdgroup_half8x8, half, ha
 typedef decltype(kernel_mul_mm_id<32, half, half4x4, simdgroup_half8x8, half, half2x4, simdgroup_half8x8, block_mxfp4, 2, dequantize_mxfp4_half_lut, half, half4x4, half, half2x4, true>) mul_mm_id_mxfp4_f16_rhs_half_lut_tail_cull;
 typedef decltype(kernel_mul_mm_id_addr<32, half, half4x4, simdgroup_half8x8, half, half2x4, simdgroup_half8x8, block_q2_K, 16, dequantize_q2_K, float, float4x4, float, float2x4>) mul_mm_id_addr;
 typedef decltype(kernel_mul_mm_id_addr<32, half, half4x4, simdgroup_half8x8, half, half2x4, simdgroup_half8x8, block_q2_K, 16, dequantize_q2_K, half, half4x4, half, half2x4>) mul_mm_id_addr_f16_rhs;
-kernel void kernel_llms_sum6_partials_f32(
-        constant ds4_metal_args_mul_mv_id & args,
-        device const uint64_t * addrs,
-        device const float * partial,
-        device char * dst,
-        device const char * ids,
-        uint3 gid [[thread_position_in_grid]]) {
-    const uint row = gid.x, token = gid.y;
-    if (row >= (uint)args.ne0 || token >= (uint)args.nei1) return;
-    device const int32_t *token_ids = (device const int32_t *)(ids + (uint64_t)token * args.nbi1);
-    float s = 0.f;
-    for (int slot = 0; slot < args.nei0; slot++) {
-        const int32_t e = token_ids[slot];
-        if (e < 0 || e >= args.ne02 || e >= 384) continue;
-        if (addrs[(uint)e] == 0) continue;
-        s += partial[((uint64_t)token * (uint64_t)args.nei0 + (uint64_t)slot) * (uint64_t)args.ne0 + row];
-    }
-    ((device float *)(dst + (uint64_t)token * args.nb1))[row] = s;
-}
 static inline uint4 llms_cf_en(uint4 e) { return e; }
 static inline uint4 llms_cf_en(uint2 e) { return uint4(e.x, e.y, 0xFFFFFFFFu, 0xFFFFFFFFu); }
 static inline uint4 llms_cf_en(uint e) { return uint4(e, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu); }
@@ -5277,8 +5258,8 @@ static inline void llms_mid_planes(device const char *src1, device uint *XP, dev
     llms_pack32(xr,gid.x,2304u,p.z&255u,(p.z&256u)!=0,false,XP+16u*block,XS+block,lane);
 }
 kernel void kernel_llms_g32d_xplanes(device const char * src1 [[buffer(0)]], device uint * XP [[buffer(1)]], device float2 * XS [[buffer(2)]],
-                                     constant uint4 & p [[buffer(3)]], uint2 gid [[thread_position_in_grid]], ushort lane [[thread_index_in_simdgroup]]) {
-    llms_mid_planes(src1,XP,XS,p,gid,lane);
+                                     constant uint4 & p [[buffer(3)]], device const uint *active [[buffer(4)]], uint2 gid [[thread_position_in_grid]], ushort lane [[thread_index_in_simdgroup]]) {
+    llms_mid_planes(src1,XP,XS,p,uint2(gid.x,active[gid.y]),lane);
 }
 template <int NPL, bool CANARY>
 static inline void llms_g32d_down1_impl(constant ds4_metal_args_mul_mv_id & args, device const uint64_t * addrs, device const uint * XP, device const float2 * XS,
@@ -5320,36 +5301,6 @@ static inline void llms_g32d_down1_impl(constant ds4_metal_args_mul_mv_id & args
     partial[(ulong)pair * R + row] = y;
 }
 kernel void kernel_llms_g32d_down1_p5_f32(constant ds4_metal_args_mul_mv_id & args [[buffer(0)]], device const uint64_t * addrs [[buffer(1)]], device const uint * XP [[buffer(2)]], device const float2 * XS [[buffer(3)]], device float * partial [[buffer(4)]], device const char * ids [[buffer(5)]], uint3 tg [[threadgroup_position_in_grid]], ushort lane [[thread_index_in_simdgroup]], ushort sg [[simdgroup_index_in_threadgroup]], ushort3 ntg [[threads_per_threadgroup]]) { threadgroup uint sxp[144 * 5]; threadgroup float2 sxs[72]; llms_g32d_down1_impl<5, false>(args, addrs, XP, XS, partial, ids, sxp, sxs, tg, lane, sg, ntg); }
-kernel void kernel_llms_g32d_group(constant ds4_metal_args_mul_mv_id & args [[buffer(0)]], device const char * ids [[buffer(1)]],
-        device int * jobs [[buffer(2)]], device uint * disp [[buffer(3)]], uint tid [[thread_index_in_threadgroup]], uint nthr [[threads_per_threadgroup]]) {
-    threadgroup atomic_uint cnt[384]; threadgroup atomic_uint fill[384]; threadgroup uint jst[384];
-    for (uint e = tid; e < 384u; e += nthr) { atomic_store_explicit(&cnt[e], 0u, memory_order_relaxed); atomic_store_explicit(&fill[e], 0u, memory_order_relaxed); }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    const uint np = (uint)args.nei1 * (uint)args.nei0;
-    for (uint p = tid; p < np; p += nthr) {
-        const uint tok = p / (uint)args.nei0, slot = p - tok * (uint)args.nei0;
-        const int e = ((device const int32_t *)(ids + (ulong)tok * args.nbi1))[slot];
-        if (e >= 0 && e < args.ne02 && e < 384) atomic_fetch_add_explicit(&cnt[e], 1u, memory_order_relaxed);
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (tid == 0) {
-        uint j = 0;
-        for (uint e = 0; e < 384u; e++) { jst[e] = j; j += (atomic_load_explicit(&cnt[e], memory_order_relaxed) + 7u) / 8u; }
-        disp[0] = ((uint)args.ne01 + 127u) / 128u; disp[1] = j; disp[2] = 1u;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint e = tid; e < 384u; e += nthr) {
-        const uint c = atomic_load_explicit(&cnt[e], memory_order_relaxed);
-        for (uint k = 0; 8u * k < c; k++) { device int * jb = jobs + (jst[e] + k) * 10u; jb[0] = (int)e; jb[1] = (int)min(8u, c - 8u * k); }
-    }
-    for (uint p = tid; p < np; p += nthr) {
-        const uint tok = p / (uint)args.nei0, slot = p - tok * (uint)args.nei0;
-        const int e = ((device const int32_t *)(ids + (ulong)tok * args.nbi1))[slot];
-        if (e < 0 || e >= args.ne02 || e >= 384) continue;
-        const uint s = atomic_fetch_add_explicit(&fill[e], 1u, memory_order_relaxed);
-        jobs[(jst[e] + s / 8u) * 10u + 2u + s % 8u] = (int)p;
-    }
-}
 template <int K, typename ET, int NPL, bool CANARY, bool SINGLE=false, bool JOB=false>
 static inline void fir_gate739(constant ds4_metal_args_mul_mv_id & args, constant ds4_metal_dsv4_moe_swiglu_weight_args & act,
         device const uint64_t * gate_addrs, device const uint64_t * up_addrs, device char * dst_gate, device char * dst_up, device char * dst_mid,
@@ -9455,7 +9406,6 @@ kernel void mix_next(constant uint &what [[buffer(0)]], device const float4 *blo
 kernel void sum_ready(device const int *picked [[buffer(0)]], device const ulong *there [[buffer(1)]], device const float4 *tails [[buffer(2)]], device const float4 *shared_one [[buffer(3)]], device float4 *block [[buffer(4)]], device const float4 *sizes [[buffer(5)]], uint2 i [[thread_position_in_grid]]) {
     const uint at = i.y * 1280 + i.x; float4 s = 0; for (int j = 0; j < 6; j++) { const int e = picked[i.y * 6 + j]; if (e >= 0 && e < 384 && there[e] != 0) s += tails[(i.y * 6 + j) * 1280 + i.x]; } block[at] = s * sizes[2560 + i.x] + shared_one[at] * sizes[1280 + i.x];
 }
-kernel void add_sized(device float4 *block [[buffer(0)]], device const float4 *shared_one [[buffer(1)]], device const float4 *sizes [[buffer(2)]], uint2 i [[thread_position_in_grid]]) { const uint at = i.y * 1280 + i.x; block[at] = block[at] * sizes[2560 + i.x] + shared_one[at] * sizes[1280 + i.x]; }
 kernel void sized(device float4 *block [[buffer(0)]], device const float4 *sizes [[buffer(1)]], uint2 i [[thread_position_in_grid]]) { block[i.y * 1280 + i.x] *= sizes[i.x]; }
 
 kernel void low_ready(constant uint &taught [[buffer(0)]], device float4 *x [[buffer(1)]], device const float4 *weight [[buffer(2)]], device half4 *h [[buffer(3)]], device const float *far [[buffer(4)]], device const float4 *u [[buffer(5)]], threadgroup float *part [[threadgroup(0)]],

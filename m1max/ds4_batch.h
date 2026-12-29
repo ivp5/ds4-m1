@@ -39,11 +39,12 @@ static const char batch_text[] =
     "While you reason, say in words what has to change: new code is written once, in the command that changes the file, and an answer is written once, behind the reasoning and not in it. What a test will show is not worked out by hand: the script runs it. The same holds for reckoning: a sum, a share, an amount scaled up or the days between two dates that go into his files or into your answer are computed by a command over the data that stand there. Where you are not sure how something behaves, run a short script instead of recalling it. As soon as what you have seen settles the matter, answer or finish: nothing is looked up twice, and nothing is checked that no longer decides anything.\n"
     "For example:\n" OPEN_ "edit src/report.py <<'EOF'\n<<<<<<< SEARCH\n    total = sum(r.hours for r in rows)\n=======\n    total = sum(r.hours for r in rows if r.billable)\n>>>>>>> REPLACE\nEOF\ninsert src/report.py 57 <<'EOF'\n    lines.append(f\"billable: {total}\")\nEOF\npython3 -m pytest -q tests/test_report.py\nfinish \"The report counts billable hours only and names them in its last line.\"" SHUT_ "\n";
 static const char batch_prelude[] =
-    "FAILED=; DIFFERS=; NL_=$'\\n'; S_=${BASH_EXECUTION_STRING##*#=#}; trap '{ R=$? C_=$BASH_COMMAND; L_=${S_#*\"${C_%%[<>]*}\"}; case $R:$C_ in 1:diff*|1:cmp*) DIFFERS=${DIFFERS:-$C_};; 141:*|1:grep*|1:rg*|1:test*|1:\\[*|1:search*) ;; *) [[ $L_ != \"$S_\" && ${L_%%\"$NL_\"*} == *\\$\\?* ]] || FAILED=${FAILED:-$C_};; esac; } 2>/dev/null' ERR; set -o pipefail\n"   /* a line that prints $? itself has asked for the failure: 'cmd --bad; echo "exit=$?"' held a right finish back for 25 s (item_76) */
+    "FAILED=; DIFFERS=; NL_=$'\\n'; S_=${BASH_EXECUTION_STRING##*#=#}; trap '{ R=$? C_=$BASH_COMMAND; L_=${S_#*\"${C_%%[<>]*}\"}; case $R:$C_ in 1:diff*|1:cmp*) DIFFERS=${DIFFERS:-$C_};; 141:*|1:grep*|1:rg*|1:test*|1:\\[*|1:search*) ;; *) [[ $L_ != \"$S_\" && ${L_%%\"$NL_\"*} == *\\$\\?* ]] || FAILED=${FAILED:-$C_};; esac; } 2>/dev/null' ERR; set -o pipefail\n"
     "read() { if [[ $1 != -* ]] && { [ -e \"$1\" ] || [[ $1 == */* || $1 == *.* ]]; }; then \"$HANDS_BIN/read\" \"$@\"; else builtin read \"$@\"; fi; }\n"
     "finish() { HANDS_RC=$? HANDS_DIFFERS=$DIFFERS command finish \"$FAILED\" \"$@\"; }\ntrap '\"$HANDS_BIN/changed\" \"$?$FAILED\"' EXIT\n#=#\nexport HANDS_SCRIPT=\"$BASH_EXECUTION_STRING\"\n";
 static const char *const BATCH_PROGRAMS[] = {"python3", "deno", "node", "bun", "npm", "git", "gh", "jq", "rg", "sqlite3", "psql", "docker", "swift", "xcodebuild", "go", "cargo", "ruby", "php", "java", "make", "cmake", "clang", "tsc", "pytest", "ruff", NULL};
 static void agent_publish(agent_worker *w, const char *s, size_t n);
+static void agent_publishf(agent_worker *w, const char *fmt, ...);
 static bool worker_should_interrupt(agent_worker *w);
 static void agent_stream_text(agent_stream_renderer *sr, const char *text, size_t len, bool finish);
 static void agent_bash_publish_observation(agent_worker *w, const char *obs);
@@ -88,6 +89,35 @@ static bool over_(void) { while (sent_n && (sent_[sent_n - 1] == ' ' || sent_[se
 static bool batch_said_look(const char *t, size_t k) {
     if (k && (*t == ' ' || *t == '\n') && over_()) { const bool yes = sets_out(); sent_n = 0; if (yes) return true; }
     if (sent_n + (int)k < (int)sizeof sent_ - 1) { memcpy(sent_ + sent_n, t, k); sent_n += (int)k; } else sent_n = 0;
+    return false;
+}
+
+static char shy_all[2400]; static int shy_n, mend_n; static bool batch_hide, hid_mid; static char *hid_, line_[400]; static size_t hid_n, hid_cap; static long hid_log; static int line_n, shy_run;
+static void batch_hid(const char *s, size_t n) { if (hid_n + n > hid_cap) { hid_cap = 2 * (hid_n + n) + 4096; hid_ = xrealloc(hid_, hid_cap); } memcpy(hid_ + hid_n, s, n); hid_n += n; }
+static void shy_begins(agent_worker *w) { batch_hide = true; hid_n = 0; line_n = 0; shy_n = 0; hid_mid = w->chatlog.midline; hid_log = w->chatlog.fp ? ftell(w->chatlog.fp) : 0; }
+static void shy_ends(agent_worker *w, bool thrown) {
+    if (!batch_hide) return;
+    batch_hide = false; if (!thrown) agent_publish(w, hid_, hid_n);
+    else if (w->chatlog.fp) { fflush(w->chatlog.fp); if (!ftruncate(fileno(w->chatlog.fp), hid_log)) fseek(w->chatlog.fp, hid_log, SEEK_SET); w->chatlog.midline = hid_mid; }
+    hid_n = 0;
+}
+static bool shy_may(void) { return batch_got_n < 1500 && !strstr(batch_got, "Traceback") && !strstr(batch_got, "FAILED") && !strcasestr(batch_got, "error"); }
+static bool shy_same(void) { return shy_n > 8 && !strncmp(shy_all, batch_script, (size_t)shy_n - 4); }
+static bool shy_meets(const char *t, size_t k) {
+    if (shy_n + (int)k < (int)sizeof shy_all) { memcpy(shy_all + shy_n, t, k); shy_n += (int)k; shy_all[shy_n] = 0; }
+    static const char *const first[] = {"edit ", "insert ", "replace ", "write ", "undo", "finish", "rm ", "mv ", "cp ", "mkdir ", "touch ", "chmod ", "tee ", "patch ", "perl -i", "perl -pi", "git apply", "git add", "git commit", "git checkout", "git restore", "git reset", "git stash", "git rm", "git mv", "npm install", "npm i ", "pip install", "pip3 install", NULL};
+    static const char *const any[] = {"write_text", "write_bytes", "writeFile", "'w')", "\"w\")", "'a')", "\"a\")", "'w',", "\"w\",", ".unlink(", "os.remove", "os.rename", "shutil.", "sed -i", NULL}, *const kinds[] = {".py", ".js", ".ts", ".mjs", ".json", ".md", ".txt", ".csv", ".html", ".css", ".sh", ".yml", ".yaml", ".toml", ".cfg", ".ini", ".sql", ".c", ".h", NULL};
+    for (size_t i = 0; i < k; i++) {
+        if (t[i] == '\n') {
+            for (const char *p = line_; line_n && (p = strchr(p, '>')); p++) { if (p > line_ && strchr("-=2&<", p[-1])) continue; const char *q = p + 1 + (p[1] == '>'); q += strspn(q, " '\""); const size_t n = strcspn(q, " '\";&|\n"); for (const char *const *w = kinds; *w; w++) if (n > strlen(*w) && !strncmp(q + n - strlen(*w), *w, strlen(*w))) return true; }
+            line_n = 0; line_[0] = 0; continue;
+        }
+        if ((!line_n && (t[i] == ' ' || t[i] == '\t')) || line_n == (int)sizeof line_ - 1) continue;
+        line_[line_n++] = t[i]; line_[line_n] = 0;
+        for (const char *const *w = first; *w; w++) if (!strcmp(line_, *w)) return true;
+        for (const char *const *w = any; *w; w++) { const int n = (int)strlen(*w); if (line_n >= n && !strcmp(line_ + line_n - n, *w)) return true; }
+        if (t[i] == ';' || (t[i] == '&' && line_n > 1 && line_[line_n - 2] == '&')) line_n = 0, line_[0] = 0;
+    }
     return false;
 }
 
@@ -167,12 +197,12 @@ static bool batch_start(bool trash) {
     if (access(at, X_OK)) { fprintf(stderr, "ds4-agent: %s is missing (make builds it); --batch needs it\n", at); return false; }
     snprintf(home, sizeof home, "%s/.ds4", h); mkdir(home, 0755); snprintf(batch_dir, sizeof batch_dir, "%s/hands.%d", home, getpid()); mkdir(batch_dir, 0755); snprintf(batch_bin, sizeof batch_bin, "%s/bin", batch_dir); mkdir(batch_bin, 0755);
     snprintf(batch_said_file, sizeof batch_said_file, "%s/said", batch_dir); snprintf(batch_log_file, sizeof batch_log_file, "%s/log", batch_dir); snprintf(batch_out, sizeof batch_out, "%s/v", batch_dir); mkdir(batch_out, 0755);
-    static const char *const names[] = {"read", "search", "edit", "insert", "replace", "write", "finish", "undo", "view", "place", "old", "changed", "others", "left", "rm", "mv"};
+    static const char *const names[] = {"read", "search", "edit", "insert", "replace", "write", "finish", "undo", "view", "place", "old", "changed", "others", "left", "glance", "rm", "mv"};
     for (size_t i = 0; i < sizeof names / sizeof *names - (trash ? 0 : 2); i++) { static char to[PATH_MAX + 64]; snprintf(to, sizeof to, "%s/%s", batch_bin, names[i]); symlink(at, to); }
     atexit(batch_leave); return true;
 }
 
-static void batch_tell(agent_worker *w, const char *role, const char *text) { ds4_chat_append_message(w->engine, &w->transcript, role, text); }
+static void batch_tell(agent_worker *w, const char *role, const char *text) { inside_text("THE MODEL IS TOLD, NOT BY YOU", text, strlen(text)); ds4_chat_append_message(w->engine, &w->transcript, role, text); }
 static void batch_forget(void) {
     static char p[PATH_MAX * 2]; snprintf(p, sizeof p, "%s/v", batch_dir); DIR *v = opendir(p); for (struct dirent *e; v && (e = readdir(v));) if (e->d_name[0] != '.') { snprintf(p, sizeof p, "%s/v/%s", batch_dir, e->d_name); unlink(p); } if (v) closedir(v);
 }
@@ -184,13 +214,26 @@ static void batch_project(agent_worker *w) {
     batch_tell(w, "system", s); agent_trace(w, "the project as it is now: %d bytes", batch_got_n);
 }
 static void batch_before(agent_worker *w, const char *his) {
-    snprintf(batch_his, sizeof batch_his, "%s", his ? his : ""); batch_ask_n++; batch_looked = 0; batch_done = batch_unseen = false; suite_ran = own_ran = own_test = false; batch_log_was = batch_size(batch_log_file);
+    snprintf(batch_his, sizeof batch_his, "%s", his ? his : ""); batch_ask_n++; mend_n = 0; batch_looked = 0; batch_done = batch_unseen = false; suite_ran = own_ran = own_test = false; batch_log_was = batch_size(batch_log_file);
     static char p[PATH_MAX + 8]; snprintf(p, sizeof p, "%s/others", batch_bin); char *q[] = {p, NULL};
     if (batch_ask(q)) { snprintf(batch_note, sizeof batch_note, "The user has changed these files himself since you saw them. They hold what stands here, and that is what counts now:\n%s", batch_got); batch_tell(w, "system", batch_note); }
+}
+static int mend_numbers(agent_worker *w, const char *text, int most, int *num, float *p, int cap);
+static void batch_glance(agent_worker *w) {
+    static char p_[PATH_MAX + 8], r_[PATH_MAX + 8], ask[1 << 16], note[1 << 16], name[48][300], range[32]; static int num[20]; static float p[20]; int n = 0, k = 0, z = 0, shown = 0; const double t0 = now_sec(); snprintf(p_, sizeof p_, "%s/glance", batch_bin); snprintf(r_, sizeof r_, "%s/read", batch_bin);
+    char *q[] = {p_, batch_his, NULL, NULL}; if (!batch_ask(q)) return; k = snprintf(ask, sizeof ask, "The source files of this project that this request may mean:\n"); for (char *s = strtok(batch_got, "\n"); s && n < 48; s = strtok(NULL, "\n")) { snprintf(name[n++], sizeof name[0], "%s", s); k += snprintf(ask + k, sizeof ask - (size_t)k, "%d %s\n", n, s); }
+    if (n < 2) return; snprintf(ask + k, sizeof ask - (size_t)k, "\nA question beside the work, no script: which of them has to be changed for it? Answer with its number and nothing else."); ds4_read_quickly(false); static int file[2]; static float sure[2]; const int m = mend_numbers(w, ask, n, num, p, 20); int files = 0; for (int i = 0; i < m && files < 2; i++) if (p[i] > .2f) file[files] = num[i] - 1, sure[files++] = p[i];
+    for (int i = 0; i < files && shown < 3; i++) {
+        q[2] = name[file[i]]; if (!batch_ask(q)) continue; static int from[256], to[256]; int d = 0; k = snprintf(ask, sizeof ask, "What %s defines:\n", name[file[i]]); for (char *s = strtok(batch_got, "\n"); s && d < 256; s = strtok(NULL, "\n")) { const char *h = strchr(s, ' '); if (!h || sscanf(s, "%d-%d", from + d, to + d) != 2) continue; d++; k += snprintf(ask + k, sizeof ask - (size_t)k, "%d %s\n", d, h + 1); }
+        if (!d) continue; snprintf(ask + k, sizeof ask - (size_t)k, "\nA question beside the work, no script: in which of them does the change belong? Answer with its number and nothing else."); const int g = d > 1 ? mend_numbers(w, ask, d, num, p, 20) : (num[0] = 1, p[0] = 1, 1); agent_trace(w, "a glance: %s %.2f, %d lines %d-%d %.2f, %.1f s", name[file[i]], sure[i], g, g ? from[num[0] - 1] : 0, g ? to[num[0] - 1] : 0, g ? p[0] : 0, now_sec() - t0);
+        for (int j = 0; j < g && j < 2 && shown < 3; j++) if (p[j] > .15f) { const int a = from[num[j] - 1], b = to[num[j] - 1] > a + 200 ? a + 200 : to[num[j] - 1]; snprintf(range, sizeof range, "%d-%d", a > 3 ? a - 3 : 1, b); char *o[] = {r_, name[file[i]], range, NULL}; if (batch_ask(o) && z + batch_got_n < (int)sizeof note - 400) { z += snprintf(note + z, sizeof note - (size_t)z, "%s", batch_got); shown++; } }
+    }
+    ds4_read_quickly(true); if (!shown) return; snprintf(batch_note, sizeof batch_note, "The place his request points to, as it stands now (found at a glance; the change may belong elsewhere):\n%s", note); batch_tell(w, "system", batch_note);
 }
 static void batch_behind(agent_worker *w) {
     if (batch_small) return; static char p[PATH_MAX + 8], n[16]; snprintf(p, sizeof p, "%s/place", batch_bin); snprintf(n, sizeof n, "%d", BATCH_PLACE); char *q[] = {p, batch_his, n, NULL}; batch_run_n++;
     if (batch_ask(q)) { snprintf(batch_note, sizeof batch_note, "What his words name, as it stands now:\n%s", batch_got); batch_tell(w, "system", batch_note); agent_trace(w, "places laid down: %d characters", batch_got_n); }
+    batch_glance(w);
 }
 static void batch_plain(char *s, size_t cap) {
     size_t n = strlen(s); while (n && isspace((unsigned char)s[n - 1])) n--; char *f = NULL; for (char *p = s; (p = strstr(p, "finish \"")); p++) if (p == s || strchr("\n;&|({ \t", p[-1])) f = p + 8;
@@ -219,6 +262,64 @@ static void batch_label(void) {
     }
     memcpy(batch_got, to, (size_t)z); batch_got_n = z; batch_got[z] = 0;
 }
+
+static char mend_src[200000], mend_text[260000], mend_new[600], mend_note[2400], mend_got[BATCH_ROOM], mend_name[PATH_MAX]; static int mend_at[900]; static uint64_t mend_dice = 2912;
+static void mend_reads(agent_worker *w, char *text, int upto) {
+    char err[200]; const int keep = w->transcript.len; const char c = text[upto]; text[upto] = 0; ds4_chat_append_message(w->engine, &w->transcript, "user", text); text[upto] = c; (void)ds4_session_sync(w->session, &w->transcript, err, sizeof err); w->transcript.len = keep;
+}
+static void mend_told(const char *what, const char *text, const char *answer) { if (!inside_) return; const size_t n = strlen(text); if (n < 1800) inside(what, "%s\n-> %s", text, answer); else inside(what, "%.*s\n[... %zu characters ...]\n%s\n-> %s", 500, text, n - 1500, text + n - 1000, answer); }
+static int mend_numbers(agent_worker *w, const char *text, int most, int *num, float *p, int cap) {
+    static ds4_token_score top[20]; char err[200]; int n = 0; const int keep = w->transcript.len;
+    ds4_chat_append_message(w->engine, &w->transcript, "user", text); ds4_chat_append_assistant_prefix(w->engine, &w->transcript, DS4_THINK_NONE);
+    if (!ds4_session_sync(w->session, &w->transcript, err, sizeof err)) for (int i = 0, k = ds4_session_top_logprobs(w->session, top, 20); i < k; i++) {
+        size_t len = 0; char *x = ds4_token_text(w->engine, top[i].id, &len); int v = 0, d = 0; for (size_t j = 0; j < len && d < 4; j++) if (isdigit((unsigned char)x[j])) v = 10 * v + x[j] - '0', d++; free(x);
+        if (!d || v < 1 || v > most) continue; int j = 0; while (j < n && num[j] != v) j++; if (j == n) { if (n == cap) continue; num[n] = v; p[n++] = 0; } p[j] += expf(top[i].logprob);
+    }
+    w->transcript.len = keep; for (int i = 1; i < n; i++) for (int j = i; j && p[j] > p[j - 1]; j--) { const float a = p[j]; p[j] = p[j - 1]; p[j - 1] = a; const int b = num[j]; num[j] = num[j - 1]; num[j - 1] = b; }
+    float all = 0; for (int i = 0; i < n; i++) all += p[i]; if (all > 1e-6f) for (int i = 0; i < n; i++) p[i] /= all;
+    if (inside_) { static char s[600]; int z = snprintf(s, sizeof s, "numbers have %.3f of the first word's odds; among them:", all); for (int i = 0; i < n && i < 8; i++) z += snprintf(s + z, sizeof s - (size_t)z, " %d (%.2f)", num[i], p[i]); mend_told("ASKED ON THE SIDE, one word, no thought", text, s); } return n;
+}
+static bool mend_line(agent_worker *w, const char *text, float heat) {
+    char err[200]; int n = 0; bool any = false, end = false; const int keep = w->transcript.len; mend_new[0] = 0;
+    ds4_chat_append_message(w->engine, &w->transcript, "user", text); ds4_chat_append_assistant_prefix(w->engine, &w->transcript, DS4_THINK_NONE);
+    if (!ds4_session_sync(w->session, &w->transcript, err, sizeof err)) for (int k = 0; k < 90 && !end; k++) {
+        const int t = heat > 0 ? ds4_session_sample(w->session, heat, 0, 1.f, .05f, &mend_dice) : ds4_session_argmax(w->session); if (ds4_token_is_stop(w->engine, t)) break;
+        size_t len = 0; char *x = ds4_token_text(w->engine, t, &len); for (size_t j = 0; j < len && !end; j++) { if (x[j] == '\n') { end = any; continue; } if (!any && isspace((unsigned char)x[j])) continue; any = true; if (n < (int)sizeof mend_new - 1) mend_new[n++] = x[j]; } free(x);
+        if (ds4_session_eval(w->session, t, err, sizeof err)) break;
+    }
+    w->transcript.len = keep; while (n && isspace((unsigned char)mend_new[n - 1])) n--; mend_new[n] = 0; return n && strncmp(mend_new, "```", 3);
+}
+static bool mend_put(const char *name, const char *s, size_t n) { FILE *f = fopen(name, "w"); if (!f) return false; const bool ok = fwrite(s, 1, n, f) == n; return !fclose(f) && ok; }
+static void mend_official(agent_worker *w, int at, int len, const char *indent_from, int in, const char *whole, size_t z) {
+    const char *a = mend_src + at, *b = a + len; for (int c = 0; c < 12; c++) { size_t n = (size_t)(b - a); const char *q = memmem(mend_src, strlen(mend_src), a, n); if (q && !memmem(q + 1, strlen(q + 1), a, n)) break; if (a > mend_src) { a--; while (a > mend_src && a[-1] != '\n') a--; } if (*b) b += 1 + strcspn(b + 1, "\n"); }
+    int n = snprintf(mend_text, sizeof mend_text, "edit '%s' <<'DS4_END'\n<<<<<<< SEARCH\n%.*s\n=======\n%.*s%.*s%s%.*s\n>>>>>>> REPLACE\nDS4_END\n", mend_name, (int)(b - a), a, (int)(mend_src + at - a), a, in, indent_from, mend_new, (int)(b - (mend_src + at + len)), mend_src + at + len); (void)n;
+    mend_put(mend_name, mend_src, strlen(mend_src)); char *e[] = {"/bin/bash", "-c", mend_text, NULL}; batch_exec(w, e, true); static char now_[sizeof mend_src + 700]; FILE *f = fopen(mend_name, "r"); const size_t k = f ? fread(now_, 1, sizeof now_, f) : 0; if (f) fclose(f); if (k != z || memcmp(now_, whole, z)) mend_put(mend_name, whole, z);
+}
+static bool batch_mend(agent_worker *w, char *const again[]) {
+    static char list[60][400], seen[12][600]; int files = 0, named = -1, many = 0, num[20], tries = 0, line = 0; float p[20]; const double t0 = now_sec(); mend_n++; mend_note[0] = 0; ds4_read_quickly(false);
+    FILE *f = popen("(git ls-files -co --exclude-standard 2>/dev/null || find . -type f -not -path '*/.*' | sed 's,^\\./,,') | grep -E '\\.(py|js|ts|mjs|cjs|jsx|tsx|rb|go|rs|php|swift|sh|c|m)$' | grep -Eiv '(^|/)(node_modules|dist|build|vendor|docs?)/|test|spec' | head -n 300", "r"); if (!f) return false;
+    for (char s[400]; fgets(s, sizeof s, f);) { s[strcspn(s, "\n")] = 0; const char *b = strrchr(s, '/'); b = b ? b + 1 : s; char stem[200]; snprintf(stem, sizeof stem, "%.*s", (int)strcspn(b, "."), b); const bool there = strstr(batch_got, b) || (strlen(stem) > 3 && (strstr(batch_got, stem) || strstr(batch_script, stem))); if (there && many < files && files < 60) { memmove(list + many + 1, list + many, sizeof list[0] * (size_t)(files - many)); strcpy(list[many++], s); files++; } else if (files < 60) { many += there; strcpy(list[files++], s); } } pclose(f);
+    if (!files) return false; if (files == 1 || many == 1) named = 0;
+    if (named < 0) { int n = snprintf(mend_text, sizeof mend_text, "A run fails. What it prints:\n\n%s\n\nThe source files:\n", batch_got + (batch_got_n > 1800 ? batch_got_n - 1800 : 0)); for (int i = 0; i < files; i++) n += snprintf(mend_text + n, sizeof mend_text - (size_t)n, "%d %s\n", i + 1, list[i]); snprintf(mend_text + n, sizeof mend_text - (size_t)n, "\nA question beside the work, no script: in which of them does the fault lie? Answer with its number and nothing else."); if (!mend_numbers(w, mend_text, files, num, p, 20) || p[0] < .3f) return false; named = num[0] - 1; }
+    snprintf(mend_name, sizeof mend_name, "%s", list[named]); if (!(f = fopen(mend_name, "r"))) return false; const size_t size = fread(mend_src, 1, sizeof mend_src - 1, f); fclose(f); mend_src[size] = 0; if (size > sizeof mend_src - 2 || memchr(mend_src, 0, size)) return false;
+    int n = snprintf(mend_text, sizeof mend_text, "The file %s:\n\n", mend_name), lines = 0; for (size_t i = 0; i < size && lines < 899; lines++) { mend_at[lines] = (int)i; const size_t k = strcspn(mend_src + i, "\n"); n += snprintf(mend_text + n, sizeof mend_text - (size_t)n, "%d %.*s\n", lines + 1, (int)k, mend_src + i); i += k + 1; } if (lines > 420) return false;
+    if (batch_small && mend_n == 1 && batch_size(batch_log_file) == batch_log_was) n = 0;
+    n += snprintf(mend_text + n, sizeof mend_text - (size_t)n, "%sWhat a failing run prints:\n\n%s\n\n", n ? "\n" : "", batch_got + (batch_got_n > 1800 ? batch_got_n - 1800 : 0)); const int body = n; mend_reads(w, mend_text, body);
+    snprintf(mend_text + n, sizeof mend_text - (size_t)n, "A question beside the work, no script: exactly one line of %s is wrong. Which one? Answer with the number of the line and nothing else.", mend_name); const int k = mend_numbers(w, mend_text, lines, num, p, 20); agent_trace(w, "a glance at %s, %d lines: %d %.2f, %d %.2f, %.1f s", mend_name, lines, k ? num[0] : 0, k ? p[0] : 0, k > 1 ? num[1] : 0, k > 1 ? p[1] : 0, now_sec() - t0);
+    memcpy(mend_got, batch_got, (size_t)batch_got_n + 1); const int got_n = batch_got_n; const bool stopped = batch_stopped; bool ok = false;
+    for (int turn = 0; turn < 2 && !ok; turn++) for (int c = 0; c < k && c < 4 && !ok; c++) {
+        if (p[c] < (turn ? .15f : .03f) || now_sec() - t0 > 25 || tries == 6) break; line = num[c]; const int at = mend_at[line - 1]; const char *old = mend_src + at; const int len = (int)strcspn(old, "\n"), in = (int)strspn(old, " \t"); if (in >= len) continue;
+        snprintf(mend_text + body, sizeof mend_text - (size_t)body, "A question beside the work, no script: line %d of %s is wrong:\n%.*s\nWrite the corrected line, only this one line of code, no number, no fence, no explanation.", line, mend_name, len, old); if (!mend_line(w, mend_text, (float)turn)) continue;
+        if ((int)strlen(mend_new) == len - in && !strncmp(mend_new, old + in, (size_t)(len - in))) continue; bool was = false; for (int i = 0; i < tries; i++) was = was || !strcmp(seen[i], mend_new); if (was) continue; snprintf(seen[tries++], sizeof seen[0], "%s", mend_new);
+        static char whole[sizeof mend_src + 700]; const int z = snprintf(whole, sizeof whole, "%.*s%.*s%s%s", at, mend_src, in, old, mend_new, old + len); if (!mend_put(mend_name, whole, (size_t)z)) break; ok = batch_exec(w, again, true) == 0 && !batch_stopped;
+        if (!ok) mend_put(mend_name, mend_src, size); inside("TRIED", "line %d of %s, version %d%s\n- %.*s\n+ %.*s%s\n%s", line, mend_name, tries, turn ? ", drawn" : ", the likeliest", len, old, in, old, mend_new, ok ? "the same run passes: it stays" : "the same run still fails: taken back"); if (batch_stopped) break;
+        if (ok) { int m = snprintf(mend_note, sizeof mend_note, "\n(Tried while you waited: line %d of %s was\n%.*s\nand is now\n%.*s%s\nWith that the same run passes:\n%s\nIt stands in the file. Look whether it is what he asked for, then finish.)", line, mend_name, len > 300 ? 300 : len, old, in, old, mend_new, batch_got + (batch_got_n > 400 ? batch_got_n - 400 : 0)); (void)m; agent_publishf(w, "%s:%d\n- %.*s\n+ %.*s%s\nthe same run passes now\n", mend_name, line, len, old, in, old, mend_new); mend_official(w, at, len, old, in, whole, (size_t)z); }
+    }
+    agent_trace(w, "%s after %d tries, %.1f s", ok ? "mended" : "not mended", tries, now_sec() - t0); memcpy(batch_got, mend_got, (size_t)got_n + 1); batch_got_n = got_n; batch_stopped = stopped; return ok;
+}
+static bool mend_may(void) {
+    static const char *const no[] = {"edit ", "insert ", "replace ", "write ", "undo", "finish", "rm ", "mv ", "cp ", "git ", "npm i", "pip ", "curl ", "kill ", NULL}; for (const char *q = batch_script, *e; *q; q = *e ? e + 1 : e) { e = q + strcspn(q, "\n"); q += strspn(q, " \t"); for (const char *const *z = no; *z; z++) if (!strncmp(q, *z, strlen(*z))) return false; } return !strstr(batch_script, "<<") && !strstr(batch_script, " > ") && (proved || suite_ran);
+}
 static char *batch_step(agent_worker *w, const char *cmd) {
     snprintf(batch_script, sizeof batch_script, "%s", cmd ? cmd : ""); batch_plain(batch_script, sizeof batch_script); batch_run_n++; unlink(batch_said_file); static char other_[PATH_MAX]; snprintf(other_, sizeof other_, "%s/other", batch_dir); unlink(other_); batch_log_at = batch_size(batch_log_file); const bool has_tried = tried();
     int many = 0; for (const char *p = strstr(batch_script, "read "); p; p = strstr(p + 1, "read ")) many += p == batch_script || strchr(" \n;&(", p[-1]) != NULL;
@@ -232,12 +333,13 @@ static char *batch_step(agent_worker *w, const char *cmd) {
     FILE *f = fopen(batch_said_file, "r"); size_t k = f ? fread(batch_said, 1, sizeof batch_said - 1, f) : 0; if (f) fclose(f); batch_said[k] = 0; batch_done = k && !code; const bool changed = batch_size(batch_log_file) > batch_log_at;
     #define NOTE(...) n += snprintf(batch_note + n, sizeof batch_note - (size_t)n, __VA_ARGS__)
     if (batch_stopped) NOTE("\n[the user has stopped the script]"); else if (code < 0) NOTE("\n[after %d s it still runs, as process group %d, and goes on; what it prints goes to %s; kill -- -%d ends it]", (int)(now_sec() - t0), batch_child, batch_out, batch_child); else if (code) NOTE("\n[exit %d]", code);
+    if (code > 0 && !batch_stopped && mend_n < 2 && now_sec() - t0 < 8 && mend_may()) { const bool ok = batch_mend(w, q); ds4_read_quickly(true); if (ok) NOTE("%s", mend_note); }
     if (batch_done && strstr(batch_got, "stand like this already, nothing has changed") && !changed) { batch_done = false; NOTE("\n(finish waits: the files are as they were before this script. What it was to change stood there already.)"); }
     const char *idle = strstr(batch_got, "is up to date.\n"); if (!idle) idle = strstr(batch_got, "Nothing to be done for"); if (!idle) idle = strstr(batch_got, "Ran 0 tests");
     if (batch_done && batch_looked < 2 && idle) { batch_done = false; batch_looked++; NOTE("\n(finish was held back: nothing was run there, so nothing has been shown yet.)"); }
     if (batch_done && !batch_looked && suite_ran && !own_ran && !own_test && !strcasestr(batch_his, "test") && batch_size(batch_log_file) > batch_log_was) { batch_done = false; batch_looked++; NOTE("\n(finish was held back: the tests that ran are older than your change, so they show only that nothing else has broken. Run what he asked for itself once, with a small case whose result you know beforehand, and compare. Then write finish alone, and he reads that sentence; else put it right.)"); }
     #undef NOTE
-    const bool other = !access(other_, F_OK); batch_unseen = batch_done && batch_looked < 2 && ((!has_tried && changed) || (other && !proved)); if (!n) strcpy(batch_note, "(no output)"); agent_trace(w, "script ended with %d after %d bytes%s", code, batch_got_n, batch_done ? ", and finish counts" : ""); return xstrdup(batch_note);
+    const bool other = !access(other_, F_OK); batch_unseen = batch_done && batch_looked < 2 && ((!has_tried && changed) || (other && !proved)); if (!n) strcpy(batch_note, "(no output)"); agent_trace(w, "script ended with %d after %d bytes%s", code, batch_got_n, batch_done ? ", and finish counts" : ""); if (inside_) { static bool once; if (!once) { once = true; inside("IN FRONT OF EVERY SCRIPT BASH GETS", "%s", batch_prelude); } if (strcmp(cmd ? cmd : "", batch_script)) inside("REWRITTEN BEFORE IT RAN", "Marks of the shell in the closing sentence are made plain text:\n%s", batch_script); inside("THE SCRIPT HAS RUN", "%.1f s, exit %d%s; your screen shows %d lines of what it printed", now_sec() - t0, code, batch_done ? ", and its closing sentence counts" : k ? ", its closing sentence does NOT count yet" : "", lines); } return xstrdup(batch_note);
 }
 static bool batch_finished(agent_worker *w) {
     if (!batch_done) return false;

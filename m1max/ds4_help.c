@@ -334,6 +334,7 @@ static void print_agent_specific(FILE *fp, const help_colors *c) {
     opt(fp, c, "-sys, --system TEXT", "Extra system prompt. Empty disables extra text.");
     opt(fp, c, "--trace FILE", "Write prompt, token, and DSML debug trace.");
     opt(fp, c, "--chdir DIR", "Change working directory before loading runtime assets.");
+    opt(fp, c, "--inside on|off", "Write what goes on inside to ~/.ds4/inside.log, to read beside a session (tail -f): every text the model gets that is not yours, every question asked on the side with its odds, what was tried and taken back or thrown away, and the engine's counts. Default: off.");
     opt(fp, c, "--batch on|off", "The model writes one script a step: it reads, edits, tests and finishes in it, and sees the project before the first request. Fewer steps. Default: off.");
     opt(fp, c, "--trash on|off", "rm in the model's commands moves files to the Trash. Default: on. /bin/rm, find -delete and programs still delete.");
     fputc('\n', fp);
