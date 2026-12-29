@@ -185,7 +185,7 @@ typedef struct {
     struct { int at, n; const float *rows; uint8_t sign[32]; } picture[PICTURES]; int pictures;
 
     int source[LONGEST], chain[LONGEST], last16[1 << 18], word_last[WORDS], gone_by[2][LONGEST], own_from;
-    float nats[LONGEST]; double nats_before[LONGEST + 1], saved_leave[LONGEST], pending_leave; uint8_t copy_kind[LONGEST]; uint32_t evidence[LONGEST];
+    float nats[LONGEST]; double nats_before[LONGEST + 1], saved_leave[LONGEST], pending_leave; uint8_t copy_kind[LONGEST]; uint32_t evidence[LONGEST]; int own_since[LONGEST], new_until[LONGEST + 1];
     int lag_held, list_go; double list_hold;
     struct { int start, last; double leave; } small[4]; int small_n, pending_at, pending_start;
     int word_was[64], last_was[64]; bool plain_word[64];
@@ -223,6 +223,8 @@ static talk first_talk, *talk_of[TALKS] = {&first_talk}, *now_talk = &first_talk
 #define pending_leave now_talk->pending_leave
 #define copy_kind now_talk->copy_kind
 #define evidence now_talk->evidence
+#define own_since now_talk->own_since
+#define new_until now_talk->new_until
 #define lag_held now_talk->lag_held
 #define list_go now_talk->list_go
 #define list_hold now_talk->list_hold
@@ -1454,19 +1456,20 @@ static void mark_lap(int last, int lag) {
 static void record_cost(int at, float cost) {
     const int w = history[at], i_ = at & 63; word_was[i_] = word_last[w]; plain_word[i_] = !(evidence[at] & 0x7fffffffu);
     if (evidence[at] & 0x7fffffffu) short_leave(at, (int)(evidence[at] & 0x7fffffffu) - 1, saved_leave[at], true);
-    word_last[w] = at + 1; nats[at] = cost; nats_before[at + 1] = nats_before[at] + cost; copy_kind[at] = 0; source[at] = -1; chain[at] = at + 1; if (at < 15) return;
+    word_last[w] = at + 1; nats[at] = cost; nats_before[at + 1] = nats_before[at] + cost; copy_kind[at] = 0; source[at] = -1; chain[at] = at + 1; new_until[at + 1] = new_until[at] + 1; if (at < 15) return;
     const uint32_t h = of_sixteen(at); const int q = last16[h] - 1; int b = at > 15 && source[at - 1] >= 0 && history[source[at - 1] + 1] == w ? source[at - 1] + 1 : -1; last_was[i_] = last16[h]; last16[h] = at + 1;
     if (b < 0 && q >= 15 && q < at && !memcmp(history + q - 15, history + at - 15, 64)) b = q; if (b < 0) return; plain_word[i_] = false;
     const bool on = b > 15 && history[b - 16] == history[at - 16]; const int lag = at - b, first = lag > 16 ? lag : 16, from = chain[at] = on && chain[at - 1] < at ? chain[at - 1] : at - 15, run = at + 1 - from; source[at] = b;
-    for (int j = at - 15; j < at; j++) if (source[j] < 0 && j >= lag) source[j] = j - lag;
+    for (int j = at - 15; j <= at; j++) { if (source[j] < 0 && j >= lag) source[j] = j - lag; new_until[j + 1] = new_until[j] + (source[j] < 0); }
     if ((copy_kind[b] | (on ? copy_kind[at - 1] : 0)) & ASKED) { copy_kind[at] = ASKED; return; }
     if (run == 2 * first && nats_before[at + 1] - nats_before[from + lag] < .02) { circles_back(from); for (int j = from; j < at; j++) copy_kind[j] = 0; copy_kind[at] = ASKED; return; }
     if (run != 2 * first && nats_before[at + 1] - nats_before[at - 15] <= .05 && !((copy_kind[b] | (on ? copy_kind[at - 1] : 0)) & BAD)) return;
-    copy_kind[at] = BAD; if (copy_kind[b] & GONE || !circles_on) return; copy_kind[b] |= GONE; sent_away(0, b, at); if (copy_kind[b ^ 1] & GONE) sent_away(1, b >> 1, at);
+    copy_kind[at] = BAD; if (!circles_on || 4 * (new_until[at + 1] - new_until[b + 1]) > lag) return;
+    for (int q = b; q >= own_since[at] && !(copy_kind[q] & GONE); q = source[q]) { copy_kind[q] |= GONE; sent_away(0, q, at); if (copy_kind[q ^ 1] & GONE) sent_away(1, q >> 1, at); }
 }
 static void word_noted(int at, const float *z) {
     const int w = history[at]; float cost = 0; if (z && word_last[w] && at + 1 - word_last[w] < 2048) { const double o = all_others(z, w); cost = o < 1e13 ? (float)log1p(o) : 30; }
-    evidence[at] = 0; saved_leave[at]=0;
+    evidence[at] = 0; saved_leave[at]=0; own_since[at] = !z ? at + 1 : at ? own_since[at - 1] : 0;
     if (pending_at == at && z) { evidence[at] = pending_start + 1; saved_leave[at] = pending_leave; }
     pending_at = -1; record_cost(at, cost);
 }
@@ -2308,7 +2311,7 @@ int ds4_session_load_payload(ds4_session *s,FILE *f,uint64_t bytes,char *err,siz
         else if(fread(&extra_rule,sizeof extra_rule,1,f)!=1)return say_error(err,n,"missing saved sampling rule");
     }
     mark[0].at=len;mark[0].age=++mark_age;transfer_mark(0,true);
-    history_n=len;own_from=h[6];prefix_only(len);listings_noted(0,own_from);known_words(0);
+    history_n=len;own_from=h[6];for(int i=0;i<len;i++)own_since[i]=i<own_from?i+1:own_from;prefix_only(len);listings_noted(0,own_from);known_words(0);
     s->row=0;odds_n=0;s->live=h[4]!=0;next_sure=(int)h[5]-1;
     if(h[7]){pending_at=len;pending_start=(int)h[7]-1;pending_leave=leave;}
     return 0;
