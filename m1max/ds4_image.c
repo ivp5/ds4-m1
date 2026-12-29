@@ -2,7 +2,6 @@
 
 #include <errno.h>
 #include <math.h>
-#include <pthread.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -469,33 +468,9 @@ static void ds4_resize_rgb_bicubic(
         uint32_t dst_width,
         uint32_t dst_height,
         uint32_t dst_stride) {
-    enum { MAX_WORKERS = 8 };
-    /* Separate output row ranges use the original horizontal and vertical
-     * coordinates, including when the destination is a padded canvas. */
-    const uint64_t work = (uint64_t)(src_width > dst_width ? src_width : dst_width) *
-                          (src_height > dst_height ? src_height : dst_height);
-    uint32_t workers = work / 65536u < MAX_WORKERS ? (uint32_t)(work / 65536u) : MAX_WORKERS;
-    if (workers > dst_height) workers = dst_height;
     ds4_resize_rows whole = {src, dst, src_width, src_height, dst_width, dst_height,
                              dst_stride, 0, dst_height};
-    if (workers < 2u) {
-        ds4_resize_bicubic_rows(&whole);
-        return;
-    }
-    ds4_resize_rows rows[MAX_WORKERS];
-    pthread_t threads[MAX_WORKERS - 1];
-    uint32_t started = 0;
-    for (; started + 1u < workers; started++) {
-        rows[started] = whole;
-        rows[started].first_y = (uint64_t)dst_height * started / workers;
-        rows[started].end_y = (uint64_t)dst_height * (started + 1u) / workers;
-        if (pthread_create(&threads[started], NULL, ds4_resize_bicubic_rows, &rows[started])) break;
-    }
-    whole.first_y = (uint64_t)dst_height * started / workers;
     ds4_resize_bicubic_rows(&whole);
-    for (uint32_t i = 0; i < started; i++) {
-        if (pthread_join(threads[i], NULL)) abort();
-    }
 }
 
 int ds4_image_preprocess_glm53(

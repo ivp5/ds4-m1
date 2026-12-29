@@ -673,6 +673,36 @@ static bool nearest(const char *his_) {
     const int b_ = q->b > q->a + 44 ? q->a + 44 : q->b; printf("(Nearest to his words here:)\n%s: lines %d-%d of %d\n", files[q->file], q->a, b_, now.lines); show(&now, q->a, b_); seen(&now, files[q->file]); return true;
 }
 
+static unsigned locations_(int l, int *named) {
+    const char *s = now.b + now.at[l], *end = now.b + now.at[l+1]; unsigned mask = 0;
+    for (const char *p = s; p < end;) {
+        if (!ident((unsigned char)*p)) { ++p; continue; }
+        const char *a = p; while (p < end && ident((unsigned char)*p)) ++p;
+        const char *q = p; while (q < end && (*q==' ' || *q=='\t')) ++q;
+        if (q==end || (*q!='(' && *q!='=' && *q!=':')) continue;
+        while (a < p && *a=='_') ++a;
+        if (a==p) continue;
+        int k = hit(a,a);
+        if (k < 0 || a+want_n[k] > p) continue;
+        if (*q=='(' && p-a >= 4) *named = 1;
+        mask |= 1u<<k;
+    }
+    return mask;
+}
+static void focus_(int *a,int *b) {
+    int named=0,other=0;
+    if (*b-*a < 120) return;
+    const unsigned title = locations_(*a,&named);
+    if (!named) return;
+    int first=0,last=0;
+    for (int l=*a+1; l<=*b; ++l) if (locations_(l,&other) & ~title) {
+        if(!first)first=l;
+        last=l;
+    }
+    if(!first || last-first+12>200) return;
+    if (first>*a+5) *a=first-5;
+    if (last+7<*b) *b=last+7;
+}
 static void glance_(const char *his_, const char *file) {
     static const char *const CODE[] = {".py", ".js", ".ts", ".mjs", ".cjs", ".jsx", ".tsx", ".c", ".h", ".m", ".mm", ".cpp", ".cc", ".hpp", ".rb", ".go", ".rs", ".java", ".kt", ".php", ".swift", ".sh", ".lua", ".cs", ".scala", ".pl", NULL}, *const AWAY[] = {"test", "spec", "example", "bench", "docs/", "doc/", "dist/", "vendor", "fuzz", ".min.", ".d.ts", NULL};
     enum { TOP = 48, HEADS = 130 }; static struct { int i; double v; } top[HEADS + 1]; static unsigned char has[FILES][24]; static double v_[FILES]; int n = 0, m = 0; his_words(his_); memset(held_, 0, sizeof held_); if (!wants_) return;
@@ -687,7 +717,7 @@ static void glance_(const char *his_, const char *file) {
     if (!load(&now, file)) return; ndefs = 0; for (int l = 1; l <= now.lines && ndefs < 40000; l++) if (indent(&now, l) <= 8 && defines(&now, l)) { defs[ndefs].l = l; defs[ndefs].e = closes(&now, l); defs[ndefs].n = width(&now, l) > 100 ? 100 : width(&now, l); defs[ndefs].in_ = false; ndefs++; }
     for (int i = 0; i < ndefs; i++) { memset(has[i], 0, 24); for (const char *c = now.b + now.at[defs[i].l], *e = now.b + now.at[defs[i].e + 1], *h = c + width(&now, defs[i].l); c < e; c++) { const int k = hit(c, now.b); if (k >= 0) { if (c < h) has[i][k] = 255; else if (has[i][k] < 200) has[i][k]++; c += want_n[k] - 1; } } for (int k = 0; k < wants_; k++) held_[k] += has[i][k] > 0; }
     for (int i = 0; i < ndefs; i++) { v_[i] = 0; for (int k = 0; k < wants_; k++) if (has[i][k]) v_[i] += log(1 + (ndefs - held_[k] + .5) / (held_[k] + .5)) * (has[i][k] == 255 ? 3 : 1 + .3 * log(has[i][k])); int j = n < HEADS ? n++ : HEADS; for (; j && top[j - 1].v < v_[i]; j--) top[j] = top[j - 1]; top[j].i = i; top[j].v = v_[i]; }
-    for (int i = 0; i < n; i++) defs[top[i].i].in_ = true; for (int i = 0; i < ndefs; i++) if (defs[i].in_) { const char *h = now.b + now.at[defs[i].l]; int k = defs[i].n; while (k && (*h == ' ' || *h == '\t')) h++, k--; printf("%d-%d %.*s\n", defs[i].l, defs[i].e, k, h); }
+    for (int i = 0; i < n; i++) defs[top[i].i].in_ = true; for (int i = 0; i < ndefs; i++) if (defs[i].in_) { const char *h = now.b + now.at[defs[i].l]; int k = defs[i].n; while (k && (*h == ' ' || *h == '\t')) h++, k--; int a = defs[i].l, b = defs[i].e; focus_(&a, &b); printf("%d-%d %.*s\n", a, b, k, h); }
 }
 
 enum { PLACES = 30 }; static struct { char kind, file[256], before[1200], after[1200]; int l; } place_[PLACES + 1]; static int places_, first_;

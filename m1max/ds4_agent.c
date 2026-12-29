@@ -18,7 +18,6 @@
 #include <limits.h>
 #include <math.h>
 #include <poll.h>
-#include <pthread.h>
 #include <regex.h>
 #include <signal.h>
 #include <spawn.h>
@@ -171,9 +170,8 @@ typedef struct {
     char *legacy_session_path_to_delete;
     bool user_activity;
     bool session_dirty;
-    pthread_t thread;
-    pthread_mutex_t mu;
-    pthread_cond_t cond;
+    one_task thread;
+    one_event cond;
     int wake_fd[2];
     FILE *trace;
     bool wake_pending;
@@ -1661,15 +1659,11 @@ static void inside_reply(agent_worker *w, int from) {
 static void agent_worker_append_hints_context(agent_worker *w) {
     agent_e5b_append_note(w);
     agent_vision_append_note(w);
-    pthread_mutex_lock(&w->mu);
     const char *note = agent_hints_note(&w->hints);
-    pthread_mutex_unlock(&w->mu);
     if (!note) return;
     ds4_chat_append_message(w->engine, &w->transcript, "system", note);
     agent_trace_text(w, "hints-context", note, strlen(note));
-    pthread_mutex_lock(&w->mu);
     w->session_dirty = true;
-    pthread_mutex_unlock(&w->mu);
 }
 
 static char *agent_build_system_prompt_reminder(ds4_engine *engine,
@@ -1788,7 +1782,7 @@ static void agent_worker_maybe_append_system_prompt_reminder(agent_worker *w) {
 /* Wake the UI thread after changing worker-visible state.  The byte in
  * wake_fd is level-triggered with wake_pending so bursts of sampled tokens do
  * not flood the pipe. */
-static void agent_wake_locked(agent_worker *w) {
+static void agent_wake(agent_worker *w) {
     if (w->wake_pending) return;
     w->wake_pending = true;
     char c = 'x';
@@ -1800,13 +1794,11 @@ static void agent_wake_locked(agent_worker *w) {
  * to the terminal, which keeps linenoise redraws serialized in one place. */
 static void agent_publish(agent_worker *w, const char *s, size_t n) {
     if (!n) return;
-    pthread_mutex_lock(&w->mu);
     if (w->out_len + n + 1 > w->out_cap) {
         size_t cap = w->out_cap ? w->out_cap * 2 : 4096;
         while (cap < w->out_len + n + 1) cap *= 2;
         char *p = realloc(w->out, cap);
         if (!p) {
-            pthread_mutex_unlock(&w->mu);
             return;
         }
         w->out = p;
@@ -1815,8 +1807,7 @@ static void agent_publish(agent_worker *w, const char *s, size_t n) {
     memcpy(w->out + w->out_len, s, n);
     w->out_len += n;
     w->out[w->out_len] = '\0';
-    agent_wake_locked(w);
-    pthread_mutex_unlock(&w->mu);
+    agent_wake(w);
 }
 
 static void agent_publishf(agent_worker *w, const char *fmt, ...) {
@@ -1842,24 +1833,20 @@ static void agent_publishf(agent_worker *w, const char *fmt, ...) {
 static bool worker_is_idle(agent_worker *w);
 
 static void agent_set_status(agent_worker *w, agent_worker_state state) {
-    pthread_mutex_lock(&w->mu);
     w->status.state = state;
     if (state != AGENT_WORKER_PREFILL)
         w->status.prefill_tps = 0.0;
     if (state != AGENT_WORKER_GENERATING)
         w->status.greedy_sampling = false;
-    agent_wake_locked(w);
-    pthread_mutex_unlock(&w->mu);
+    agent_wake(w);
 }
 
 static void agent_set_error(agent_worker *w, const char *msg) {
-    pthread_mutex_lock(&w->mu);
     w->status.state = AGENT_WORKER_ERROR;
     w->status.prefill_tps = 0.0;
     w->status.greedy_sampling = false;
     snprintf(w->status.error, sizeof(w->status.error), "%s", msg ? msg : "unknown error");
-    agent_wake_locked(w);
-    pthread_mutex_unlock(&w->mu);
+    agent_wake(w);
 }
 
 /* ============================================================================
@@ -1879,7 +1866,6 @@ static void agent_trace_time(FILE *fp) {
 
 static void agent_trace(agent_worker *w, const char *fmt, ...) {
     if (!w || !w->trace) return;
-    pthread_mutex_lock(&w->mu);
     agent_trace_time(w->trace);
     fputs(" ", w->trace);
     va_list ap;
@@ -1888,7 +1874,6 @@ static void agent_trace(agent_worker *w, const char *fmt, ...) {
     va_end(ap);
     fputc('\n', w->trace);
     fflush(w->trace);
-    pthread_mutex_unlock(&w->mu);
 }
 
 static void agent_trace_escaped(FILE *fp, const char *s, size_t n) {
@@ -1911,7 +1896,6 @@ static void agent_trace_escaped(FILE *fp, const char *s, size_t n) {
 static void agent_trace_token(agent_worker *w, int token, const char *text,
                               size_t text_len, int index) {
     if (!w || !w->trace) return;
-    pthread_mutex_lock(&w->mu);
     agent_trace_time(w->trace);
     fprintf(w->trace, " token index=%d id=%d bytes=%zu text=\"",
             index, token, text_len);
@@ -1921,7 +1905,6 @@ static void agent_trace_token(agent_worker *w, int token, const char *text,
         fprintf(w->trace, "%02x", (unsigned char)text[i]);
     fputc('\n', w->trace);
     fflush(w->trace);
-    pthread_mutex_unlock(&w->mu);
 }
 
 static void agent_trace_tokens(agent_worker *w, const char *label,
@@ -1943,13 +1926,11 @@ static void agent_trace_text(agent_worker *w, const char *label,
                              const char *text, size_t len) {
     if (inside_ && label && text) inside_text(!strcmp(label, "user") || !strcmp(label, "queued_user") ? "YOU" : !strcmp(label, "assistant") ? "YOU READ" : !strcmp(label, "compaction-summary") ? "THE CONVERSATION IS SHORTENED: this summary by the model stands in its place" : "THE MODEL IS TOLD, NOT BY YOU", text, len);
     if (!w || !w->trace) return;
-    pthread_mutex_lock(&w->mu);
     agent_trace_time(w->trace);
     fprintf(w->trace, " %s=\"", label ? label : "text");
     agent_trace_escaped(w->trace, text ? text : "", len);
     fputs("\"\n", w->trace);
     fflush(w->trace);
-    pthread_mutex_unlock(&w->mu);
 }
 
 /* ============================================================================
@@ -4900,7 +4881,6 @@ static void worker_progress_cb(void *ud, const char *event, int current, int tot
     if (!w || !event) return;
     (void)total;
     worker_apply_pending_power(w);
-    pthread_mutex_lock(&w->mu);
     int done = 0;
     int progress_total = w->status.prefill_total;
     if (!strcmp(event, "prefill_work")) {
@@ -4911,12 +4891,10 @@ static void worker_progress_cb(void *ud, const char *event, int current, int tot
     } else if (!strcmp(event, "prefill_chunk") ||
                !strcmp(event, "prefill_display")) {
         if (w->progress_direct) {
-            pthread_mutex_unlock(&w->mu);
             return;
         }
         done = current - w->progress_base;
     } else {
-        pthread_mutex_unlock(&w->mu);
         return;
     }
     if (progress_total < 0) progress_total = 0;
@@ -4927,14 +4905,11 @@ static void worker_progress_cb(void *ud, const char *event, int current, int tot
     double elapsed = now_sec() - w->progress_started_at;
     w->status.prefill_tps =
         done > 0 && elapsed > 0.0 ? (double)done / elapsed : 0.0;
-    agent_wake_locked(w);
-    pthread_mutex_unlock(&w->mu);
+    agent_wake(w);
 }
 
 static bool worker_should_interrupt(agent_worker *w) {
-    pthread_mutex_lock(&w->mu);
     bool interrupt = w->interrupt || w->stop;
-    pthread_mutex_unlock(&w->mu);
     return interrupt;
 }
 
@@ -4943,9 +4918,7 @@ static bool worker_should_interrupt(agent_worker *w) {
  * IDLE, the request must be acknowledged; otherwise the editor can observe an
  * idle worker with a stale interrupt still pending. */
 static void worker_clear_interrupt(agent_worker *w) {
-    pthread_mutex_lock(&w->mu);
     w->interrupt = false;
-    pthread_mutex_unlock(&w->mu);
 }
 
 static bool agent_err_is_interrupted(const char *err) {
@@ -5786,16 +5759,15 @@ static int agent_web_confirm(void *privdata, const char *message,
         return 0;
     }
 
-    pthread_mutex_lock(&w->mu);
     w->web_approval_pending = true;
     w->web_approval_answered = false;
     w->web_approval_result = false;
     w->web_approval_error[0] = '\0';
     snprintf(w->web_approval_message, sizeof(w->web_approval_message),
              "%s", message ? message : "Start visible Chrome browser? (y/n) ");
-    agent_wake_locked(w);
+    agent_wake(w);
     while (!w->stop && !w->interrupt && !w->web_approval_answered)
-        pthread_cond_wait(&w->cond, &w->mu);
+        one_wait(&w->cond);
     bool ok = w->web_approval_result;
     if (!w->web_approval_answered && (w->stop || w->interrupt)) {
         ok = false;
@@ -5808,7 +5780,6 @@ static int agent_web_confirm(void *privdata, const char *message,
                  w->web_approval_error[0] ? w->web_approval_error :
                  "user denied Chrome browser start");
     }
-    pthread_mutex_unlock(&w->mu);
     return ok ? 1 : 0;
 }
 
@@ -5824,28 +5795,24 @@ static bool agent_web_cancel(void *privdata) {
 
 static bool worker_take_web_approval_request(agent_worker *w,
                                              char *message, size_t message_len) {
-    pthread_mutex_lock(&w->mu);
     bool pending = w->web_approval_pending;
     if (pending) {
         snprintf(message, message_len, "%s", w->web_approval_message);
         w->web_approval_pending = false;
     }
-    pthread_mutex_unlock(&w->mu);
     return pending;
 }
 
 static void worker_answer_web_approval(agent_worker *w, bool allow,
                                        const char *deny_error) {
-    pthread_mutex_lock(&w->mu);
     w->web_approval_result = allow;
     w->web_approval_answered = true;
     if (!allow)
         snprintf(w->web_approval_error, sizeof(w->web_approval_error),
                  "%s", deny_error && deny_error[0] ? deny_error :
                  "user denied Chrome browser start");
-    pthread_cond_signal(&w->cond);
-    agent_wake_locked(w);
-    pthread_mutex_unlock(&w->mu);
+    one_wake(&w->cond, 0);
+    agent_wake(w);
 }
 
 /* When a model turn finishes with a tool call, queued user messages should not
@@ -5853,39 +5820,33 @@ static void worker_answer_web_approval(agent_worker *w, bool allow,
  * after the tool result is appended, so the next model input can contain both
  * the tool observation and the user's pending correction. */
 static char *worker_request_queued_user_drain(agent_worker *w) {
-    pthread_mutex_lock(&w->mu);
     w->queued_user_drain_pending = true;
     w->queued_user_drain_answered = false;
     free(w->queued_user_drain_text);
     w->queued_user_drain_text = NULL;
-    agent_wake_locked(w);
-    pthread_cond_signal(&w->cond);
+    agent_wake(w);
+    one_wake(&w->cond, 0);
     while (!w->stop && !w->queued_user_drain_answered)
-        pthread_cond_wait(&w->cond, &w->mu);
+        one_wait(&w->cond);
     char *text = w->queued_user_drain_text;
     w->queued_user_drain_text = NULL;
     w->queued_user_drain_pending = false;
     w->queued_user_drain_answered = false;
-    pthread_mutex_unlock(&w->mu);
     return text;
 }
 
 static bool worker_take_queued_user_drain_request(agent_worker *w) {
-    pthread_mutex_lock(&w->mu);
     bool pending = w->queued_user_drain_pending;
     if (pending) w->queued_user_drain_pending = false;
-    pthread_mutex_unlock(&w->mu);
     return pending;
 }
 
 static void worker_answer_queued_user_drain(agent_worker *w, char *text) {
-    pthread_mutex_lock(&w->mu);
     free(w->queued_user_drain_text);
     w->queued_user_drain_text = text;
     w->queued_user_drain_answered = true;
-    pthread_cond_signal(&w->cond);
-    agent_wake_locked(w);
-    pthread_mutex_unlock(&w->mu);
+    one_wake(&w->cond, 0);
+    agent_wake(w);
 }
 
 /* Synchronize the live DS4 session to a transcript.  This is the agent's main
@@ -5903,7 +5864,6 @@ static int agent_worker_sync_tokens(agent_worker *w, const ds4_tokens *tokens,
     if (suffix < 0) suffix = tokens->len;
 
     if (publish_progress) {
-        pthread_mutex_lock(&w->mu);
         unsigned prefill_label = w->status.state == AGENT_WORKER_PREFILL ?
             w->status.prefill_label : agent_next_prefill_label();
         w->status.state = AGENT_WORKER_PREFILL;
@@ -5916,8 +5876,7 @@ static int agent_worker_sync_tokens(agent_worker *w, const ds4_tokens *tokens,
         w->status.prefill_tps = 0.0;
         w->status.generated = 0;
         w->status.gen_tps = 0.0;
-        agent_wake_locked(w);
-        pthread_mutex_unlock(&w->mu);
+        agent_wake(w);
     }
 
     ds4_session_set_progress(w->session, publish_progress ? worker_progress_cb : NULL,
@@ -6010,7 +5969,6 @@ static bool agent_worker_reset_to_sysprompt(agent_worker *w, char *err, size_t e
     }
 
     agent_worker_note_system_prompt_seen(w);
-    pthread_mutex_lock(&w->mu);
     w->user_activity = false;
     w->mixed_weights = false;
     w->session_dirty = false;
@@ -6024,10 +5982,9 @@ static bool agent_worker_reset_to_sysprompt(agent_worker *w, char *err, size_t e
     w->status.greedy_sampling = false;
     w->status.error[0] = '\0';
     if (w->initialized) w->hints = (agent_hints){0};
-    agent_wake_locked(w);
-    pthread_mutex_unlock(&w->mu);
+    agent_wake(w);
     w->datetime_context_injected = false;
-    if (batch_on && w->initialized) pthread_cond_signal(&w->cond);
+    if (batch_on && w->initialized) one_wake(&w->cond, 0);
     chatlog_close(&w->chatlog);
     w->chatlog_needs_prompt = false;
     agent_worker_clear_session_identity(w);
@@ -6037,9 +5994,7 @@ static bool agent_worker_reset_to_sysprompt(agent_worker *w, char *err, size_t e
 }
 
 static bool agent_worker_should_stop(agent_worker *w) {
-    pthread_mutex_lock(&w->mu);
     bool stop = w->stop;
-    pthread_mutex_unlock(&w->mu);
     return stop;
 }
 
@@ -6086,16 +6041,12 @@ static bool agent_worker_wait_distributed_route(agent_worker *w, char *err, size
 }
 
 static bool agent_worker_has_user_session(agent_worker *w) {
-    pthread_mutex_lock(&w->mu);
     bool yes = w->user_activity;
-    pthread_mutex_unlock(&w->mu);
     return yes;
 }
 
 static bool agent_worker_needs_save(agent_worker *w) {
-    pthread_mutex_lock(&w->mu);
     bool yes = w->user_activity && w->session_dirty;
-    pthread_mutex_unlock(&w->mu);
     return yes;
 }
 
@@ -6159,10 +6110,8 @@ static bool agent_worker_save_session_now(agent_worker *w, char sha_out[41],
         }
         free(w->legacy_session_path_to_delete);
         w->legacy_session_path_to_delete = NULL;
-        pthread_mutex_lock(&w->mu);
         w->session_dirty = false;
-        agent_wake_locked(w);
-        pthread_mutex_unlock(&w->mu);
+        agent_wake(w);
         if (tokens_out) *tokens_out = w->transcript.len;
     }
     free(path);
@@ -7211,7 +7160,6 @@ static bool agent_worker_switch_session(agent_worker *w, const char *prefix,
         w->legacy_session_path_to_delete = meta.legacy_identity ? xstrdup(path) : NULL;
         w->datetime_context_injected = true;
         if (batch_on) batch_forget();
-        pthread_mutex_lock(&w->mu);
         w->hints = (agent_hints){.applied = AGENT_HINTS_UNKNOWN};
         w->user_activity = true;
         w->session_dirty = false;
@@ -7221,8 +7169,7 @@ static bool agent_worker_switch_session(agent_worker *w, const char *prefix,
         w->status.prefill_tps = 0.0;
         w->status.greedy_sampling = false;
         w->status.error[0] = '\0';
-        agent_wake_locked(w);
-        pthread_mutex_unlock(&w->mu);
+        agent_wake(w);
         printf("switched to session %.8s (%d tokens%s)\n",
                sha, w->transcript.len, stripped ? ", rebuilt" : "");
         if (history_turns > 0)
@@ -9381,8 +9328,7 @@ static char *agent_tool_visit_page(agent_worker *w, const agent_tool_call *call)
 #define AGENT_BASH_FINAL_TAIL_LINES 20
 
 struct agent_bash_job {
-    pthread_t thread;
-    pthread_mutex_t mu;
+    one_task thread;
     bool thread_started;
     int id;
     pid_t pid;
@@ -9421,31 +9367,26 @@ static void agent_bash_note_output(agent_bash_job *job, const char *s, size_t n)
 }
 
 static bool agent_bash_is_running(agent_bash_job *job) {
-    pthread_mutex_lock(&job->mu);
     bool running = job->running;
-    pthread_mutex_unlock(&job->mu);
     return running;
 }
 
 static void agent_bash_signal(agent_bash_job *job, int sig) {
-    pthread_mutex_lock(&job->mu);
     if (job->running) {
         if (sig == SIGKILL && !job->stop_deadline) job->stop_deadline = now_sec() + 1;
         kill(-job->pid, sig);
         if (!job->reaped) kill(job->pid, sig);
     }
-    pthread_mutex_unlock(&job->mu);
 }
 
 static void agent_bash_job_free(agent_bash_job *job) {
     if (!job) return;
     agent_bash_signal(job, SIGKILL);
-    if (job->thread_started) pthread_join(job->thread, NULL);
+    if (job->thread_started) one_join(job->thread);
     else if (job->pid > 0)
         while (waitpid(job->pid, NULL, 0) < 0 && errno == EINTR) {}
     if (job->pipe_fd >= 0) close(job->pipe_fd);
     if (job->tmp_fd >= 0) close(job->tmp_fd);
-    pthread_mutex_destroy(&job->mu);
     free(job);
 }
 
@@ -9511,9 +9452,7 @@ static void agent_bash_drain(agent_bash_job *job) {
 
 static void agent_worker_note_terminal_mode_may_have_changed(agent_worker *w) {
     if (!w) return;
-    pthread_mutex_lock(&w->mu);
     w->raw_mode_needs_restore = true;
-    pthread_mutex_unlock(&w->mu);
 }
 
 static void agent_bash_finalize(agent_bash_job *job, int status) {
@@ -9537,8 +9476,6 @@ static void agent_bash_finalize(agent_bash_job *job, int status) {
     agent_worker_note_terminal_mode_may_have_changed(job->worker);
 }
 
-/* The monitor owns the descriptors and child reaping. Tool observations take
- * the job mutex; the model worker owns only the list and observation cursors. */
 static void agent_bash_poll(agent_bash_job *job) {
     if (!job || !job->running) return;
     agent_bash_drain(job);
@@ -9590,11 +9527,9 @@ static void agent_bash_poll(agent_bash_job *job) {
 static void *agent_bash_monitor(void *arg) {
     agent_bash_job *job = arg;
     for (;;) {
-        pthread_mutex_lock(&job->mu);
         agent_bash_poll(job);
         bool running = job->running;
         int fd = job->pipe_fd;
-        pthread_mutex_unlock(&job->mu);
         if (!running) break;
         struct pollfd pfd = {.fd = fd, .events = POLLIN};
         int rc = poll(&pfd, 1, 50);
@@ -9655,10 +9590,8 @@ static bool agent_e5b_pending(void) {
 
 static void agent_e5b_apply(agent_worker *w) {
     char change[2][32];
-    pthread_mutex_lock(&w->mu);
     memcpy(change,agent_e5b_wanted,sizeof change);
     memset(agent_e5b_wanted,0,sizeof change);
-    pthread_mutex_unlock(&w->mu);
     if (!*change[0] && !*change[1]) return;
     const float old_a=ds4_e5b_strength(),old_b=ds4_bf_strength();
     for (int i=0;i<2;++i) if (*change[i]) {
@@ -9672,17 +9605,13 @@ static void agent_e5b_apply(agent_worker *w) {
     }
     free(w->sysprompt_path);
     w->sysprompt_path = agent_sysprompt_path(w);
-    pthread_mutex_lock(&w->mu);
-    agent_wake_locked(w);
-    pthread_mutex_unlock(&w->mu);
+    agent_wake(w);
 }
 
 static void agent_e5b_append_note(agent_worker *w) {
-    pthread_mutex_lock(&w->mu);
     const char *note = agent_e5b_note;
     agent_e5b_note = NULL;
     if (note) w->session_dirty = true;
-    pthread_mutex_unlock(&w->mu);
     if (note) ds4_chat_append_message(w->engine, &w->transcript, "system", note);
 }
 
@@ -9710,7 +9639,6 @@ static void agent_e5b_command(agent_worker *w,char *cmd,bool busy) {
             puts("Expected off, on or a finite number.");return;
         }
     }
-    pthread_mutex_lock(&w->mu);
     if (mode) {
         const bool text=!strcmp(mode,"text");
         if (text!=agent_e5b_text) {
@@ -9721,9 +9649,8 @@ static void agent_e5b_command(agent_worker *w,char *cmd,bool busy) {
     }
     if (strength) {
         strcpy(agent_e5b_wanted[bf],strength);
-        if (busy) pthread_cond_signal(&w->cond);
+        if (busy) one_wake(&w->cond, 0);
     }
-    pthread_mutex_unlock(&w->mu);
     if (!busy) agent_e5b_apply(w);
     printf("Experimental  DEFUSED %.6g  BlackFrost %.6g  %s\n",(double)ds4_e5b_strength(),
            (double)ds4_bf_strength(),agent_e5b_text?"text only":"tools enabled");
@@ -9739,10 +9666,8 @@ static const char *agent_vision_file(const agent_worker *w) {
 }
 
 static void agent_vision_apply(agent_worker *w) {
-    pthread_mutex_lock(&w->mu);
     const bool requested = agent_vision_requested, on = agent_vision_wanted;
     agent_vision_requested = false;
-    pthread_mutex_unlock(&w->mu);
     if (!requested || on == ds4_engine_has_vision(w->engine)) return;
     const char *error = ds4_engine_set_vision(w->engine, on ? agent_vision_file(w) : NULL);
     if (error) {
@@ -9751,18 +9676,14 @@ static void agent_vision_apply(agent_worker *w) {
     }
     free(w->sysprompt_path);
     w->sysprompt_path = agent_sysprompt_path(w);
-    pthread_mutex_lock(&w->mu);
     agent_vision_note = on ? "on" : "off";
-    agent_wake_locked(w);
-    pthread_mutex_unlock(&w->mu);
+    agent_wake(w);
 }
 
 static void agent_vision_append_note(agent_worker *w) {
-    pthread_mutex_lock(&w->mu);
     const char *note = agent_vision_note;
     agent_vision_note = NULL;
     if (note) w->session_dirty = true;
-    pthread_mutex_unlock(&w->mu);
     if (!note) return;
     agent_buf b = {0};
     if (!strcmp(note, "on")) {
@@ -9786,10 +9707,8 @@ static void agent_vision_command(agent_worker *w, const char *arg, bool busy) {
         return;
     }
     if (*arg) {
-        pthread_mutex_lock(&w->mu);
         agent_vision_wanted = on;
         agent_vision_requested = true;
-        pthread_mutex_unlock(&w->mu);
         if (!busy) agent_vision_apply(w);
     }
     if (*arg && busy) printf("vision %s from the next step on\n", on ? "on" : "off");
@@ -9888,7 +9807,6 @@ static agent_bash_job *agent_bash_start(agent_worker *w, const char *cmd,
 
     agent_bash_job *job = xmalloc(sizeof(*job));
     memset(job, 0, sizeof(*job));
-    pthread_mutex_init(&job->mu, NULL);
     if (w->next_bash_job_id <= 0) w->next_bash_job_id = 1;
     job->id = w->next_bash_job_id++;
     job->pid = pid;
@@ -9900,7 +9818,7 @@ static agent_bash_job *agent_bash_start(agent_worker *w, const char *cmd,
     job->exit_status = -1;
     job->running = true;
     job->worker = w;
-    int thread_rc = pthread_create(&job->thread, NULL, agent_bash_monitor, job);
+    int thread_rc = one_create(&job->thread, agent_bash_monitor, job);
     if (thread_rc != 0) {
         snprintf(err, err_len, "failed to monitor shell command: %s", strerror(thread_rc));
         agent_bash_job_free(job);
@@ -9995,7 +9913,6 @@ static char *agent_bash_read_tail_lines(const agent_bash_job *job, int max_lines
 
 /* The first observation uses the head; subsequent ones use a bounded tail. */
 static char *agent_bash_observation(agent_bash_job *job, bool mark_observed, bool *done) {
-    pthread_mutex_lock(&job->mu);
     agent_bash_job snapshot = {
         .id = job->id, .pid = job->pid,
         .start_time = job->start_time, .end_time = job->end_time,
@@ -10007,7 +9924,6 @@ static char *agent_bash_observation(agent_bash_job *job, bool mark_observed, boo
     };
     memcpy(snapshot.path, job->path, sizeof(snapshot.path));
     if (mark_observed) job->observed_once = true;
-    pthread_mutex_unlock(&job->mu);
     /* Disk reads must not hold up the monitor's deadline checks. Only the
      * immutable observation fields above are read from this local snapshot. */
     job = &snapshot;
@@ -10951,7 +10867,6 @@ static bool agent_worker_compact_transcript(agent_worker *w, const char *reason,
     agent_trace(w, "compaction summary prefix=%d total=%d retained_unsummarized=%d",
                 summary_bottom, bottom, bottom - summary_bottom);
 
-    pthread_mutex_lock(&w->mu);
     w->status.state = AGENT_WORKER_COMPACTING;
     w->status.compact_thinking = false;
     w->progress_direct = false;
@@ -10962,8 +10877,7 @@ static bool agent_worker_compact_transcript(agent_worker *w, const char *reason,
     w->status.generated = 0;
     w->status.gen_tps = 0.0;
     w->status.greedy_sampling = false;
-    agent_wake_locked(w);
-    pthread_mutex_unlock(&w->mu);
+    agent_wake(w);
 
     int summary_room = agent_worker_effective_ctx_size(w) - prompt.len - 1;
     if (summary_room < 256) {
@@ -11075,13 +10989,11 @@ static bool agent_worker_compact_transcript(agent_worker *w, const char *reason,
         }
 
         double dt = now_sec() - t0;
-        pthread_mutex_lock(&w->mu);
         w->status.compact_thinking = out.thinking;
         w->status.generated = out.thinking ? out.hidden : out.visible;
         w->status.gen_tps = dt > 0.0 ? (out.visible + out.hidden) / dt : 0.0;
         w->status.greedy_sampling = false;
-        agent_wake_locked(w);
-        pthread_mutex_unlock(&w->mu);
+        agent_wake(w);
     }
     agent_trace(w, "compaction tokens summary=%d thinking=%d budget=%d",
                 out.visible, out.hidden, summary_budget);
@@ -11187,9 +11099,7 @@ static bool agent_worker_compact_transcript(agent_worker *w, const char *reason,
     ds4_tokens_free(&w->transcript);
     w->transcript = compacted;
     if (batch_on) batch_forget();
-    pthread_mutex_lock(&w->mu);
     agent_hints_compacted(&w->hints);
-    pthread_mutex_unlock(&w->mu);
     agent_worker_note_system_prompt_seen(w);
     ds4_tokens_free(&sys);
     /* Do not insert an observation inside a response we are still emitting. */
@@ -11287,11 +11197,9 @@ static int worker_finish_generated_token(agent_worker *w,
     }
 
     double dt = now_sec() - t0;
-    pthread_mutex_lock(&w->mu);
     w->status.generated = *generated;
     w->status.gen_tps = dt > 0.0 ? (double)*generated / dt : 0.0;
-    agent_wake_locked(w);
-    pthread_mutex_unlock(&w->mu);
+    agent_wake(w);
     return 0;
 }
 
@@ -11380,12 +11288,10 @@ static int worker_sample_with_mode(agent_worker *w, const agent_config *cfg,
 }
 
 static void worker_set_greedy_sampling(agent_worker *w, bool greedy) {
-    pthread_mutex_lock(&w->mu);
     if (w->status.greedy_sampling != greedy) {
         w->status.greedy_sampling = greedy;
-        agent_wake_locked(w);
+        agent_wake(w);
     }
-    pthread_mutex_unlock(&w->mu);
 }
 
 /* Check only the current thinking block. Three exact copies of a long
@@ -11415,9 +11321,7 @@ static int worker_break_thinking_loop(agent_worker *w, agent_stream_renderer *st
                                       int start, int max_tokens, int *generated,
                                       double t0, char *err, size_t err_len) {
     if (start < 0 || start >= w->transcript.len) return 0;
-    pthread_mutex_lock(&w->mu);
     bool enabled = w->cfg->loop_escaping;
-    pthread_mutex_unlock(&w->mu);
     if (!enabled) return 0;
 
     int period = agent_thinking_period(w->transcript.v + start, w->transcript.len - start);
@@ -11451,11 +11355,9 @@ static int worker_run_turn(agent_worker *w, const char *user_text) {
     ds4_think_mode think_mode = effective_think_mode(cfg);
     const bool sample_tool_syntax = ds4_engine_is_qwen4_35b(w->engine) ||
                                     ds4_engine_is_mistral5(w->engine);
-    pthread_mutex_lock(&w->mu);
     w->interrupt = false;
     w->status.error[0] = '\0';
-    agent_wake_locked(w);
-    pthread_mutex_unlock(&w->mu);
+    agent_wake(w);
 
     char compact_err[160] = {0};
     if (agent_worker_should_compact(w, 0) &&
@@ -11497,11 +11399,9 @@ static int worker_run_turn(agent_worker *w, const char *user_text) {
 
     uint64_t rng = cfg->gen.seed ? cfg->gen.seed :
         ((uint64_t)time(NULL) ^ ((uint64_t)getpid() << 32) ^ (uint64_t)clock());
-    pthread_mutex_lock(&w->mu);
     w->user_activity = true;
     w->session_dirty = true;
-    agent_wake_locked(w);
-    pthread_mutex_unlock(&w->mu);
+    agent_wake(w);
 
     /* A user turn may contain any number of assistant/tool/assistant rounds.
      * Coding agents naturally perform long read/edit/test loops, so there is
@@ -11551,7 +11451,6 @@ static int worker_run_turn(agent_worker *w, const char *user_text) {
                     cached, suffix, ds4_think_mode_name(think_mode));
         agent_trace_tokens(w, "prefill_suffix", prompt_for_sync, cached);
 
-        pthread_mutex_lock(&w->mu);
         unsigned prefill_label = w->status.state == AGENT_WORKER_PREFILL ?
             w->status.prefill_label : agent_next_prefill_label();
         w->status.state = AGENT_WORKER_PREFILL;
@@ -11565,8 +11464,7 @@ static int worker_run_turn(agent_worker *w, const char *user_text) {
         w->status.generated = 0;
         w->status.gen_tps = 0.0;
         w->status.greedy_sampling = false;
-        agent_wake_locked(w);
-        pthread_mutex_unlock(&w->mu);
+        agent_wake(w);
 
         char err[160];
         ds4_session_set_progress(w->session, worker_progress_cb, w);
@@ -11642,12 +11540,10 @@ static int worker_run_turn(agent_worker *w, const char *user_text) {
         bool rescued_call = false;
         batch_state = batch_held_n = sent_n = 0;
         double t0 = now_sec();
-        pthread_mutex_lock(&w->mu);
         w->status.state = AGENT_WORKER_GENERATING;
         w->status.prefill_tps = 0.0;
         w->status.greedy_sampling = false;
-        agent_wake_locked(w);
-        pthread_mutex_unlock(&w->mu);
+        agent_wake(w);
 
         int thinking_start = in_think ? assistant_start : -1;
         int next_loop_check = 0;
@@ -12131,11 +12027,9 @@ static int worker_run_turn(agent_worker *w, const char *user_text) {
                 agent_set_error(w, compact_err);
                 return 1;
             }
-            pthread_mutex_lock(&w->mu);
             w->user_activity = true;
             w->session_dirty = true;
-            agent_wake_locked(w);
-            pthread_mutex_unlock(&w->mu);
+            agent_wake(w);
         }
         free(queued_user);
         continue;
@@ -12150,11 +12044,9 @@ observation_error:
 
 static int worker_run_raw_prompt(agent_worker *w, const char *user_text) {
     agent_config *cfg = w->cfg;
-    pthread_mutex_lock(&w->mu);
     w->interrupt = false;
     w->status.error[0] = '\0';
-    agent_wake_locked(w);
-    pthread_mutex_unlock(&w->mu);
+    agent_wake(w);
 
     ds4_tokens prompt = {0};
     agent_images_free(&w->images);
@@ -12197,14 +12089,12 @@ static int worker_run_raw_prompt(agent_worker *w, const char *user_text) {
     int generated = 0;
     double t0 = now_sec();
 
-    pthread_mutex_lock(&w->mu);
     w->status.state = AGENT_WORKER_GENERATING;
     w->status.prefill_tps = 0.0;
     w->status.generated = 0;
     w->status.gen_tps = 0.0;
     w->status.greedy_sampling = cfg->gen.sampling.temperature <= 0.0f;
-    agent_wake_locked(w);
-    pthread_mutex_unlock(&w->mu);
+    agent_wake(w);
 
     while (generated < max_tokens && !worker_should_interrupt(w)) {
         int token = ds4_session_sample(w->session,
@@ -12265,11 +12155,9 @@ static int worker_run_raw_prompt(agent_worker *w, const char *user_text) {
         }
 
         double dt = now_sec() - t0;
-        pthread_mutex_lock(&w->mu);
         w->status.generated = generated;
         w->status.gen_tps = dt > 0.0 ? (double)generated / dt : 0.0;
-        agent_wake_locked(w);
-        pthread_mutex_unlock(&w->mu);
+        agent_wake(w);
         if (stop) break;
     }
 
@@ -12286,29 +12174,23 @@ static int worker_run_raw_prompt(agent_worker *w, const char *user_text) {
 }
 
 static void worker_request_save(agent_worker *w) {
-    pthread_mutex_lock(&w->mu);
     w->save_requested = true;
-    pthread_cond_signal(&w->cond);
-    agent_wake_locked(w);
-    pthread_mutex_unlock(&w->mu);
+    one_wake(&w->cond, 0);
+    agent_wake(w);
 }
 
 static void worker_request_compact(agent_worker *w) {
-    pthread_mutex_lock(&w->mu);
     w->compact_requested = true;
-    pthread_cond_signal(&w->cond);
-    agent_wake_locked(w);
-    pthread_mutex_unlock(&w->mu);
+    one_wake(&w->cond, 0);
+    agent_wake(w);
 }
 
 static void worker_request_power(agent_worker *w, int power) {
-    pthread_mutex_lock(&w->mu);
     w->requested_power = power;
     w->power_requested = true;
     w->status.power_percent = power;
-    pthread_cond_signal(&w->cond);
-    agent_wake_locked(w);
-    pthread_mutex_unlock(&w->mu);
+    one_wake(&w->cond, 0);
+    agent_wake(w);
 }
 
 static void agent_numeric_think_prefix(ds4_engine *engine, ds4_think_mode mode,
@@ -12319,10 +12201,8 @@ static void agent_numeric_think_prefix(ds4_engine *engine, ds4_think_mode mode,
 }
 
 static void worker_apply_requested_think(agent_worker *w) {
-    pthread_mutex_lock(&w->mu);
     const ds4_think_mode mode = w->requested_think;
     w->think_requested = false;
-    pthread_mutex_unlock(&w->mu);
     if (!ds4_engine_is_deepseek41(w->engine) || w->cfg->gen.raw_prompt) {
         agent_publishf(w, "\n/think requires a V4.1 chat session\n");
         return;
@@ -12351,50 +12231,40 @@ static void worker_apply_requested_think(agent_worker *w) {
     if (changed) {
         for (int i = old_len; i < w->transcript.len; i++)
             ds4_tokens_push(&next, w->transcript.v[i]);
-        pthread_mutex_lock(&w->mu);
         ds4_tokens_free(&w->transcript);
         w->transcript = next;
         memset(&next, 0, sizeof(next));
         for (size_t i = 0; i < w->images.count; i++)
             w->images.spans[i].token_start = (uint32_t)((int64_t)w->images.spans[i].token_start + delta);
-        pthread_mutex_unlock(&w->mu);
         ds4_session_invalidate(w->session);
     }
     ds4_tokens_free(&next);
-    pthread_mutex_lock(&w->mu);
     w->cfg->gen.think_mode = mode;
     agent_apply_model_sampling_defaults(w->engine, &w->cfg->gen);
     w->session_dirty |= changed;
     w->status.ctx_used = w->transcript.len;
-    agent_wake_locked(w);
-    pthread_mutex_unlock(&w->mu);
+    agent_wake(w);
     agent_publishf(w, "\nThinking mode: %s.\n", ds4_think_mode_name(mode));
 }
 
 static bool worker_take_save_requested(agent_worker *w) {
-    pthread_mutex_lock(&w->mu);
     bool requested = w->save_requested;
     w->save_requested = false;
-    pthread_mutex_unlock(&w->mu);
     return requested;
 }
 
 static bool worker_take_compact_requested(agent_worker *w) {
-    pthread_mutex_lock(&w->mu);
     bool requested = w->compact_requested;
     w->compact_requested = false;
-    pthread_mutex_unlock(&w->mu);
     return requested;
 }
 
 static bool worker_take_power_requested(agent_worker *w, int *power) {
-    pthread_mutex_lock(&w->mu);
     bool requested = w->power_requested;
     if (requested) {
         if (power) *power = w->requested_power;
         w->power_requested = false;
     }
-    pthread_mutex_unlock(&w->mu);
     return requested;
 }
 
@@ -12406,11 +12276,9 @@ static void worker_apply_pending_power(agent_worker *w) {
         agent_publishf(w, "\npower change failed\n");
         return;
     }
-    pthread_mutex_lock(&w->mu);
     w->cfg->engine.power_percent = power;
     w->status.power_percent = power;
-    agent_wake_locked(w);
-    pthread_mutex_unlock(&w->mu);
+    agent_wake(w);
 }
 
 static void worker_run_deferred_save(agent_worker *w) {
@@ -12437,10 +12305,8 @@ static void worker_run_deferred_compact(agent_worker *w) {
     char err[160] = {0};
     if (agent_worker_compact(w, "user requested compaction", err, sizeof(err))) {
         if (w->transcript.len != before) {
-            pthread_mutex_lock(&w->mu);
             w->session_dirty = true;
-            agent_wake_locked(w);
-            pthread_mutex_unlock(&w->mu);
+            agent_wake(w);
         } else {
             agent_publishf(w, "\ncompact skipped: nothing to compact\n");
         }
@@ -12476,19 +12342,15 @@ static void *worker_main(void *arg) {
         agent_trace(w, "raw one-shot prompt mode: skipping agent system prompt");
     else
         agent_trace_tokens(w, "initial_system_prompt", &w->transcript, 0);
-    pthread_mutex_lock(&w->mu);
     w->initialized = true;
-    agent_wake_locked(w);
-    pthread_mutex_unlock(&w->mu);
+    agent_wake(w);
 
     while (true) {
-        pthread_mutex_lock(&w->mu);
         while (!w->stop && !w->cmd_text && !w->save_requested &&
                !w->compact_requested && !w->power_requested && !w->think_requested && !agent_e5b_pending() &&
                !(batch_on && init_ok && !w->cfg->gen.raw_prompt && !w->datetime_context_injected))
-            pthread_cond_wait(&w->cond, &w->mu);
+            one_wait(&w->cond);
         if (batch_on && init_ok && !w->cfg->gen.raw_prompt && !w->datetime_context_injected && !w->stop) {
-            pthread_mutex_unlock(&w->mu);
             agent_worker_maybe_append_datetime_context(w);
             char ahead[160];
             ds4_session_set_cancel(w->session, batch_wanted, w);
@@ -12498,37 +12360,29 @@ static void *worker_main(void *arg) {
             continue;
         }
         if (w->stop) {
-            pthread_mutex_unlock(&w->mu);
             break;
         }
         if (w->power_requested || agent_e5b_pending()) {
-            pthread_mutex_unlock(&w->mu);
             agent_e5b_apply(w); worker_apply_pending_power(w);
             continue;
         }
         if (w->think_requested) {
             w->status.state = AGENT_WORKER_PREFILL;
-            pthread_mutex_unlock(&w->mu);
             worker_apply_requested_think(w);
-            pthread_mutex_lock(&w->mu);
             w->status.state = w->cmd_text ? AGENT_WORKER_PREFILL : AGENT_WORKER_IDLE;
-            agent_wake_locked(w);
-            pthread_mutex_unlock(&w->mu);
+            agent_wake(w);
             continue;
         }
         if (!w->cmd_text && w->save_requested) {
-            pthread_mutex_unlock(&w->mu);
             worker_run_deferred_save(w);
             continue;
         }
         if (!w->cmd_text && w->compact_requested) {
-            pthread_mutex_unlock(&w->mu);
             worker_run_deferred_compact(w);
             continue;
         }
         char *cmd = w->cmd_text;
         w->cmd_text = NULL;
-        pthread_mutex_unlock(&w->mu);
 
         if (w->cfg->gen.raw_prompt)
             worker_run_raw_prompt(w, cmd);
@@ -12557,16 +12411,12 @@ static int set_nonblock(int fd, bool on, int *old_flags) {
     return fcntl(fd, F_SETFL, next);
 }
 
-/* Check and clear the raw_mode_needs_restore flag under the worker mutex.
- * Returns true if the UI thread should verify/reapply linenoise raw mode. */
 static bool worker_check_raw_mode_restore(agent_worker *w) {
     bool needs = false;
-    pthread_mutex_lock(&w->mu);
     if (w->raw_mode_needs_restore) {
         w->raw_mode_needs_restore = false;
         needs = true;
     }
-    pthread_mutex_unlock(&w->mu);
     return needs;
 }
 
@@ -12583,7 +12433,6 @@ static void drain_wake_fd(int fd) {
 /* Submit one user turn if the worker is idle.  Busy submissions are rejected so
  * the UI can keep the typed text editable instead of silently queueing it. */
 static bool worker_submit(agent_worker *w, const char *text) {
-    pthread_mutex_lock(&w->mu);
     bool ok = w->initialized && w->status.state == AGENT_WORKER_IDLE &&
               !w->cmd_text && !w->think_requested;
     if (ok) {
@@ -12601,13 +12450,12 @@ static bool worker_submit(agent_worker *w, const char *text) {
         w->status.generated = 0;
         w->status.gen_tps = 0.0;
         w->status.greedy_sampling = false;
-        pthread_cond_signal(&w->cond);
+        one_wake(&w->cond, 0);
     }
-    pthread_mutex_unlock(&w->mu);
     return ok;
 }
 
-static int worker_status_power_locked(agent_worker *w) {
+static int worker_status_power(agent_worker *w) {
     if (w->power_requested) return w->requested_power;
     int power = w->cfg->engine.power_percent;
     return power > 0 ? power : 100;
@@ -12615,7 +12463,6 @@ static int worker_status_power_locked(agent_worker *w) {
 
 /* Request interruption at the next model/tool polling point. */
 static void worker_interrupt(agent_worker *w) {
-    pthread_mutex_lock(&w->mu);
     w->interrupt = true;
     if (w->cfg &&
         w->cfg->engine.distributed.role == DS4_DISTRIBUTED_COORDINATOR &&
@@ -12626,23 +12473,17 @@ static void worker_interrupt(agent_worker *w) {
         w->status.state = AGENT_WORKER_DRAINING;
         w->status.prefill_tps = 0.0;
         w->status.greedy_sampling = false;
-        agent_wake_locked(w);
+        agent_wake(w);
     }
-    pthread_mutex_unlock(&w->mu);
 }
 
 /* Stop the worker thread. */
 static void worker_stop(agent_worker *w) {
-    pthread_mutex_lock(&w->mu);
     w->stop = true;
-    pthread_cond_signal(&w->cond);
-    pthread_mutex_unlock(&w->mu);
+    one_wake(&w->cond, 0);
 }
 
-/* The UI thread consumes output in batches.  Taking ownership of w->out under
- * the mutex keeps terminal writes outside the lock while preserving order. */
 static void worker_consume(agent_worker *w, char **out, size_t *out_len, agent_status *status) {
-    pthread_mutex_lock(&w->mu);
     if (out) {
         *out = w->out;
         *out_len = w->out_len;
@@ -12652,38 +12493,31 @@ static void worker_consume(agent_worker *w, char **out, size_t *out_len, agent_s
     }
     w->status.ctx_used = w->transcript.len;
     w->status.ctx_size = agent_worker_effective_ctx_size(w);
-    w->status.power_percent = worker_status_power_locked(w);
+    w->status.power_percent = worker_status_power(w);
     if (status) *status = w->status;
     w->wake_pending = false;
-    pthread_mutex_unlock(&w->mu);
 }
 
 static void worker_get_status(agent_worker *w, agent_status *status) {
-    pthread_mutex_lock(&w->mu);
     w->status.ctx_used = w->transcript.len;
     w->status.ctx_size = agent_worker_effective_ctx_size(w);
-    w->status.power_percent = worker_status_power_locked(w);
+    w->status.power_percent = worker_status_power(w);
     *status = w->status;
-    pthread_mutex_unlock(&w->mu);
 }
 
 static bool worker_is_idle(agent_worker *w) {
-    pthread_mutex_lock(&w->mu);
     bool idle = w->initialized && !w->think_requested &&
         (w->status.state == AGENT_WORKER_IDLE ||
          w->status.state == AGENT_WORKER_ERROR);
-    pthread_mutex_unlock(&w->mu);
     return idle;
 }
 
 static bool worker_is_initialized(agent_worker *w, agent_status *status) {
-    pthread_mutex_lock(&w->mu);
     w->status.ctx_used = w->transcript.len;
     w->status.ctx_size = agent_worker_effective_ctx_size(w);
-    w->status.power_percent = worker_status_power_locked(w);
+    w->status.power_percent = worker_status_power(w);
     if (status) *status = w->status;
     bool initialized = w->initialized;
-    pthread_mutex_unlock(&w->mu);
     return initialized;
 }
 
@@ -14018,8 +13852,6 @@ static int agent_worker_init(agent_worker *w, ds4_engine *engine, agent_config *
     w->cfg = cfg;
     w->wake_fd[0] = -1;
     w->wake_fd[1] = -1;
-    pthread_mutex_init(&w->mu, NULL);
-    pthread_cond_init(&w->cond, NULL);
     w->status.state = AGENT_WORKER_IDLE;
     if (pipe(w->wake_fd) != 0) return -1;
     int old_flags;
@@ -14055,7 +13887,7 @@ static int agent_worker_init(agent_worker *w, ds4_engine *engine, agent_config *
             return -1;
         }
     }
-    if (pthread_create(&w->thread, NULL, worker_main, w) != 0) return -1;
+    if (one_create(&w->thread, worker_main, w) != 0) return -1;
     return 0;
 }
 
@@ -14063,7 +13895,7 @@ static int agent_worker_init(agent_worker *w, ds4_engine *engine, agent_config *
  * process groups. */
 static void agent_worker_free(agent_worker *w) {
     worker_stop(w);
-    if (w->thread) pthread_join(w->thread, NULL);
+    if (w->thread) one_join(w->thread);
     agent_bash_jobs_free(w);
     ds4_web_free(w->web);
     ds4_session_free(w->session);
@@ -14080,8 +13912,6 @@ static void agent_worker_free(agent_worker *w) {
     if (w->trace) fclose(w->trace);
     free(w->cmd_text);
     free(w->out);
-    pthread_cond_destroy(&w->cond);
-    pthread_mutex_destroy(&w->mu);
 }
 
 typedef enum {
@@ -14492,12 +14322,10 @@ static int run_agent(ds4_engine *engine, agent_config *cfg) {
             int n = snprintf(msg, sizeof(msg), "\nds4-agent: %s\n", st.error);
             editor_write_async(&editor, msg, n > 0 ? (size_t)n : 0,
                                prompt, statusline, true);
-            pthread_mutex_lock(&worker.mu);
             worker.status.state = AGENT_WORKER_IDLE;
             worker.status.prefill_tps = 0.0;
             worker.status.greedy_sampling = false;
             worker.status.error[0] = '\0';
-            pthread_mutex_unlock(&worker.mu);
         }
         free(out);
 
@@ -14664,12 +14492,10 @@ static int run_agent(ds4_engine *engine, agent_config *cfg) {
                         (arg[0] && !ds4_think_mode_parse_level(arg, &mode))) {
                         printf("usage: /think [0..100] (V4.1 only)\n");
                     } else {
-                        pthread_mutex_lock(&worker.mu);
                         worker.requested_think = mode;
                         worker.think_requested = true;
-                        pthread_cond_signal(&worker.cond);
-                        agent_wake_locked(&worker);
-                        pthread_mutex_unlock(&worker.mu);
+                        one_wake(&worker.cond, 0);
+                        agent_wake(&worker);
                         if (busy) printf("thinking change scheduled after this turn\n");
                     }
                 } else if (agent_slash_command_with_args(cmd, "/loop-escaping")) {
@@ -14682,10 +14508,8 @@ static int run_agent(ds4_engine *engine, agent_config *cfg) {
                     if (*arg && !agent_parse_on_off(arg, &enabled)) {
                         printf("usage: /loop-escaping [on|off]\n");
                     } else {
-                        pthread_mutex_lock(&worker.mu);
                         if (*arg) worker.cfg->loop_escaping = enabled;
                         enabled = worker.cfg->loop_escaping;
-                        pthread_mutex_unlock(&worker.mu);
                         printf("loop escaping %s\n", enabled ? "on" : "off");
                     }
                     fflush(stdout);
@@ -14698,9 +14522,7 @@ static int run_agent(ds4_engine *engine, agent_config *cfg) {
                     if (!agent_parse_on_off(arg, &enabled)) {
                         printf("usage: /hints on|off\n");
                     } else {
-                        pthread_mutex_lock(&worker.mu);
                         worker.hints.enabled = enabled;
-                        pthread_mutex_unlock(&worker.mu);
                         printf("hints %s (applies at the next conversation boundary)\n",
                                enabled ? "on" : "off");
                     }

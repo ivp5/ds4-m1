@@ -193,7 +193,7 @@ typedef struct {
     int bare[BARE], bare_before[BARE], bare_last[HEADS_B], bare_n;
     int odds_at, odds_n, last_row, oldest;
     struct { int at; uint64_t age; union { uint16_t kv[MARK_KV][WINDOW][KEYVALUE]; uint32_t span[20][WINDOW][KEYVALUE]; }; float pool[6][KEYVALUE]; } mark[MARKS]; uint64_t mark_age; int interior;
-    int first_cut, next_sure; draw_rule extra_rule; int short_to; float odds_kept[ROWS][WORDS];
+    int first_cut, next_sure; draw_rule extra_rule; int short_to; double wrote_at; float odds_kept[ROWS][WORDS];
     ds4_session_progress_fn tell_read; void *tell_read_to; bool (*stop_asked)(void *); void *stop_from; void (*tell_shown)(void *, const char *, int, int); void *tell_shown_to;
 } talk;
 static talk first_talk, *talk_of[TALKS] = {&first_talk}, *now_talk = &first_talk;
@@ -727,7 +727,7 @@ static void serve(void) {
     if (open_missing) stood_from = clock_ms(), stood_n++, stood_what = open_missing < 4 ? open_missing : 4, stood_beside = lines_of[LATE] + lines_of[SOON] < 3 ? lines_of[LATE] + lines_of[SOON] : 3; say_flag(2 * box_ticket + (open_missing ? 1 : 2));
 }
 static double heard_at, usual[LAYERS + 1][ROWS + 1]; static int run_of; static bool awake, slept, unsure; static uint64_t overslept, naps;
-int ds4_idle_fd = -1; void (*ds4_idle)(void), (*ds4_idle_soon)(void); bool (*ds4_spare)(void), ds4_keys;
+int ds4_idle_fd = -1; void (*ds4_idle_soon)(void); bool (*ds4_spare)(void), ds4_keys;
 static void rest(void) {
     if (ds4_idle_soon) ds4_idle_soon();
     double left = (lines_of[URGENT] ? urgent_at + 1.3 * lines_of[URGENT] : heard_at + usual[open_layer][run_of] - .12) - clock_ms(); const bool drive = lines_of[SOON] + lines_of[LATE];
@@ -1867,7 +1867,8 @@ static bool ngram_next(void) {
     }
     return false;
 }
-static int stretch_of(int left) { return left <= STRETCH ? left : left - HALF_T < STRETCH ? left - HALF_T : STRETCH; }
+static int stretch_ = STRETCH;
+static int stretch_of(int left) { return left <= stretch_ ? left : left - HALF_T < stretch_ ? left - HALF_T : stretch_; }
 static void stretch_words(int s, int at, int n) { ng_at[s] = at; ng_n[s] = n; memset(ng_asked[s], 0, sizeof ng_asked[s]); memset(ng_have[s], 0, sizeof ng_have[s]); }
 static void tile_wait(id<MTLCommandBuffer> what) { while (what.status < MTLCommandBufferStatusCompleted || late_flag) { if (ds4_idle_soon) ds4_idle_soon(); if (tend() || ngram_next()) continue;
         static double since; static id<MTLCommandBuffer> one; if (one != what) one = what, since = clock_ms(); if (clock_ms() - since > 60000) die("the GPU does not answer");
@@ -1885,13 +1886,18 @@ static void restore_windows(int at) {
     }
     the_session.seen=first_cut=at; oldest=odds_n=0;
 }
+static bool may_pause; static int piece_ = 1024; static double piece_ms;
+static int read_upto; static int line_length(void); static bool others_write(void);
 static bool read_text(const int *w, int at, int n, int end, bool resumed) {
+    read_upto = 0;
     static id<MTLCommandBuffer> names[2], done_[2]; bool stopped = false; double tile_begun = 0;
-    const int cap=n>STRETCH+HALF_T?STRETCH:n-HALF_T-1;
+    stretch_ = may_pause && others_write() ? piece_ : STRETCH; int planned = 0;
+    const int cap=n>stretch_+HALF_T?stretch_:n-HALF_T-1;
     const int hold=!at && !pictures && cap>=TILE ? cap/TILE*TILE : 0;
     for (int done = 0, many; done < n && !stopped; done += many, at += many) {
-        many = resumed && !done && at<STRETCH ? stretch_of(at+n)-at : stretch_of(n-done);
-        const bool last = done + many == n; ng_text = w; ng_now ^= 1; if (!done) stretch_words(ng_now, at, many); stretch_words(ng_now ^ 1, at + many, stretch_of(n - done - many)); for (int r = 0; r < many; r++) { row_into(at + r, (float *)at_(c_streams) + (uint64_t)r * STATE); if (r < 64) ngram_next(); }
+        many = resumed && !done && at<stretch_ ? stretch_of(at+n)-at : done ? planned : stretch_of(n-done);
+        if (may_pause && line_length() && done + many < n && !pictures) read_upto = at + many, n = done + many;
+        const bool last = done + many == n; ng_text = w; ng_now ^= 1; if (!done) stretch_words(ng_now, at, many); stretch_ = may_pause && others_write() ? piece_ : STRETCH; planned = stretch_of(n - done - many); stretch_words(ng_now ^ 1, at + many, planned); for (int r = 0; r < many; r++) { row_into(at + r, (float *)at_(c_streams) + (uint64_t)r * STATE); if (r < 64) ngram_next(); }
         memory_look(); in_tiles = true; const int seen = many > HALF_T ? many - HALF_T : 0; oldest = (done || resumed || many > HALF_T) ? at + seen : 0; int todo_n = 0; done_[0] = done_[1] = nil;
         for (int l = 0, k; l < (last ? LAYERS : 21); l++) for (int off = l > 20 ? seen : 0; off < many; off += k) { k = many - off < ROWS_T ? many - off : ROWS_T; if (l == 20 && off < seen && off + k > seen) k = seen - off; if (pictures) k = until_border(at + off, k); todo[todo_n++] = (typeof(todo[0])){l, off, k, l < 20 || (last && off >= seen), pictures && picture_of(at + off) >= 0}; }
         for (int i = 0, sent = 0; i < todo_n && !stopped; i++) {
@@ -2061,6 +2067,7 @@ static bool read_from(int at, int n, bool resumed) { odds_n = 0; window_now = WI
 
     for (int i = 0; i < ROWS; i++) row_worth[i] = row_reach[i] = 1, row_spare[i] = 0;
     if (n - at >= 16) { const int from = at; if (!resumed && at && n - at > WINDOW) history_n = at, mark_here(); if (!read_text(history, at, n - at - 2, n, resumed)) { the_session.seen = n + RING; first_cut=n; the_session.live = false; next_sure = -1; history_n = go_back(from); return false; }
+        if (read_upto) n = read_upto + 2;
         if(n-from>HALF_T+2)first_cut=n-2;
         at=n-2;
     }
@@ -2071,8 +2078,17 @@ static bool read_on(int at,int n) { return read_from(at,n,false); }
 
 static talk *inside, *at_work = &first_talk; static int deep; static void turn_to(const ds4_session *s), nobody(void);
 static void visit_over(talk **was) { now_talk = *was; }
-static void turn_over(int *x) { if (!--deep) inside = NULL; }
-static int turn_of(const ds4_session *s) { while (inside && (const void *)inside != s && ds4_idle) ds4_idle(); inside = (talk *)(uintptr_t)s; deep++; turn_to(s); return 0; }
+int (*ds4_me)(void); void (*ds4_sleep)(void), (*ds4_wake)(int);
+static struct { talk *t; int task; } turns[TALKS]; static int turns_n; static int line_first(void);
+static void gpu_free(void) {
+    inside = NULL; if (!ds4_wake) return; if (!turns_n) { const int w = line_first(); if (w >= 0) ds4_wake(w); return; }
+    inside = turns[0].t; const int w = turns[0].task; memmove(turns, turns + 1, sizeof *turns * (size_t)--turns_n); ds4_wake(w);
+}
+static void turn_over(int *x) { if (!--deep) gpu_free(); }
+static int turn_of(const ds4_session *s) {
+    if (inside && (const void *)inside != s && ds4_sleep) { if (turns_n == TALKS) die("too many wait for the GPU"); turns[turns_n].t = (talk *)(uintptr_t)s; turns[turns_n++].task = ds4_me(); while ((const void *)inside != s) ds4_sleep(); }
+    inside = (talk *)(uintptr_t)s; deep++; turn_to(s); return 0;
+}
 #define VISIT(s) talk *was_ __attribute__((cleanup(visit_over))) = now_talk; now_talk = (talk *)(uintptr_t)(s)
 #define TURN(s) int turn_ __attribute__((cleanup(turn_over))) = turn_of(s)
 const ds4_tokens *ds4_session_tokens(ds4_session *s) { VISIT(s); return &said; }
@@ -2111,6 +2127,7 @@ int ds4_session_interior(ds4_session *s, int common, int count) {
     for (int i=0;i<MARKS;i++) if (mark[i].at>=seam && mark[i].at<=common) return 0;
     return seam;
 }
+static void let_others(const ds4_session *s);
 static int sync_words(ds4_session *s, const ds4_tokens *p, char *err, size_t n) {
     if (p->len >= s->ctx) return say_error(err, n, "the text has %d tokens, the context %d", p->len, s->ctx); if (p->len < 1) return say_error(err, n, "nothing to read");
     int common = ds4_session_common_prefix(s, p); if (common == p->len && common == history_n) { odds_wanted(s); return 0; }
@@ -2122,7 +2139,11 @@ static int sync_words(ds4_session *s, const ds4_tokens *p, char *err, size_t n) 
     if (cut_text) prefix_only(from);
     pending_at = next_sure = -1; history_n = from; for (int i = 0; i < pictures; i++) if (picture[i].at + picture[i].n > from && !picture[i].rows) return say_error(err, n, "the picture has to be looked at again"); memcpy(history + from, p->v + from, sizeof(int) * (size_t)(p->len - from));
     if (tell_read) tell_read(tell_read_to, "prefill_chunk", from, p->len); known_words(from);
-    if (!read_from(from, p->len, seam!=0)) { prefix_only(history_n); known_words(0); say_error(err, n, "interrupted"); return DS4_SESSION_SYNC_INTERRUPTED; } known_words(from); if (common > from) prefix_only(common); for (int i = common; i < history_n; i++) word_noted(i, NULL); listings_noted(common, history_n); own_from = history_n; mark_here(); if (tell_read) tell_read(tell_read_to, "prefill_chunk", p->len, p->len); return 0;
+    for (int now_at = from; ; now_at = history_n) {
+        may_pause = true; piece_ms = clock_ms(); const bool ok = read_from(now_at, p->len, seam && now_at == from); may_pause = false; piece_ms = clock_ms() - piece_ms;
+        if (!ok) { prefix_only(history_n); known_words(0); say_error(err, n, "interrupted"); return DS4_SESSION_SYNC_INTERRUPTED; } if (history_n == p->len) break; let_others(s);
+    }
+    known_words(from); if (common > from) prefix_only(common); for (int i = common; i < history_n; i++) word_noted(i, NULL); listings_noted(common, history_n); own_from = history_n; mark_here(); if (tell_read) tell_read(tell_read_to, "prefill_chunk", p->len, p->len); return 0;
 }
 int ds4_session_sync_multimodal(ds4_session *s, const ds4_tokens *p, const ds4_vision_span *v, size_t c, char *err, size_t n) { TURN(s);
     if (c > PICTURES) return say_error(err, n, "more than %d pictures", PICTURES); int same = 0; while (same < pictures && same < (int)c && picture[same].at == (int)v[same].token_start && picture[same].n == (int)v[same].embedding.token_count && !memcmp(picture[same].sign, v[same].embedding.fingerprint, 32)) same++;
@@ -2156,22 +2177,22 @@ static int words_out(ds4_session *s, int at, int got, int written, int eos, uint
     memcpy(out, history + at, sizeof(int) * (size_t)got); for (int i = 0; i < got; i++) if (out[i] == eos) { ds4_session_rewind(s, at + i + 1); known_words(at); return i + 1; } known_words(at); return got;
 }
 static int room_for_words(const ds4_session *s, int most, int cap) { int r = s->ctx - history_n - 8; if (most < r) r = most; return cap < r ? cap : r; }
-int ds4_session_eval_speculative(ds4_session *s, int first, int most, int eos, float t, int k, float p, float m, uint64_t *rng, int *out, int cap, char *err, size_t n) { TURN(s);
-    const int room_ = room_for_words(s, most, cap); if (room_ < 1) return say_error(err, n, "the context is full"), -1;
-    if (!s->live && history_n) read_on(history_n - 1, history_n); ways_of_drawing(t, k, p, m); if (rng && *rng) dice = *rng;
-    const int at = history_n, old = first_word(s, first), got = old ? rows_again(old, room_) : round_of_words(at, room_); return words_out(s, at, got, old ? 0 : open_rows, eos, rng, out);
+static void round_alone(ds4_round *x, char *err, size_t n) { ds4_session *const s = x->session; TURN(s);
+    const int room_ = room_for_words(s, x->most, x->cap); if (room_ < 1) { say_error(err, n, "the context is full"); x->got = -1; return; }
+    if (!s->live && history_n) read_on(history_n - 1, history_n); ways_of_drawing(x->temperature, x->top_k, x->top_p, x->min_p); if (x->rng && *x->rng) dice = *x->rng;
+    const int at = history_n, old = first_word(s, x->first), got = old ? rows_again(old, room_) : round_of_words(at, room_); x->got = words_out(s, at, got, old ? 0 : open_rows, x->eos, x->rng, x->out);
 }
 
 static uint64_t rounds_shared, rows_shared;
-int ds4_sessions_eval_rounds(ds4_round *q, int count, char *err, size_t n) {
-    static int first_one; if (count < 1) return 0; TURN(q[0].session); int wrong = 0;
+static int rounds_of(ds4_round **q, int count, char *err, size_t n) {
+    static int first_one; int wrong = 0;
     for (int from = 0; from < count; from += ROWS) {
         const int m = count - from < ROWS ? count - from : ROWS; static set_out b[ROWS]; static ds4_round *of[ROWS]; static int olds[ROWS]; int going = 0, row = 0;
-        if (m == 1) { ds4_round *x = q + from; inside = (talk *)x->session; x->got = ds4_session_eval_speculative(x->session, x->first, x->most, x->eos, x->temperature, x->top_k, x->top_p, x->min_p, x->rng, x->out, x->cap, err, n); wrong |= x->got < 0; continue; }
+        if (m == 1) { inside = (talk *)q[from]->session; round_alone(q[from], err, n); continue; }
         first_one++; static const int *copies[ROWS]; static int many[ROWS], kinds[ROWS];
         for (int i = 0; i < m; i++) {
-            ds4_round *x = q + from + (i + first_one) % m; ds4_session *s = x->session; inside = (talk *)s; now_talk = inside; x->got = -1;
-            const int room_ = room_for_words(s, x->most, x->cap); if (room_ < 1) { wrong = say_error(err, n, "the context is full"); continue; }
+            ds4_round *x = q[from + (i + first_one) % m]; ds4_session *s = x->session; inside = (talk *)s; now_talk = inside;
+            const int room_ = room_for_words(s, x->most, x->cap); if (room_ < 1) { wrong = say_error(err, n, "the context is full"); x->got = -1; continue; }
             if (!s->live && history_n) { turn_to(s); read_on(history_n - 1, history_n); } ways_of_drawing(x->temperature, x->top_k, x->top_p, x->min_p); if (x->rng && *x->rng) dice = *x->rng;
             const int at = history_n, old = first_word(s, x->first); if (old) { x->got = words_out(s, at, rows_again(old, room_), 0, x->eos, x->rng, x->out); continue; }
             way_of_writing = what_is_written(at); look_for_circles(at); int c, kind; const int *copy_ = copy_at(at, room_, &c, &kind);
@@ -2193,6 +2214,27 @@ int ds4_sessions_eval_rounds(ds4_round *q, int count, char *err, size_t n) {
         nobody();
     }
     return wrong;
+}
+
+enum { WANTS = -2 };
+static ds4_round *line[TALKS]; static int line_n, talks_open; static char line_err[200];
+void (*ds4_yield)(void);
+static void line_served(void) {
+    static ds4_round *q[TALKS]; const int n = line_n; talk *const was = inside; memcpy(q, line, sizeof *q * (size_t)n); line_n = 0; if (!deep++) inside = (talk *)q[0]->session;
+    rounds_of(q, n, line_err, sizeof line_err); for (int i = 0; i < n && ds4_wake; i++) ds4_wake(q[i]->task); if (--deep) inside = was; else gpu_free();
+}
+static int line_first(void) { return line_n ? line[0]->task : -1; }
+int ds4_session_eval_speculative(ds4_session *s, int first, int most, int eos, float t, int k, float p, float m, uint64_t *rng, int *out, int cap, char *err, size_t n) {
+    ds4_round me = {.session = s, .first = first, .most = most, .eos = eos, .top_k = k, .temperature = t, .top_p = p, .min_p = m, .rng = rng, .out = out, .cap = cap, .got = WANTS, .task = ds4_me ? ds4_me() : 0}; line[line_n++] = &me; ((talk *)s)->wrote_at = clock_ms();
+    while (me.got == WANTS) { if (inside) { ds4_sleep(); continue; } if (talks_open > 1 && ds4_yield) { ds4_yield(); if (me.got != WANTS || inside) continue; } line_served(); }
+    if (me.got < 0) say_error(err, n, "%s", line_err); return me.got;
+}
+int ds4_sessions_eval_rounds(ds4_round *q, int count, char *err, size_t n) { static ds4_round *each[TALKS]; if (count > TALKS) return say_error(err, n, "too many conversations"); for (int i = 0; i < count; i++) each[i] = q + i; if (count < 1) return 0; TURN(q[0].session); return rounds_of(each, count, err, n); }
+static int line_length(void) { return line_n; }
+static bool others_write(void) { if (line_n) return true; for (int i = 0; i < TALKS && talks_open > 1; i++) if (talk_of[i] && talk_of[i] != now_talk && talk_of[i]->open && clock_ms() - talk_of[i]->wrote_at < 3000) return true; return false; }
+void ds4_read_pieces(int words_) { piece_ = words_ < 256 ? 256 : words_ > STRETCH ? STRETCH : words_ / TILE * TILE; }
+static void let_others(const ds4_session *s) {
+    const double until = clock_ms() + piece_ms / 2; while (line_n && clock_ms() < until) { line_served(); if (ds4_yield) ds4_yield(); } turn_to(s);
 }
 
 enum { SAVED = 0x31343231, SAVED_FORM = 7 };
@@ -2308,9 +2350,9 @@ int ds4_session_create(ds4_session **out, ds4_engine *e, int ctx) {
     int i = 0; while (i < TALKS && talk_of[i] && talk_of[i]->open) i++; if (i == TALKS) { fprintf(stderr, "ds4: %d conversations at a time are the most\n", TALKS); return 1; } if (ctx > longest_text - 64) { fprintf(stderr, "ds4: the engine was started for %d tokens of context\n", longest_text - 64); return 1; }
     if (!talk_of[i]) { talk *k = mmap(NULL, sizeof *k, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0); if (k == MAP_FAILED) { fprintf(stderr, "ds4: no memory for one more conversation\n"); return 1; } talk_of[i] = k; }
     if (!talk_of[i]->laid && !talk_lay(talk_of[i], longest_text)) { fprintf(stderr, "ds4: no memory for one more conversation\n"); return 1; }
-    TURN((ds4_session *)talk_of[i]); the_session = (ds4_session){.ctx = ctx}; ds4_session_invalidate(&the_session); now_talk->open = true; *out = &the_session; return 0;
+    TURN((ds4_session *)talk_of[i]); the_session = (ds4_session){.ctx = ctx}; ds4_session_invalidate(&the_session); talks_open += !now_talk->open; now_talk->open = true; *out = &the_session; return 0;
 }
-void ds4_session_free(ds4_session *s) { if (!s) return; TURN(s); ds4_session_invalidate(s); now_talk->open = false; }
+void ds4_session_free(ds4_session *s) { if (!s) return; TURN(s); ds4_session_invalidate(s); talks_open--; now_talk->open = false; }
 void ds4_session_set_progress(ds4_session *s, ds4_session_progress_fn f, void *to) { VISIT(s); tell_read = f; tell_read_to = to; }
 void ds4_session_set_display_progress(ds4_session *s, ds4_session_progress_fn f, void *to) { VISIT(s); tell_shown = f; tell_shown_to = to; }
 void ds4_session_set_cancel(ds4_session *s, ds4_session_cancel_fn f, void *from) { VISIT(s); stop_asked = f; stop_from = from; }

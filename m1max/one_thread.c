@@ -10,7 +10,7 @@ enum { TASKS = 512, FDS = 2 * TASKS, STACK = 8 << 20 };
 enum { FREE, READY, WAITING, ENDED };
 
 typedef struct {
-    void *sp, *stack, *arg, *result;
+    void *sp, *stack, *arg;
     void *(*run)(void *);
     struct pollfd *fds;
     uint64_t until;
@@ -23,7 +23,10 @@ static int now_runs, highest = 1;
 static struct pollfd asked[FDS + 1];
 static int who[FDS + 1], asked_n;
 extern int ds4_idle_fd;
-extern void (*ds4_idle)(void);
+extern int (*ds4_me)(void);
+extern void (*ds4_sleep)(void);
+extern void (*ds4_wake)(int);
+extern void (*ds4_yield)(void);
 extern void (*ds4_idle_soon)(void);
 extern bool (*ds4_spare)(void);
 extern bool ds4_keys;
@@ -85,14 +88,13 @@ static void give_way(void) {
 
 static void begin(void) {
     task *t = tasks + now_runs;
-    t->result = t->run(t->arg);
+    t->run(t->arg);
     t->state = ENDED;
     for (int i = 0; i < highest; i++) if (tasks[i].state == WAITING && tasks[i].waits_on == now_runs + 1) { tasks[i].waits_on = 0; tasks[i].state = READY; }
     give_way();
 }
 
-int one_create(one_task *id, const void *attr, void *(*run)(void *), void *arg) {
-    (void)attr;
+int one_create(one_task *id, void *(*run)(void *), void *arg) {
     int i = 1;
     while (i < TASKS && !(tasks[i].state == FREE || (tasks[i].state == ENDED && tasks[i].detached))) i++;
     if (i == TASKS) return EAGAIN;
@@ -113,16 +115,18 @@ int one_create(one_task *id, const void *attr, void *(*run)(void *), void *arg) 
     if (gpu_pipe[0] < 0 && !pipe(gpu_pipe)) {
         for (int k = 0; k < 2; k++) { fcntl(gpu_pipe[k], F_SETFL, O_NONBLOCK); fcntl(gpu_pipe[k], F_SETFD, FD_CLOEXEC); }
         ds4_idle_fd = gpu_pipe[1];
-        ds4_idle = one_turn;
+        ds4_me = one_self;
+        ds4_sleep = one_wait_here;
+        ds4_wake = one_wake_him;
         ds4_idle_soon = one_soon;
+        ds4_yield = one_yield;
     }
     return 0;
 }
 
-int one_join(one_task i, void **result) {
+int one_join(one_task i) {
     if (i <= 0 || i >= highest || tasks[i].state == FREE) return ESRCH;
     while (tasks[i].state != ENDED) { tasks[now_runs].waits_on = i + 1; tasks[now_runs].state = WAITING; give_way(); }
-    if (result) *result = tasks[i].result;
     tasks[i].state = FREE;
     return 0;
 }
@@ -130,33 +134,30 @@ int one_join(one_task i, void **result) {
 int one_detach(one_task i) { if (i <= 0 || i >= highest) return ESRCH; tasks[i].detached = 1; return 0; }
 one_task one_self(void) { return now_runs; }
 
-int one_lock(one_mutex *m) {
+void one_enter(one_door *d) {
     const int me = now_runs + 1;
-    if (m->owner && m->owner != me) {
-        int *last = &m->first;
+    if (d->inside && d->inside != me) {
+        int *last = &d->first;
         while (*last) last = &tasks[*last - 1].next;
         *last = me;
         tasks[now_runs].next = 0;
-        while (m->owner != me) { tasks[now_runs].state = WAITING; give_way(); }
+        while (d->inside != me) { tasks[now_runs].state = WAITING; give_way(); }
     }
-    m->owner = me;
-    m->depth++;
-    return 0;
+    d->inside = me;
+    d->depth++;
 }
-static void hand_over(one_mutex *m) {
-    m->depth = 0;
-    m->owner = m->first;
-    if (!m->first) return;
-    task *t = tasks + m->first - 1;
-    m->first = t->next;
+void one_leave(one_door *d) {
+    if (--d->depth) return;
+    d->inside = d->first;
+    if (!d->first) return;
+    task *t = tasks + d->first - 1;
+    d->first = t->next;
     t->next = 0;
     t->state = READY;
 }
-int one_unlock(one_mutex *m) { if (m->depth > 0 && !--m->depth) hand_over(m); return 0; }
 
-static int wait_for(one_cond *c, one_mutex *m, uint64_t until) {
+static int wait_for(one_event *c, uint64_t until) {
     task *t = tasks + now_runs;
-    const int depth = m->depth;
     int *last = &c->first;
     while (*last) last = &tasks[*last - 1].next;
     *last = now_runs + 1;
@@ -164,23 +165,20 @@ static int wait_for(one_cond *c, one_mutex *m, uint64_t until) {
     t->woken = 0;
     t->until = until;
     t->state = WAITING;
-    hand_over(m);
     give_way();
     t->until = 0;
     if (!t->woken) for (int *p = &c->first; *p; p = &tasks[*p - 1].next) if (*p == now_runs + 1) { *p = t->next; break; }
     t->next = 0;
-    one_lock(m);
-    m->depth = depth;
     return t->woken ? 0 : ETIMEDOUT;
 }
-int one_wait(one_cond *c, one_mutex *m) { return wait_for(c, m, 0); }
-int one_wait_until(one_cond *c, one_mutex *m, const struct timespec *when) {
+int one_wait(one_event *c) { return wait_for(c, 0); }
+int one_wait_until(one_event *c, const struct timespec *when) {
     struct timespec n;
     clock_gettime(CLOCK_REALTIME, &n);
     const int64_t left = (int64_t)(when->tv_sec - n.tv_sec) * 1000000000 + when->tv_nsec - n.tv_nsec;
-    return wait_for(c, m, clock_ns() + (left > 0 ? (uint64_t)left : 1));
+    return wait_for(c, clock_ns() + (left > 0 ? (uint64_t)left : 1));
 }
-int one_wake(one_cond *c, int all) {
+int one_wake(one_event *c, int all) {
     while (c->first) {
         task *t = tasks + c->first - 1;
         c->first = t->next;
@@ -192,8 +190,11 @@ int one_wake(one_cond *c, int all) {
     return 0;
 }
 
-void one_turn(void) {
-    look(20);
+void one_wait_here(void) { tasks[now_runs].state = WAITING; give_way(); }
+void one_wake_him(int i) { if (tasks[i].state == WAITING) tasks[i].state = READY; }
+
+void one_yield(void) {
+    look(0);
     for (int k = 1; k < highest; k++) {
         const int i = (now_runs + k) % highest;
         if (tasks[i].state == READY) { go(i); return; }

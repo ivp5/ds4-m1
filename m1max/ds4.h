@@ -582,9 +582,11 @@ typedef struct {
     int first, most, eos, top_k;
     float temperature, top_p, min_p;
     uint64_t *rng;
-    int *out, cap, got;
+    int *out, cap, got, task;
 } ds4_round;
 int ds4_sessions_eval_rounds(ds4_round *rounds, int count, char *err, size_t errlen);
+
+void ds4_read_pieces(int tokens);
 
 /* Advance independent sessions by one token each. Batch size one is exactly
  * ds4_session_eval(). Backends without native batching use a correctness-first
