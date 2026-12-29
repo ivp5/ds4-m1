@@ -675,6 +675,7 @@ int main(int argc, char **argv) {
         for (int i = 1; i < argc;) {
             const char *f = argv[i++]; bool any = false;
             if (!stat(f, &st) && S_ISDIR(st.st_mode)) { fflush(stdout); execl("/bin/ls", "ls", "-lap", f, (char *)0); }
+            { static const char *const SEEN[] = {".png", ".jpg", ".jpeg", NULL}; bool eye = false; for (int k = 0; SEEN[k]; k++) eye = eye || !strcasecmp(tail_of(f), SEEN[k]); if (eye && ours && getenv("HANDS_SEES") && !access(f, R_OK)) { printf("%s: the picture itself stands behind this output\n", f); continue; } }
             const bool doc = paper(f, true) || !load(&now, f); if (doc && !says(f)) die("%s: %s", f, !strncmp(f, "http", 4) ? "not reached, or no text in it (a page that a program builds in the browser)" : access(f, F_OK) ? "there is no such file" : "it is no text");
             if (doc) {
                 const bool part = i < argc && numbers(argv[i], &a, &b); if (part) i++; else a = b = 1; if (a > now.lines) die("%s has only %d lines", f, now.lines); if (b > now.lines) b = now.lines; const bool piped = !ours && getenv("HANDS_OUT"); while (!part && b < now.lines && (piped || now.at[b + 2] < WHOLE_BYTES / 2)) b++;

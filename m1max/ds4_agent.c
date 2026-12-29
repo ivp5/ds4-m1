@@ -10444,6 +10444,16 @@ static agent_tool_observation agent_execute_tool_observation(
             chatlog_tool(&w->chatlog, &calls->v[i], res);
             agent_tool_observation_puts(&obs, res);
             free(res);
+            static const char seen[] = ": the picture itself stands behind this output\n";
+            int pictures = 0;
+            for (const char *at = batch_got, *p; (p = strstr(at, seen)) && pictures < 6; at = p + sizeof seen - 1, pictures++) {
+                const char *from = p;
+                while (from > batch_got && from[-1] != '\n') from--;
+                agent_tool_call look = {.name = xstrdup("view_image")};
+                agent_tool_call_add_arg(&look, "path", from, (size_t)(p - from), true, NULL);
+                agent_tool_view_image(w, &look, &obs);
+                agent_tool_call_free(&look);
+            }
             continue;
         }
         char hdr[128];

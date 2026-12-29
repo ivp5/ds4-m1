@@ -22,7 +22,7 @@ static const char batch_text[] =
     "Keep what works: do not change what other code relies on unless he asks for it. A file he has stays as it is when another one of the same name comes in, out of an archive, by a copy or from a program: the new one gets another name, and you tell him. In a file that exists keep to its style. New code is as short as the task allows, without comments that repeat it.\n\n"
     "## Tool\nYou have one tool, bash. It runs a script in the project's directory. Words without a call end your turn: he reads them as your answer. A call looks like this:\n" OPEN_ "read src/app.py main" SHUT_ "\n"
     "Besides the usual shell the script knows these commands:\n"
-    "read FILE                      the file with its line numbers; of a large one what it defines; of a Word, PDF or Excel file, a web address or a picture what is written there\n"
+    "read FILE                      the file with its line numbers; of a large one what it defines; of a Word, PDF or Excel file or a web address what is written there; a picture you see yourself\n"
     "read FILE NAME                 one function, method or class of it, such as Message.get_all\n"
     "read FILE 120-180              these lines\n"
     "search TEXT [PATH]             where a text or a regular expression stands, with the function around it\n"
@@ -192,7 +192,7 @@ static char *batch_step(agent_worker *w, const char *cmd) {
     snprintf(batch_script, sizeof batch_script, "%s", cmd ? cmd : ""); batch_run_n++; unlink(batch_said_file); batch_log_at = batch_size(batch_log_file); const bool has_tried = tried();
     int many = 0; for (const char *p = strstr(batch_script, "read "); p; p = strstr(p + 1, "read ")) many += p == batch_script || strchr(" \n;&(", p[-1]) != NULL;
     const bool texts = strcasestr(batch_script, ".md") || strcasestr(batch_script, ".txt") || strcasestr(batch_script, ".rst"); const int room = many == 1 ? 24500 : many ? (texts ? 16000 : 11000) : BATCH_HEAD + BATCH_TAIL; static char r_[16]; snprintf(r_, sizeof r_, "%d", room);
-    setenv("HANDS_ROOM", r_, 1); if (has_tried) setenv("HANDS_TRIED", "1", 1); else unsetenv("HANDS_TRIED");
+    setenv("HANDS_ROOM", r_, 1); if (has_tried) setenv("HANDS_TRIED", "1", 1); else unsetenv("HANDS_TRIED"); if (ds4_engine_has_vision(w->engine)) setenv("HANDS_SEES", "1", 1); else unsetenv("HANDS_SEES");
     snprintf(batch_all, sizeof batch_all, "%s%s", batch_prelude, batch_script); char *q[] = {"/bin/bash", "-c", batch_all, NULL}; const double t0 = now_sec(); const int code = batch_exec(w, q, true);
     static char seen[1 << 18]; int z = snprintf(seen, sizeof seen, "bash status=done\nexit_status=%d\n<output>\n", code); const int bare = z; int lines = 0, n = 0; bool ours = false;
     for (int i = 0; i < batch_got_n; i++) { const char c = batch_got[i]; if (c == 1 || c == 2) { ours = c == 1; continue; } batch_got[n++] = c; if (!ours && lines < 100 && z < (int)sizeof seen - 32) { seen[z++] = c; lines += c == '\n'; } } batch_got_n = n; batch_got[n] = 0;
