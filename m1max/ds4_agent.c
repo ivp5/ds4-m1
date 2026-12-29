@@ -7190,6 +7190,7 @@ static bool agent_worker_switch_session(agent_worker *w, const char *prefix,
         free(w->legacy_session_path_to_delete);
         w->legacy_session_path_to_delete = meta.legacy_identity ? xstrdup(path) : NULL;
         w->datetime_context_injected = true;
+        if (batch_on) batch_forget();
         pthread_mutex_lock(&w->mu);
         w->hints = (agent_hints){.applied = AGENT_HINTS_UNKNOWN};
         w->user_activity = true;
@@ -11164,6 +11165,7 @@ static bool agent_worker_compact_transcript(agent_worker *w, const char *reason,
     w->images = kept;
     ds4_tokens_free(&w->transcript);
     w->transcript = compacted;
+    if (batch_on) batch_forget();
     pthread_mutex_lock(&w->mu);
     agent_hints_compacted(&w->hints);
     pthread_mutex_unlock(&w->mu);

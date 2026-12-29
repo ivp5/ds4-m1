@@ -19,17 +19,17 @@ The speeds come from real requests to the agent, four for this engine and eight 
 
 ## Since 29 December 2026
 
-| Eight requests drawn by lot, on real projects and small ones, ended at 240 s | solved | seconds in all | tokens written | for each one solved |
+| Thirteen requests drawn by lot, on real projects and small ones, ended at 240 s | solved | seconds in all | tokens written | for each one solved |
 | --- | --- | --- | --- | --- |
-| the version of the evening before | 7 of 8 | 1,107 | 33,095 | 158 s |
-| this version | 7 of 8 | 906, x.73 for a request [.55, .94] | 27,370 | 129 s |
-| this version with **`--batch on`** | 8 of 8 | 224, x.21 for a request [.15, .28] | 4,545 | 28 s |
+| the version of the evening before | 10 of 13 | 1,966 | 58,348 | 197 s |
+| this version | 10 of 13 | 1,585, x.76 for a request [.63, .90] | 45,529 | 159 s |
+| this version with **`--batch on`** | 12 of 13 | 713, x.29 for a request [.20, .42] | 16,188 | 59 s |
 
-- **It reads what stands there.** While it read, the engine had left out experts whose effect was small in the mean, and now and then the model then took clean output of a command for garbled and read it again: 3 of 38 replies behind long outputs, 0 of 22 now. In layers 0 to 19 it uses every expert that is in memory now and fetches four times as many of the missing ones. That costs a fifth of the reading speed and saves whole steps.
-- **`--batch on`,** off from the start: the model writes one script a step in the place of single calls. In it, it reads, searches, edits, tests and ends its work. It sees the project before your first request, and reads it while you type. Your screen, the commands and the options stay antirez's; a script looks like a call of his `bash`. An edit names the old lines word for word, and they must stand in the file exactly once, which is his rule. In the directory of a project: `~/ds4-m1/m1max/ds4-agent --batch on`.
+- **It reads what stands there.** While it read, the engine had left out experts whose effect was small in the mean, and now and then the model then took clean output of a command for garbled and read it again: 7 of 74 replies behind long outputs, 1 of 56 now. In layers 0 to 19 it uses every expert that is in memory now and fetches four times as many of the missing ones. That costs a fifth of the reading speed and saves whole steps.
+- **`--batch on`,** off from the start: the model writes one script a step in the place of single calls. In it, it reads, searches, edits, tests and ends its work. It sees the project before your first request, and reads it while you type. Your screen, the commands and the options stay antirez's; a script looks like a call of his `bash`. An edit is a SEARCH and REPLACE block: the old lines word for word, and they must stand in the file exactly once, which is his rule. In the directory of a project: `~/ds4-m1/m1max/ds4-agent --batch on`.
 - **A better draft model** (300 MB to fetch).
 
-Eight requests say who is quicker, not who solves more.
+Thirteen requests say who is quicker, not who solves more. In one of them this version without `--batch` wrote an amount of the request, 61,30, as 61,40 into the list and said it was done; the cause is being looked for. Check numbers it has copied for you.
 
 ## Start
 

@@ -26,7 +26,7 @@ static const char batch_text[] =
     "read FILE NAME                 one function, method or class of it, such as Message.get_all\n"
     "read FILE 120-180              these lines\n"
     "search TEXT [PATH]             where a text or a regular expression stands, with the function around it\n"
-    "edit FILE <<'EOF'              the old lines word for word, a line =======, the new lines, EOF. The old lines stand in the file exactly once; nothing behind ======= takes them out\n"
+    "edit FILE <<'EOF'              one or more blocks: <<<<<<< SEARCH, the old lines word for word, =======, the new lines, >>>>>>> REPLACE; then EOF. The old lines of a block stand in the file exactly once\n"
     "edit FILE Cart.add <<'EOF'     a whole function, method or class by its name gets the lines up to EOF in its place\n"
     "insert FILE 12 <<'EOF'         put the lines up to EOF behind line 12; 0 is the top of the file, end its end, a name the place behind that function\n"
     "replace OLD NEW FILE...        every whole word OLD becomes NEW in these files or directories; FILE:12,15-18 only in these lines\n"
@@ -37,7 +37,7 @@ static const char batch_text[] =
     "Give an edit as few old lines as make the place certain, with their indentation and without the numbers that read puts in front of them. The numbers insert takes are those you have read: what a script has put in or taken out before does not move them. What stands in the context is not read again; any other place is read before it is edited.\n"
     "Put into one script whatever needs no result first: several reads, or all edits of a change with finish behind them. finish counts only when no command in front of it has failed and every changed file still parses with all its names bound; else you see what was printed and go on. When nothing has tried the change, you see first what stands in the files now, and the sentence of finish comes behind that. So a change that is plain to see is one script: its edits and finish. Where the project has tests for it, they run between the edits and finish, all in one script: when they fail, finish does not count and you see why. The first script of a repair already holds its edits, with the tests behind them: the files stand before you. Where something is not plain to see, try it with one short run and finish behind what you have seen; a check you need a second time is a file outside the project, not written again. The sentence of finish says what is different now, answers everything else he asked and names what remains open.\n"
     "While you reason, say in words what has to change: new code is written once, in the command that changes the file, and an answer is written once, behind the reasoning and not in it. What a test will show is not worked out by hand: the script runs it. The same holds for reckoning: a sum, a share, an amount scaled up or the days between two dates that go into his files or into your answer are computed by a command over the data that stand there. Where you are not sure how something behaves, run a short script instead of recalling it. As soon as what you have seen settles the matter, answer or finish: nothing is looked up twice, and nothing is checked that no longer decides anything.\n"
-    "For example:\n" OPEN_ "edit src/report.py <<'EOF'\n    total = sum(r.hours for r in rows)\n=======\n    total = sum(r.hours for r in rows if r.billable)\nEOF\ninsert src/report.py 57 <<'EOF'\n    lines.append(f\"billable: {total}\")\nEOF\npython3 -m pytest -q tests/test_report.py\nfinish \"The report counts billable hours only and names them in its last line.\"" SHUT_ "\n";
+    "For example:\n" OPEN_ "edit src/report.py <<'EOF'\n<<<<<<< SEARCH\n    total = sum(r.hours for r in rows)\n=======\n    total = sum(r.hours for r in rows if r.billable)\n>>>>>>> REPLACE\nEOF\ninsert src/report.py 57 <<'EOF'\n    lines.append(f\"billable: {total}\")\nEOF\npython3 -m pytest -q tests/test_report.py\nfinish \"The report counts billable hours only and names them in its last line.\"" SHUT_ "\n";
 static const char batch_prelude[] =
     "FAILED=; trap 'R=$?; case $R:$BASH_COMMAND in 141:*|1:grep*|1:rg*|1:diff*|1:cmp*|1:test*|1:\\[*|1:search*) ;; *) FAILED=${FAILED:-$BASH_COMMAND};; esac' ERR; set -o pipefail\n"
     "read() { if [[ $1 != -* ]] && { [ -e \"$1\" ] || [[ $1 == */* || $1 == *.* ]]; }; then \"$HANDS_BIN/read\" \"$@\"; else builtin read \"$@\"; fi; }\n"
@@ -172,8 +172,11 @@ static bool batch_start(bool trash) {
 }
 
 static void batch_tell(agent_worker *w, const char *role, const char *text) { ds4_chat_append_message(w->engine, &w->transcript, role, text); }
+static void batch_forget(void) {
+    static char p[PATH_MAX * 2]; snprintf(p, sizeof p, "%s/v", batch_dir); DIR *v = opendir(p); for (struct dirent *e; v && (e = readdir(v));) if (e->d_name[0] != '.') { snprintf(p, sizeof p, "%s/v/%s", batch_dir, e->d_name); unlink(p); } if (v) closedir(v);
+}
 static void batch_project(agent_worker *w) {
-    static char s[BATCH_ROOM + 4096], d[PATH_MAX], p[PATH_MAX * 2]; snprintf(p, sizeof p, "%s/v", batch_dir); DIR *v = opendir(p); for (struct dirent *e; v && (e = readdir(v));) if (e->d_name[0] != '.') { snprintf(p, sizeof p, "%s/v/%s", batch_dir, e->d_name); unlink(p); } if (v) closedir(v);
+    static char s[BATCH_ROOM + 4096], d[PATH_MAX], p[PATH_MAX * 2]; batch_forget();
     char *q[] = {"view", NULL}; static char view_[PATH_MAX + 8]; snprintf(view_, sizeof view_, "%s/view", batch_bin); q[0] = view_; batch_small = false; if (!batch_ask(q)) return;
     batch_small = strstr(batch_got, "now, whole:") != NULL; if (!getcwd(d, sizeof d)) d[0] = 0; int k = snprintf(s, sizeof s, "%sYour scripts start in %s: no cd is needed. Installed on this Mac:", batch_got, d);
     for (int i = 0; BATCH_PROGRAMS[i]; i++) for (const char *z = getenv("PATH"); z; z = strchr(z, ':') ? strchr(z, ':') + 1 : NULL) { snprintf(p, sizeof p, "%.*s/%s", (int)strcspn(z, ":"), z, BATCH_PROGRAMS[i]); if (!access(p, X_OK)) { k += snprintf(s + k, sizeof s - (size_t)k, " %s", BATCH_PROGRAMS[i]); break; } }

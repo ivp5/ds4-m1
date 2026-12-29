@@ -199,7 +199,7 @@ static void had(const char *f) {
 }
 static bool had_it(int a, int b) { if (!nhad_) return false; for (int l = a; l <= b; l++) { bool in_ = blank(&now, l); for (int i = 0; i < nhad_ && !in_; i++) in_ = l >= had_[i].a && l <= had_[i].b; if (!in_) return false; } return true; }
 static void show_room(const char *f, int a, int b) {
-    const bool all_ = ours && !wordy && a == 1 && b == now.lines; nhad_ = 0; if (all_) had(f); if (all_ && had_it(1, b)) { printf("%s: all of its %d lines stand above as they are now\n", f, b); return; }
+    const bool all_ = ours && !wordy && a == 1 && b == now.lines; nhad_ = 0; if (ours) had(f); if (nhad_ && had_it(a, b)) { if (a == 1 && b == now.lines) printf("%s: all of its %d lines stand above as they are now\n", f, b); else printf("%s: lines %d-%d stand above as they are now\n", f, a, b); return; } if (!all_) nhad_ = 0;
     asked_for(); const bool by_ = nasks_ > 1 && 10L * (b - a + 1) < 9L * now.lines;     struct stat s; const char *room = getenv("HANDS_ROOM"); fflush(stdout); long left = ours && room && !fstat(1, &s) ? atol(room) - (long)s.st_size - 300 : (long)BIG; const long most_ = left < BIG ? by_ ? (atol(room) - 300) * 3 / 5 : level(atol(room) - 300) : (long)BIG; if (by_ && left < 240) { printf("(%s, lines %d-%d: no room left)\n", f, a, b); shared_(); return; } if (left > most_ && !(!by_ && a == 1 && b == now.lines && now.n + now.n / 8 <= whole_to && left > now.n + 10L * now.lines)) left = most_; if (!wordy && left > CODE_ROOM && left < BIG && a == 1 && b == now.lines) left = CODE_ROOM; const long mine_ = left; int z = a, k = 0; bool code = false;
     for (; z <= b; z++) { const int n = width(&now, z), most = wordy ? 10 * WIDE : widest; left -= (n > most ? most + 24 : n) + 8; if (left < 0) break; }
     if (z <= b && mine_ < BIG && 10L * (b - a + 1) >= 9L * now.lines && parts_first(f, a, b, mine_)) return;
@@ -683,12 +683,14 @@ int main(int argc, char **argv) {
             }
             while (i < argc && (numbers(argv[i], &a, &b) || access(argv[i], F_OK))) {
                 any = true;
-                if (numbers(argv[i], &a, &b)) { if (a > now.lines) die("%s has only %d lines", f, now.lines); if (b > now.lines) b = now.lines; }
+                if (numbers(argv[i], &a, &b)) { if (a == b && i + 1 < argc && !argv[i][strspn(argv[i], "0123456789")] && *argv[i + 1] && !argv[i + 1][strspn(argv[i + 1], "0123456789")] && atoi(argv[i + 1]) > a) b = atoi(argv[++i]);
+                    if (a > now.lines) die("%s has only %d lines", f, now.lines); if (b > now.lines) b = now.lines; }
                 else if (wordy ? section(argv[i]) : span(&now, argv[i])) { a = first; b = last; }
                 else { printf(wordy ? "%s has no heading with %s. " : "%s defines no %s. What it defines:\n", f, argv[i]); any = false; i++; goto outline; }
                 show_room(f, a, b); i++;
             }
             if (any) { counted(f, true); seen(&now, f); continue; }
+            nhad_ = 0; if (ours && prose(f, &now)) had(f); if (nhad_ && had_it(1, now.lines)) { printf("%s: all of its %d lines stand above as they are now\n", f, now.lines); continue; }
             if (as_is(f, &now)) { if (now.lines && nprinted < 8192) printed[nprinted][0] = 1, printed[nprinted++][1] = now.lines; seen(&now, f); continue; }
             if (now.lines <= WHOLE_LINES && now.n <= WHOLE_BYTES) { show_room(f, 1, now.lines); seen(&now, f); continue; }
             if (wordy) contents(f); else if (ours && getenv("HANDS_ROOM") && level(atol(getenv("HANDS_ROOM")) - 300) < 2500) show_room(f, 1, now.lines); else outline(f, true); seen(&now, f); continue;
@@ -780,32 +782,44 @@ int main(int argc, char **argv) {
         memcpy(out, body.b, (size_t)body.n); outn = body.n; versions(f, 0); if (!nruns && now.n) keep(&now, f, run - 1); record(f, now.b, now.n, body.b, body.n, 1); put(f); load(&two, f); seen(&two, f); printf("%s: %d lines written\n", f, two.lines); return 0;
     }
     if (!strcmp(me, "edit") || !strcmp(me, "insert")) {
-        const bool bare_ = argc < 3, put_in = me[0] == 'i' && !bare_; if (argc < 2) die("%s: nothing was changed. It takes the file and the lines: edit FILE 12-14 <<'EOF', insert FILE 12 <<'EOF'", me); const char *f = argv[1], *w = bare_ ? "" : argv[2];
+        const bool bare_ = argc < 3, put_in = me[0] == 'i' && !bare_; if (argc < 2) die("%s: nothing was changed. It takes the file and the text: edit FILE <<'EOF' with the old lines, a line =======, the new lines; insert FILE 12 <<'EOF'", me); const char *f = argv[1], *w = bare_ ? "" : argv[2];
         if (!load(&now, f)) die("%s: %s", f, access(f, F_OK) ? "there is no such file; write FILE makes one" : "it is no text, or larger than 134 MB: take a program for it"); load(&body, NULL); if (argc > 3 && numbers(w, &a, &b) && isdigit((unsigned char)argv[3][0])) b = atoi(argv[3]);
         if (bare_ && me[0] == 'e' && body.n) {
-            char *m = strncmp(body.b, "=======\n", 8) ? strstr(body.b, "\n=======\n") : NULL; const char *neu = m ? m + 9 : NULL; int on = m ? (int)(m + 1 - body.b) : 0, many = 0, at_ = -1; const int nn = m ? body.n - (int)(neu - body.b) : 0; if (!m && (m = strstr(body.b, "\n=======")) && !m[8]) { on = (int)(m + 1 - body.b); neu = m + 8; } else if (!m) m = NULL;
-            if (m) {
-                for (int cut_ = 0; cut_ < 2 && !many; cut_++, on--) for (const char *p = now.b; on > 0 && (p = memmem(p, (size_t)(now.b + now.n - p), body.b, (size_t)on)); p++) { if (cut_ && p + on != now.b + now.n) continue; many++; at_ = (int)(p - now.b); if (many > 1) break; } if (many) on++;
-                if (!many) { printf("Nothing is changed in %s: the old lines do not stand there like this. This is the file:\n", f); show_room(f, 1, now.lines); seen(&now, f); fflush(stdout); die("give the old lines word for word as they stand"); }
-                if (many > 1) die("%s: the old lines stand there more than once; nothing was changed. Give a line more around them", f);
-                int l1 = 1, l2; while (l1 < now.lines && now.at[l1 + 1] <= at_) l1++; l2 = l1; while (l2 < now.lines && now.at[l2 + 1] < at_ + on) l2++;
-                outn = 0; memcpy(out, now.b + now.at[l1], (size_t)(at_ - now.at[l1])); outn = at_ - now.at[l1]; memcpy(out + outn, neu, (size_t)nn); outn += nn; memcpy(out + outn, now.b + at_ + on, (size_t)(now.at[l2 + 1] - at_ - on)); outn += now.at[l2 + 1] - at_ - on;
-                if (outn == now.at[l2 + 1] - now.at[l1] && !memcmp(out, now.b + now.at[l1], (size_t)outn)) { printf("%s: lines %d-%d stand like this already, nothing has changed\n", f, l1, l2); return 0; }
-                memcpy(body.b, out, (size_t)outn); body.b[outn] = 0; body.n = outn; index_(&body); snprintf(line, sizeof line, l1 == l2 ? "line %d replaced" : "lines %d-%d replaced", l1, l2); splice(f, l1, l2, body.b, body.n, line); return 0; } }
+            const bool marked = !strncmp(body.b, "<<<<<<<", 7) || strstr(body.b, "\n<<<<<<<"); int block = 0; const char *at_ = body.b;
+            while (at_) {
+                const char *o, *m, *nw, *z; if (marked) { at_ = strncmp(at_, "<<<<<<<", 7) ? strstr(at_, "\n<<<<<<<") : at_; if (!at_) break; o = strchr(at_ + (*at_ == '\n'), '\n'); if (!o) break; o++; } else o = at_;
+                m = !strncmp(o, "=======\n", 8) ? o : strstr(o, "\n======="); while (m && m != o && m[8] && m[8] != '\n') m = strstr(m + 1, "\n=======");
+                if (!m) { if (marked || memmem(now.b, (size_t)now.n, body.b, (size_t)(body.n > 1 ? body.n - 1 : body.n))) die("%s: these lines stand in the file already, and nothing follows them: behind the old lines a line ======= and the new lines are missing. Nothing was changed", f); break; }
+                if (m == o) die("%s: there are no old lines in front of =======. Nothing was changed; insert puts new lines behind a line by its number", f); nw = m[8] ? m + 9 : m + 8; z = marked ? (!strncmp(nw, ">>>>>>>", 7) ? nw : strstr(nw, "\n>>>>>>>")) : NULL; int on = (int)(m + 1 - o), nn = (int)((z ? z + (*z == '\n') : body.b + body.n) - nw); block++;
+                int many_ = 0, p_ = -1; for (int cut_ = 0; cut_ < 2 && !many_; cut_++, on--) for (const char *p = now.b; on > 0 && (p = memmem(p, (size_t)(now.b + now.n - p), o, (size_t)on)); p++) { if (cut_ && p + on != now.b + now.n) continue; many_++; p_ = (int)(p - now.b); if (many_ > 1) break; } if (many_) on++;
+                if (many_) { while (p_ + on > now.n) on--; }
+                if (!many_) { printf("%s: the old lines%s do not stand there like this%s. This is the file:\n", f, block > 1 ? " of this block" : "", block > 1 ? "; the blocks before it are in it" : ", nothing is changed"); show(&now, 1, now.lines < 400 ? now.lines : 400); seen(&now, f); fflush(stdout); die("give the old lines word for word as they stand"); }
+                if (many_ > 1) {
+                    printf("%s: the old lines%s stand there more than once%s:\n", f, block > 1 ? " of this block" : "", block > 1 ? "; the blocks before it are in the file" : "; nothing was changed"); int l_ = 1, told_ = 0;
+                    for (const char *p = now.b; told_ < 4 && (p = memmem(p, (size_t)(now.b + now.n - p), o, (size_t)on)); p++, told_++) { while (l_ < now.lines && now.at[l_ + 1] <= (int)(p - now.b)) l_++; if (told_) puts("..."); show(&now, l_ > 3 ? l_ - 3 : 1, l_ + 1 < now.lines ? l_ + 1 : now.lines); }
+                    fflush(stdout); die("give a line more around them, so that only one place is meant");
+                }
+                int l1 = 1, l2; while (l1 < now.lines && now.at[l1 + 1] <= p_) l1++; l2 = l1; while (l2 < now.lines && now.at[l2 + 1] < p_ + on) l2++;
+                outn = 0; memcpy(out, now.b + now.at[l1], (size_t)(p_ - now.at[l1])); outn = p_ - now.at[l1]; memcpy(out + outn, nw, (size_t)nn); outn += nn; memcpy(out + outn, now.b + p_ + on, (size_t)(now.at[l2 + 1] - p_ - on)); outn += now.at[l2 + 1] - p_ - on;
+                if (outn == now.at[l2 + 1] - now.at[l1] && !memcmp(out, now.b + now.at[l1], (size_t)outn)) printf("%s: lines %d-%d stand like this already, nothing has changed\n", f, l1, l2);
+                else { static char text_[1 << 20]; const int k_ = outn; if (k_ >= (int)sizeof text_) die("%s: more than a megabyte in one edit", f); memcpy(text_, out, (size_t)k_); text_[k_] = 0; snprintf(line, sizeof line, l1 == l2 ? "line %d replaced" : "lines %d-%d replaced", l1, l2); splice(f, l1, l2, text_, k_, line); if (!load(&now, f)) die("%s: not to be read any more", f); }
+                at_ = z; if (!marked) at_ = NULL;
+            }
+            if (block) return 0; }
         if (put_in && !body.n) die("insert: there is no text to put in; nothing was changed");
         if (put_in) {
             int l = 1, e = body.lines, sum = 0; while (l < e && blank(&body, l)) l++; while (e > l && blank(&body, e)) e--; for (int i = l; i <= e; i++) sum += letters(&body, i);
             if (e - l >= 3 && sum >= 80) for (int i = 1; i + e - l <= now.lines; i++) if (same(&body, l, &now, i)) { int k = 1; while (k <= e - l && same(&body, l + k, &now, i + k)) k++; if (k > e - l) { printf("%s: these %d lines stand there already, at %d-%d: not put in a second time\n", f, e - l + 1, i, i + e - l); return 0; } } }
         if (bare_) {
             bool ok = body.n && placed(); for (int i = first; ok && *me == 'i' && i <= last; i++) { bool in_ = blank(&now, i); for (int k = 1; k <= body.lines && !in_; k++) in_ = same(&body, k, &now, i); ok = in_; }
-            if (!ok) { printf("Nothing is changed yet in %s: which lines does the text take the place of? These are its lines:\n", f); show_room(f, 1, now.lines); seen(&now, f); counted(f, true); fflush(stdout); die("give it again with their numbers: edit %s 12-14 <<'EOF' for the lines it replaces, insert %s 12 <<'EOF' for new lines behind line 12", f, f); }
+            if (!ok) { printf("Nothing is changed yet in %s: which lines does the text take the place of? These are its lines:\n", f); show_room(f, 1, now.lines); seen(&now, f); counted(f, true); fflush(stdout); die("give it again so: edit %s <<'EOF', <<<<<<< SEARCH, the old lines word for word, =======, the new lines, >>>>>>> REPLACE, EOF; or insert %s 12 <<'EOF' for new lines behind line 12", f, f); }
             printf(first == last ? "%s: no lines were named; the text belongs to line %d\n" : "%s: no lines were named; the text belongs to lines %d-%d\n", f, first, last); }
         bool named = false; if (bare_) { a = first; b = last; } else if (put_in && !strcmp(w, "end")) { first = now.lines + 1; last = now.lines; named = true; } else if (put_in && !strcmp(w, "0")) { first = 1; last = 0; }
         else if (a || numbers(w, &a, &b)) { if (a < 1) die("lines are counted from 1");
             if (state && !put_in && body.n && retry_edit(f, a, b)) { printf("%s: that edit is already in the file, nothing has changed\n", f); return 0; }
-            if (prose(f, &now) && !(a == 1 && (b == 1 || b >= now.lines)) && !(put_in && a >= now.lines) && !counted(f, false) && !(!put_in && body.lines && b <= now.lines && ((meets(a, 1) && meets(b, body.lines)) || keeps(a, b)))) { printf("Nothing is changed yet: %s had been shown without its line numbers. These are they:\n", f); show(&now, 1, now.lines); seen(&now, f); counted(f, true); fflush(stdout); die("give the edit again, with these numbers"); } meant(f, a, b, !put_in && body.n > 0); if (put_in) { first = last + 1; last = first - 1; } }
+            if (prose(f, &now) && !(a == 1 && (b == 1 || b >= now.lines)) && !(put_in && a >= now.lines) && !counted(f, false) && !(!put_in && body.lines && b <= now.lines && ((meets(a, 1) && meets(b, body.lines)) || keeps(a, b)))) { printf("Nothing is changed yet: %s had been shown without its line numbers. These are they:\n", f); show(&now, 1, now.lines); seen(&now, f); counted(f, true); fflush(stdout); die("give the edit again so: edit %s <<'EOF', <<<<<<< SEARCH, the old lines word for word, =======, the new lines, >>>>>>> REPLACE, EOF", f); } meant(f, a, b, !put_in && body.n > 0); if (put_in) { first = last + 1; last = first - 1; } }
         else {
-            if (!span(&now, w)) { printf("%s defines no %s; nothing was changed. What it defines:\n", f, w); outline(f, false); fflush(stdout); die("edit: the lines are needed, such as 4-7, or a name of the file"); }
+            if (!span(&now, w)) { printf("%s defines no %s; nothing was changed. What it defines:\n", f, w); outline(f, false); fflush(stdout); die("edit: give the old lines word for word, a line =======, the new lines, or a name the file defines"); }
             named = true; int l = 1; while (l < body.lines && blank(&body, l)) l++; int head = first; while (now.b[now.at[head] + strspn(now.b + now.at[head], " \t")] == '@' && head < last) head++;
             const int by = body.lines ? indent(&now, head) - indent(&body, l) : 0;
             if (by > 0) { outn = 0; for (int i = 1; i <= body.lines; i++) { if (!blank(&body, i)) { memset(out + outn, ' ', (size_t)by); outn += by; } memcpy(out + outn, body.b + body.at[i], (size_t)(body.at[i + 1] - body.at[i])); outn += body.at[i + 1] - body.at[i]; } memcpy(body.b, out, (size_t)outn); body.n = outn; body.b[outn] = 0; }
@@ -963,7 +977,7 @@ if (!hits) die("replace: %s stands as a whole word in none of these files", was)
         long sum = 0; int n = 0; project(NULL, 0, NULL, ""); many(); if (!nfiles) return 0; if (nfiles > 2000) goto large;
         for (int i = 0; i < nfiles; i++) { if (no_text(files[i])) { sizes[i] = -1; continue; } if (sizes[i] > VIEW_BYTES) { sum += sizes[i]; continue; } if (!load(&now, files[i])) { sizes[i] = -1; continue; } sum += now.n + 4L * now.lines; n++; }
         if (sum <= VIEW_BYTES) { int docs = 0, room = VIEW_BYTES / 2, bare_ = 0; if (n) printf("The files of the project as they are now, whole:\n"); else printf("The files of the project:\n");
-            for (int i = 0; i < nfiles; i++) if (sizes[i] >= 0 && load(&now, files[i])) { if (!as_is(files[i], &now)) { printf("%s: lines 1-%d (end of file)\n", files[i], now.lines); show(&now, 1, now.lines); } seen(&now, files[i]); } else if (docs < 4 && paper(files[i], false) && !away(files[i]) && says(files[i]) && ++docs && now.n <= room) { room -= now.n; printf("%s, all of its text%s:\n%.*s\n", files[i], strcasecmp(tail_of(files[i]), ".xlsx") ? "" : " (read FILE | ... hands it to a program)", now.n - (now.b[now.n - 1] == '\n'), now.b); }
+            for (int i = 0; i < nfiles; i++) if (sizes[i] >= 0 && load(&now, files[i])) { if (!as_is(files[i], &now)) { printf("%s: lines 1-%d (end of file)\n", files[i], now.lines); show(&now, 1, now.lines); } else if (now.lines && nprinted < 8192) printed[nprinted][0] = 1, printed[nprinted++][1] = now.lines; seen(&now, files[i]); } else if (docs < 4 && paper(files[i], false) && !away(files[i]) && says(files[i]) && ++docs && now.n <= room) { room -= now.n; printf("%s, all of its text%s:\n%.*s\n", files[i], strcasecmp(tail_of(files[i]), ".xlsx") ? "" : " (read FILE | ... hands it to a program)", now.n - (now.b[now.n - 1] == '\n'), now.b); }
                 else if (!stat(files[i], &st) && ++bare_ <= 60) { char day[16]; strftime(day, sizeof day, "%Y-%m-%d", localtime(&st.st_mtime)); printf("%s (no text, %lld bytes, %s)\n", files[i], (long long)st.st_size, day); }
             if (bare_ > 60) printf("... and %d more that are no text\n", bare_ - 60); return 0; }
     large:;
