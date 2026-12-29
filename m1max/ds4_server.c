@@ -136,6 +136,7 @@ static void buf_reserve(buf *b, size_t add) {
     b->cap = cap;
 }
 
+static void append_as_text(buf *b, const char *s);
 static void buf_append(buf *b, const void *p, size_t n) {
     buf_reserve(b, n);
     memcpy(b->ptr + b->len, p, n);
@@ -2446,7 +2447,7 @@ static void append_tools_prompt_text(buf *b, const char *tool_schemas, bool v41)
         "When thinking mode is enabled, finish reasoning with </think> before any tool calls or final response.\n\n"
         "Otherwise, output directly after </think> with tool calls or final response.\n\n"
         "### Available Tool Schemas\n\n");
-    buf_puts(b, tool_schemas);
+    if (v41) append_as_text(b, tool_schemas); else buf_puts(b, tool_schemas);
     buf_puts(b, "\n\nYou MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls. "
                 "Use the exact parameter names from the schemas.");
     if (v41 && tool_advice_now) buf_puts(b, "\n\nCall a tool when the user wants the operation and the available evidence supplies its required inputs. "
@@ -2621,9 +2622,17 @@ static void append_dsml_attr_escaped(buf *b, const char *s) {
     }
 }
 
+static void append_as_text(buf *b, const char *s) {
+    for (s = s ? s : ""; *s; s++) {
+        if (ds4_text_is_mark(s)) buf_putc(b, DS4_AS_TEXT);
+        buf_putc(b, *s);
+    }
+}
+
 static void append_dsml_parameter_text(buf *b, const char *s, bool v41) {
     const char *end = v41 ? DS41_PARAM_END : "</｜DSML｜parameter>";
     for (s = s ? s : ""; *s;) {
+        if (v41 && ds4_text_is_mark(s)) buf_putc(b, DS4_AS_TEXT);
         if (ds4_tool_text_needs_escape(s, end)) {
             buf_puts(b, *s == '<' ? "&lt;" : "&amp;");
             s++;
@@ -2702,6 +2711,7 @@ static void append_tool_result_text(buf *b, const char *s) {
      * exact sentinel would terminate the result early. */
     const char *end = "</tool_result>";
     for (s = s ? s : ""; *s;) {
+        if (ds4_text_is_mark(s)) buf_putc(b, DS4_AS_TEXT);
         if (ds4_tool_text_needs_escape(s, end)) {
             buf_puts(b, *s == '<' ? "&lt;" : "&amp;");
             s++;
@@ -2714,7 +2724,12 @@ static void append_tool_result_text(buf *b, const char *s) {
 static void append_dsml_json_literal(buf *b, const char *s, bool v41) {
     const char *end = v41 ? DS41_PARAM_END : "</｜DSML｜parameter>";
     const size_t endlen = strlen(end);
+    bool inside = false;
     for (s = s ? s : ""; *s;) {
+        if (v41 && inside && *s == '\\' && s[1]) { buf_putc(b, *s++); buf_putc(b, *s++); continue; }
+        if (*s == '"') inside = !inside;
+        if (v41 && !inside && (*s == ',' || *s == ':') && s[1] != ' ') { buf_putc(b, *s++); buf_putc(b, ' '); continue; }
+        if (v41 && ds4_text_is_mark(s)) buf_putc(b, DS4_AS_TEXT);
         if (!strncmp(s, end, endlen)) {
             buf_puts(b, "\\u003c");
             s++;
@@ -2808,7 +2823,10 @@ static void append_json_object_or_empty(buf *b, const char *json) {
 static void append_dsml_tool_calls_text(buf *b, const tool_calls *calls, bool v41) {
     if (!calls || calls->len == 0) return;
     if (calls->raw_tool_text && calls->raw_tool_text[0]) {
-        buf_puts(b, calls->raw_tool_text);
+        for (const char *s = calls->raw_tool_text; *s; s++) {
+            if (v41 && strncmp(s, "｜DSML｜", strlen("｜DSML｜")) && ds4_text_is_mark(s)) buf_putc(b, DS4_AS_TEXT);
+            buf_putc(b, *s);
+        }
         return;
     }
     buf_puts(b, v41 ? "\n\n" DS41_TOOL_CALLS_START "\n" : "\n\n<｜DSML｜tool_calls>\n");
@@ -3272,7 +3290,7 @@ static char *render_deepseek41_chat_ordered(const chat_msgs *msgs, int start,
             if (i == 0 && initial_system) {
                 if (tool_schemas && tool_schemas[0]) buf_puts(&out, "\n\n");
             } else buf_puts(&out, "<｜System｜>");
-            buf_puts(&out, m->content ? m->content : "");
+            append_as_text(&out, m->content);
             pending = i > 0 || live_tail;
             user_open = false;
         } else if (role_is_user_like(m->role)) {
@@ -3281,18 +3299,18 @@ static char *render_deepseek41_chat_ordered(const chat_msgs *msgs, int start,
                 buf_puts(&out, "<tool_result>");
                 append_tool_result_text(&out, m->content);
                 buf_puts(&out, "</tool_result>");
-            } else buf_puts(&out, m->content ? m->content : "");
+            } else append_as_text(&out, m->content);
             pending = user_open = true;
         } else if (!strcmp(m->role, "assistant")) {
             if (pending) {
                 buf_puts(&out, "<｜Assistant｜>");
                 if (think && (keep_reasoning || i > last_user)) {
                     buf_puts(&out, "<think>");
-                    buf_puts(&out, m->reasoning ? m->reasoning : "");
+                    append_as_text(&out, m->reasoning);
                 }
                 buf_puts(&out, "</think>");
             }
-            buf_puts(&out, m->content ? m->content : "");
+            append_as_text(&out, m->content);
             append_dsml_tool_calls_text(&out, &m->calls, true);
             buf_puts(&out, "<｜end▁of▁sentence｜>");
             pending = user_open = false;
@@ -13086,6 +13104,8 @@ static char *build_qwen_assistant_suffix(const request *r, const char *content,
     return buf_take(&suffix);
 }
 
+static void append_said(buf *b, const char *s, server_model_syntax syntax) { if (syntax == SERVER_MODEL_SYNTAX_DEEPSEEK41) append_as_text(b, s); else buf_puts(b, s ? s : ""); }
+
 static char *build_tool_checkpoint_suffix(const request *r, const char *content,
                                           const char *reasoning, const tool_calls *calls) {
     const server_model_syntax syntax =
@@ -13095,10 +13115,10 @@ static char *build_tool_checkpoint_suffix(const request *r, const char *content,
     }
     buf suffix = {0};
     if (r && ds4_think_mode_enabled(r->think_mode)) {
-        buf_puts(&suffix, reasoning ? reasoning : "");
+        append_said(&suffix, reasoning, syntax);
         buf_puts(&suffix, syntax_think_close(syntax));
     }
-    buf_puts(&suffix, content ? content : "");
+    append_said(&suffix, content, syntax);
     append_tool_calls_text_for_syntax(&suffix, syntax, calls,
                                       r ? &r->tool_orders : NULL);
     if (syntax != SERVER_MODEL_SYNTAX_GLM) {
@@ -13128,11 +13148,11 @@ static char *build_responses_visible_assistant_suffix(const request *r,
      * match this visible shortcut and can still use exact token-prefix replay. */
     if (r && ds4_think_mode_enabled(r->think_mode)) {
         if (r->reasoning_summary_emit && calls && calls->len > 0) {
-            buf_puts(&suffix, reasoning ? reasoning : "");
+            append_said(&suffix, reasoning, syntax);
         }
         buf_puts(&suffix, syntax_think_close(syntax));
     }
-    buf_puts(&suffix, content ? content : "");
+    append_said(&suffix, content, syntax);
     append_tool_calls_text_for_syntax(&suffix, syntax, calls,
                                       r ? &r->tool_orders : NULL);
     if (syntax != SERVER_MODEL_SYNTAX_GLM) {
@@ -13197,7 +13217,7 @@ static char *build_thinking_visible_text(const request *r,
         append_trimmed_text(&visible, content);
     } else {
         buf_puts(&visible, "</think>");
-        buf_puts(&visible, content ? content : "");
+        append_said(&visible, content, r->model_syntax);
         buf_puts(&visible, "<｜end▁of▁sentence｜>");
     }
     return buf_take(&visible);
@@ -16193,6 +16213,7 @@ static void server_request_decode_stop(server *s) {
 }
 
 int main(int argc, char **argv) {
+    ds4_kvstore_shield_marks = true;
     signal(SIGPIPE, SIG_IGN);
     struct sigaction sa;
     memset(&sa, 0, sizeof(sa));

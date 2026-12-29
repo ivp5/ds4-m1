@@ -47,7 +47,21 @@ static uint16_t byte_letter[256];
 static int16_t letter_byte[512];
 static int32_t byte_word[256];
 static uint8_t kind_of[256];
-enum { DIGIT = 1, ALPHA = 2, PUNCT = 4, SPACE = 8, LINE = 16, LETTER = 32 };
+static uint8_t wide_kind[0x10000];
+enum { DIGIT = 1, ALPHA = 2, PUNCT = 4, SPACE = 8, LINE = 16, LETTER = 32, HAN = 64 };
+static const char wide_kinds[] =
+    "O80-84 S85 O86-9f Sa0 Pa1-a9 Pab-ac Oad Pae-b1 Nb2-b3 Pb4 Pb6-b8 Nb9 Pbb Nbc-be Pbf Pd7 Pf7 P2c2-2c5 P2d2-2df P2e5-2eb P2ed P2ef-2ff P375 P37e P384-385 P387 P3f6 P482 P55a-55f P589-58f P5be P5c0 P5c3 P5c6 "
+    "P5f3-5f4 O600-605 P606-60f P61b O61c P61d-61f N660-669 P66a-66d P6d4 O6dd P6de P6e9 N6f0-6f9 P6fd-6fe P700-70d O70f N7c0-7c9 P7f6-7f9 P7fe-7ff P830-83e P85e P888 O890-891 O8e2 P964-965 N966-96f P970 N9e6-9ef "
+    "P9f2-9f3 N9f4-9f9 P9fa-9fb P9fd Na66-a6f Pa76 Nae6-aef Paf0-af1 Nb66-b6f Pb70 Nb72-b77 Nbe6-bf2 Pbf3-bfa Nc66-c6f Pc77 Nc78-c7e Pc7f Pc84 Nce6-cef Pd4f Nd58-d5e Nd66-d78 Pd79 Nde6-def Pdf4 Pe3f Pe4f Ne50-e59 "
+    "Pe5a-e5b Ned0-ed9 Pf01-f17 Pf1a-f1f Nf20-f33 Pf34 Pf36 Pf38 Pf3a-f3d Pf85 Pfbe-fc5 Pfc7-fda N1040-1049 P104a-104f N1090-1099 P109e-109f P10fb P1360-1368 N1369-137c P1390-1399 P1400 P166d-166e S1680 P169b-169c "
+    "P16eb-16ed N16ee-16f0 P1735-1736 P17d4-17d6 P17d8-17db N17e0-17f9 P1800-180a O180e N1810-1819 P1940-1945 N1946-194f N19d0-19da P19de-19ff P1a1e-1a1f N1a80-1a99 P1aa0-1aa6 P1aa8-1aad P1b4e-1b4f N1b50-1b59 "
+    "P1b5a-1b6a P1b74-1b7f N1bb0-1bb9 P1bfc-1bff P1c3b-1c3f N1c40-1c49 N1c50-1c59 P1c7e-1c7f P1cc0-1cc7 P1cd3 P1fbd P1fbf-1fc1 P1fcd-1fcf P1fdd-1fdf P1fed-1fef P1ffd-1ffe S2000-200a O200b-200f P2010-2027 S2028-2029 "
+    "O202a-202e S202f P2030-205e S205f O2060-206f N2070 N2074-2079 P207a-207e N2080-2089 P208a-208e P20a0-20c0 P2100-2101 P2103-2106 P2108-2109 P2114 P2116-2118 P211e-2123 P2125 P2127 P2129 P212e P213a-213b "
+    "P2140-2144 P214a-214d P214f N2150-2182 N2185-2189 P218a-244a N2460-249b P249c-24e9 N24ea-24ff P2500-2775 N2776-2793 P2794-2bff P2ce5-2cea P2cf9-2cfc N2cfd P2cfe-2cff P2d70 P2e00-2e2e P2e30-2fff S3000 "
+    "P3001-3004 N3007 P3008-3020 N3021-3029 P3030 P3036-3037 N3038-303a P303d-303f P309b-309c P30a0 P30fb P3190-3191 N3192-3195 P3196-319f P31c0-31ef P3200-321e N3220-3229 P322a-3247 N3248-324f P3250 N3251-325f "
+    "P3260-327f N3280-3289 P328a-32b0 N32b1-32bf P32c0-33ff P4dc0-4dff Pa490-a4c6 Pa4fe-a4ff Pa60d-a60f Na620-a629 Pa673 Pa67e Na6e6-a6ef Pa6f2-a716 Pa720-a721 Pa789-a78a Pa828-a82b Na830-a835 Pa836-a839 Pa874-a877 "
+    "Pa8ce-a8cf Na8d0-a8d9 Pa8f8-a8fa Pa8fc Na900-a909 Pa92e-a92f Pa95f Pa9c1-a9cd Na9d0-a9d9 Pa9de-a9df Na9f0-a9f9 Naa50-aa59 Paa5c-aa5f Paa77-aa79 Paade-aadf Paaf0-aaf1 Pab5b Pab6a-ab6b Pabeb Nabf0-abf9 Pfb29 "
+    "Pfbb2-fbc2 Pfd3e-fd4f Pfdcf Pfdfc-fdff Pfe10-fe19 Pfe30-fe6b Ofeff Pff01-ff0f Nff10-ff19 Pff1a-ff20 Pff3b-ff40 Pff5b-ff65 Pffe0-ffee Offf9-fffb Pfffc-fffd";
 static int32_t sym_word[PIECE], sym_next[PIECE], sym_prev[PIECE], sym_n;
 static uint64_t sym_heap[2 * PIECE]; static uint32_t sym_heaped;
 static int BOS, EOS, SYSTEM, USER, ASSISTANT, THINK, THOUGHT, DSML;
@@ -274,6 +288,12 @@ static const char *words_open(const char *(*text)(int kind, uint32_t i, uint64_t
         kind_of[b] = (b >= '0' && b <= '9' ? DIGIT : 0) | (alpha ? ALPHA | LETTER : 0) | (b > 32 && b < 127 && !alpha && !(b >= '0' && b <= '9') ? PUNCT : 0)
                    | (b == ' ' || (b >= 9 && b <= 13) ? SPACE : 0) | (b == '\n' || b == '\r' ? LINE : 0) | (b >= 128 ? LETTER : 0);
     }
+    memset(wide_kind, LETTER, sizeof wide_kind);
+    for (const char *w = wide_kinds; *w;) {
+        const uint8_t k = *w == 'N' ? DIGIT : *w == 'P' ? PUNCT : *w == 'S' ? SPACE : 0; char *end; uint32_t a = (uint32_t)strtoul(w + 1, &end, 16), b = *end == '-' ? (uint32_t)strtoul(end + 1, &end, 16) : a;
+        memset(wide_kind + a, k, b - a + 1); w = end + (*end == ' ');
+    }
+    memset(wide_kind + 0x3040, HAN, 0xc0); memset(wide_kind + 0x4e00, HAN, 0x9fa6 - 0x4e00);
     for (uint32_t i = 0; i < WORDS; i++) {
         uint64_t n; const char *s = text(0, i, &n); if (!s) return "the words of the model are cut short";
         word_at[i] = s; word_len[i] = (uint32_t)n;
@@ -320,22 +340,25 @@ static uint32_t letter_at(const uint8_t *s, uint64_t left, uint32_t *c) {
     *c = n == 2 ? (a & 31) << 6 | (s[1] & 63) : n == 3 ? (a & 15) << 12 | (s[1] & 63u) << 6 | (s[2] & 63) : (a & 7) << 18 | (s[1] & 63u) << 12 | (s[2] & 63u) << 6 | (s[3] & 63);
     return n;
 }
-static bool han(uint32_t c) { return (c >= 0x4e00 && c <= 0x9fa5) || (c >= 0x3040 && c <= 0x30ff); }
+static uint8_t kind_at(const uint8_t *s, uint64_t left, uint32_t *step) {
+    uint32_t c; if (*s < 128) { *step = 1; return kind_of[*s]; }
+    *step = letter_at(s, left, &c); return *step == 1 || c >= 0x10000 ? c - 0x1f000 < 0xb00 ? PUNCT : LETTER : wide_kind[c];
+}
 static void words(const char *text, uint64_t n, ds4_tokens *out) {
-    const uint8_t *s = (const uint8_t *)text; uint32_t c;
+    const uint8_t *s = (const uint8_t *)text; uint32_t step, m; uint8_t k, next;
+    #define KIND(at) ((at) < n ? kind_at(s + (at), n - (at), &m) : 0)
+    #define RUN(kinds) while (KIND(q) & (kinds)) q += m
     for (uint64_t p = 0, q; p < n; p = q) {
-        const uint8_t k = kind_of[s[p]], next = p + 1 < n ? kind_of[s[p + 1]] : 0; const uint32_t step = letter_at(s + p, n - p, &c);
-        q = p;
-        if (k & DIGIT) while (q < n && kind_of[s[q]] & DIGIT && q < p + 3) q++;
-        else if (s[p] >= 128 && han(c)) { do q += letter_at(s + q, n - q, &c); while (q < n && s[q] >= 128 && (letter_at(s + q, n - q, &c), han(c))); }
-        else if (k & PUNCT && next & ALPHA) { q++; while (q < n && kind_of[s[q]] & ALPHA) q++; }
-        else if (k & LETTER) while (q < n && kind_of[s[q]] & LETTER) q += letter_at(s + q, n - q, &c);
-        else if (!(k & (LINE | PUNCT)) && next & LETTER) { q++; while (q < n && kind_of[s[q]] & LETTER) q += letter_at(s + q, n - q, &c); }
-        else if (k & PUNCT || (s[p] == ' ' && next & PUNCT)) { q++; while (q < n && kind_of[s[q]] & PUNCT) q++; while (q < n && kind_of[s[q]] & LINE) q++; }
+        k = kind_at(s + p, n - p, &step); next = KIND(p + step); q = p + step;
+        if (k & DIGIT) for (int i = 1; i < 3 && KIND(q) & DIGIT; i++) q += m;
+        else if (k & HAN) RUN(HAN);
+        else if (s[p] < 128 && k & PUNCT && next & ALPHA) RUN(ALPHA);
+        else if (k & LETTER || (!(k & (LINE | PUNCT)) && next & LETTER)) RUN(LETTER);
+        else if (k & PUNCT || (s[p] == ' ' && next & PUNCT)) { RUN(PUNCT); RUN(LINE); }
         else if (k & SPACE) {
-            uint64_t line = 0; while (q < n && kind_of[s[q]] & SPACE) if (kind_of[s[q++]] & LINE) line = q;
-            if (line) q = line; else if (q < n && q > p + 1 && kind_of[s[q]] & (LETTER | PUNCT)) q--;
-        } else q += step;
+            uint64_t line = k & LINE ? q : 0, last = p; while (KIND(q) & SPACE) { last = q; q += m; if (kind_of[s[last]] & LINE) line = q; }
+            if (line) q = line; else if (last > p && q < n && !(KIND(q) & (DIGIT | HAN))) q = last;
+        }
         for (uint64_t a = p; a < q; a += PIECE) piece(s + a, (uint32_t)(q - a < PIECE ? q - a : PIECE), out);
     }
 }
@@ -344,14 +367,17 @@ void ds4_tokens_free(ds4_tokens *t) { free(t->v); *t = (ds4_tokens){0}; }
 void ds4_tokens_copy(ds4_tokens *to, const ds4_tokens *from) { to->len = 0; for (int i = 0; i < from->len; i++) ds4_tokens_push(to, from->v[i]); }
 bool ds4_tokens_starts_with(const ds4_tokens *t, const ds4_tokens *with) { return t->len >= with->len && !memcmp(t->v, with->v, sizeof(int) * (size_t)with->len); }
 void ds4_tokenize_text(ds4_engine *e, const char *text, ds4_tokens *out) { if (text) words(text, strlen(text), out); }
+bool ds4_text_is_mark(const char *p) { if (*p != '<' && *p != '[' && *(const uint8_t *)p != 0xef) return false; for (int i = 0; i < SPECIALS; i++) if (!strncmp(p, special[i].text, special[i].n ? special[i].n : strlen(special[i].text))) return true; return false; }
+static char *plain; static size_t plain_room;
 void ds4_tokenize_rendered_chat(ds4_engine *e, const char *text, ds4_tokens *out) {
-    if (!text) return; const char *from = text;
+    if (!text) return; if (plain_room <= strlen(text)) plain = realloc(plain, plain_room = 2 * strlen(text) + 1); char *o = plain;
     for (const char *p = text; *p;) {
+        if (*p == DS4_AS_TEXT && ds4_text_is_mark(p + 1)) { *o++ = p[1]; p += 2; continue; }
         int i = SPECIALS; if (*p == '<' || *p == '[' || *(const uint8_t *)p == 0xef) for (i = 0; i < SPECIALS && strncmp(p, special[i].text, special[i].n); i++);
-        if (i == SPECIALS) { p++; continue; }
-        words(from, (uint64_t)(p - from), out); ds4_tokens_push(out, *special[i].word); from = p += special[i].n;
+        if (i == SPECIALS) { *o++ = *p++; continue; }
+        words(plain, (uint64_t)(o - plain), out); o = plain; ds4_tokens_push(out, *special[i].word); p += special[i].n;
     }
-    words(from, strlen(from), out);
+    words(plain, (uint64_t)(o - plain), out);
 }
 char *ds4_token_text(ds4_engine *e, int w, size_t *len) {
     const uint32_t n = w >= 0 && w < WORDS ? word_len[w] : 0; const uint8_t *s = n ? (const uint8_t *)word_at[w] : NULL; char *o = malloc(n + 1); size_t k = 0; uint32_t c;
@@ -1718,7 +1744,7 @@ static void tile_experts(int l, int off, int n) {
     tile_spread(n, block, streams[1], c_splits, (uint64_t)off * SPLIT_, (place){c_streams.b, c_streams.at + (uint64_t)off * STATE * 4});
 }
 static int near_rows = 32; static float near_part = .2f;
-static float read_more = 4;
+static bool quick_rule; static float read_more = 4;
 static const float read_worth[LAYERS] = {9.72e-4f, 6.89e-4f, 7.64e-4f, 1.48e-3f, 1.46e-3f, 1.33e-3f, 1.61e-3f, 1.69e-3f, 1.18e-3f, 1.14e-3f, 1.11e-3f, 1.08e-3f, 1.17e-3f, 1e-3f, 5.8e-4f, 2.03e-4f, 5.57e-4f, 5.02e-4f, 3.95e-4f, 5.72e-4f, 5.27e-4f, 1.96e-4f, 2.53e-4f, 6.93e-5f, 6.84e-5f, 7.08e-5f, 5.16e-5f, 2.46e-5f, 1.95e-5f,
     1.72e-5f, 1.29e-5f, 1.94e-5f, 1.57e-5f, 1.26e-5f, 1.54e-5f, 1.18e-5f, 6.81e-6f, 1.27e-6f, 5.75e-7f, 0};
 static bool read_all;
@@ -1726,12 +1752,12 @@ static bool is_blank[WORDS];
 static float part[PAIRS_T], bid[NAMES], mass[ROWS_T]; static uint8_t hot[NAMES];
 static int fetched[STRETCH / 256 + 1];
 static int bids(int l, int n, const int *w, int at, int end, int32_t *id, float *v, int32_t *fresh, int most) {
-    const float cost = (l < 20 ? 3 : 1) * 4e-6f / fmaxf(read_worth[l], 1e-12f), bar = l < 20 ? 20 * cost : 2; int many = 0; if (l >= 20) for (int r = 0; r < n; r++) without_light(id + 6 * r, v + 6 * r);
+    const float cost = (l < 20 ? 3 : 1) * 4e-6f / fmaxf(read_worth[l], 1e-12f), bar = l < 20 ? 20 * cost : 2; int many = 0; if (l >= 20 || quick_rule) for (int r = 0; r < n; r++) without_light(id + 6 * r, v + 6 * r);
 
     memset(bid, 0, sizeof bid); for (int e = 0; e < NAMES; e++) hot[e] = place_of[l * NAMES + e] >= 0;
     for (int r = 0; r < n; r++) {
         float all = 0; for (int j = 6 * r; j < 6 * r + 6; j++) all += v[j] * v[j]; mass[r] = all; const int word = w[at + r]; const bool near = end - (at + r) <= near_rows || word >= 128000, final = at + r + 1 == end; const float value = !near && is_blank[word] ? .25f : 1;
-        for (int j = 6 * r; j < 6 * r + 6; j++) { const float p = v[j] > 0 && all > 0 ? value * v[j] * v[j] / all : 0; if (p > 0 && (final ? l < 20 || p > .02f : l < 20 && near && p > near_part)) hot[id[j]] = 2; part[j] = near || l < 20 ? p : p < 12 * cost ? 0 : p; if (part[j] > 0 && id[j] >= 0) bid[id[j]] += part[j]; }
+        for (int j = 6 * r; j < 6 * r + 6; j++) { const float p = v[j] > 0 && all > 0 ? value * v[j] * v[j] / all : 0; if (p > 0 && (final ? l < 20 || p > .02f : l < 20 && near && p > near_part)) hot[id[j]] = 2; part[j] = near || (l < 20 && !quick_rule) ? p : l < 20 ? p - 12 * cost : p < 12 * cost ? 0 : p; if (part[j] > 0 && id[j] >= 0) bid[id[j]] += part[j]; }
     }
     for (int left = most; left > 0; left--) { int best = -1; for (int e = 0; e < NAMES; e++) if (!hot[e] && bid[e] > bar && (best < 0 || bid[e] > bid[best])) best = e; if (best < 0) break; hot[best] = 1; fresh[many++] = best; }
     return many;
@@ -2152,7 +2178,7 @@ static const char *model_file(const char *given) {
 int ds4_engine_open(ds4_engine **out, const ds4_engine_options *o) {
     char kernels[2400]; int longest = o->context_size > o->placement_ctx_hint ? o->context_size : o->placement_ctx_hint; if (longest < 32768) longest = 32768; beside_me(kernels, sizeof kernels, "kernels.metal");
     const int most = o->ssd_streaming_cache_experts ? (int)o->ssd_streaming_cache_experts : o->ssd_streaming_cache_bytes ? (int)(o->ssd_streaming_cache_bytes / EXPERT) : PLACES;
-    keep_wanted = o->keep_experts; wait_for_all = read_all = o->wait_for_every_expert; if (o->power_percent >= 1 && o->power_percent < 100) power = o->power_percent; const char *wrong = engine_start(model_file(o->model_path), kernels, longest + 64, most); if (wrong) { fprintf(stderr, "ds4: %s\n", wrong); return 1; } the_engine.open = 1; *out = &the_engine;
+    keep_wanted = o->keep_experts; wait_for_all = read_all = o->wait_for_every_expert; if (o->read_quickly) quick_rule = true, read_more = 1; if (o->power_percent >= 1 && o->power_percent < 100) power = o->power_percent; const char *wrong = engine_start(model_file(o->model_path), kernels, longest + 64, most); if (wrong) { fprintf(stderr, "ds4: %s\n", wrong); return 1; } the_engine.open = 1; *out = &the_engine;
     if (o->directional_steering_attn != 0 || o->directional_steering_ffn != 0) {
         FILE *d = o->directional_steering_file ? fopen(o->directional_steering_file, "rb") : NULL; own_there = d && fread(at_(own_ways), 4, LAYERS * WIDE, d) == LAYERS * WIDE; if (d) fclose(d);
         if (!own_there) { fprintf(stderr, o->directional_steering_file ? "ds4: failed to load directional steering vectors from %s\n" : "ds4: directional steering needs --dir-steering-file\n", o->directional_steering_file); return 1; }

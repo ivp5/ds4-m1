@@ -659,16 +659,27 @@ void ds4_kvstore_close(ds4_kvstore *kc) {
     memset(kc, 0, sizeof(*kc));
 }
 
+bool ds4_kvstore_shield_marks;
+
 char *ds4_kvstore_render_tokens_text(ds4_engine *engine,
                                      const ds4_tokens *tokens,
                                      size_t *out_len) {
-    kv_buf b = {0};
-    for (int i = 0; i < tokens->len; i++) {
+    kv_buf b = {0}, run = {0};
+    for (int i = 0; i <= tokens->len; i++) {
         size_t len = 0;
-        char *piece = ds4_token_text(engine, tokens->v[i], &len);
-        kv_buf_append(&b, piece, len);
+        char *piece = i < tokens->len ? ds4_token_text(engine, tokens->v[i], &len) : NULL;
+        const bool mark = !piece || (ds4_kvstore_shield_marks && ds4_text_is_mark(piece));
+        if (mark) {
+            for (size_t j = 0; j < run.len; j++) {
+                if (ds4_kvstore_shield_marks && ds4_text_is_mark(run.ptr + j)) kv_buf_putc(&b, DS4_AS_TEXT);
+                kv_buf_putc(&b, run.ptr[j]);
+            }
+            run.len = 0;
+        }
+        if (piece) kv_buf_append(mark ? &b : &run, piece, len);
         free(piece);
     }
+    free(run.ptr);
     if (out_len) *out_len = b.len;
     return kv_buf_take(&b);
 }

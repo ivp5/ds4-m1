@@ -944,7 +944,7 @@ static agent_config parse_options(int argc, char **argv) {
         } else if (!strcmp(arg, "-t") || !strcmp(arg, "--threads")) {
             c.engine.n_threads = parse_int(need_arg(&i, argc, argv, arg), arg);
         } else if (!strcmp(arg, "--batch")) {
-            batch_on = on_off_arg(need_arg(&i, argc, argv, arg), arg);
+            c.engine.read_quickly = batch_on = on_off_arg(need_arg(&i, argc, argv, arg), arg);
         } else if (!strcmp(arg, "--trash")) {
             c.trash = on_off_arg(need_arg(&i, argc, argv, arg), arg);
         } else if (!strcmp(arg, "--chdir")) {
