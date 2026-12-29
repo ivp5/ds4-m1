@@ -1,4 +1,4 @@
-"""values.py -- what a failing Python program knew when it failed (ds4-agent --batch on). A bare 'assert f(x) == y' says neither side, an IndexError not the index: the next script then printed them, one reply and some ten seconds each time. Loaded as sitecustomize by every Python a script starts; behind the usual traceback it prints the two sides of the assertion, or the variables of the last frame that belongs to the project."""
+"""values.py -- what a failing Python program knew when it failed (ds4-agent --batch on). A bare 'assert f(x) == y' says neither side, an IndexError not the index: the next script then printed them, one reply and some ten seconds each time. Loaded as sitecustomize by every Python a script starts; behind the usual traceback it prints the two sides of the assertion, or the variables of the last frame that belongs to the project. Asked by the glance (HANDS_LINES), it also writes down which lines of the project a run went through."""
 import os
 import sys
 _here = os.path.dirname(os.path.abspath(__file__))
@@ -9,6 +9,29 @@ for _p in sys.path:   # the installation's own one still counts (Homebrew has on
         with open(_f) as _s:
             exec(compile(_s.read(), _f, 'exec'), {'__name__': 'sitecustomize', '__file__': _f})
         break
+_lines = os.environ.get('HANDS_LINES')
+if _lines and hasattr(sys, 'monitoring'):   # which lines of the project this run goes through: what did not run is not to blame (ds4_batch.h: mend_where)
+    import atexit
+    _went, _cwd = {}, os.getcwd() + os.sep
+
+    def _line(code, n):
+        f = code.co_filename
+        if f[:1] != '<' and os.path.abspath(f).startswith(_cwd) and 'site-packages' not in f:
+            _went.setdefault(f, set()).add(n)
+        return sys.monitoring.DISABLE
+
+    def _say_lines():
+        sys.monitoring.set_events(3, 0)
+        with open(_lines, 'a') as f:
+            for k, v in list(_went.items()):
+                f.write('%s\t%s\n' % (os.path.realpath(k), ' '.join(map(str, sorted(v)))))
+    try:
+        sys.monitoring.use_tool_id(3, 'ds4')
+        sys.monitoring.register_callback(3, sys.monitoring.events.LINE, _line)
+        sys.monitoring.set_events(3, sys.monitoring.events.LINE)
+        atexit.register(_say_lines)
+    except ValueError:
+        pass
 _was = sys.excepthook
 
 

@@ -12004,6 +12004,7 @@ static int worker_run_turn(agent_worker *w, const char *user_text) {
         if (!agent_tool_observation_commit(w, &observation,
                                            append_err, sizeof(append_err)))
             goto observation_error;
+        if (batch_on) batch_own_step(w);
         agent_tool_observation_free(&observation);
         agent_dsml_parser_free(&dsml);
         batch_quick = false;
