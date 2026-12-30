@@ -7257,46 +7257,6 @@ kernel void kernel_llms_dsv41_rope_rows(
     x[i] = dsv41_bf16(re * c - im * s);
     x[i + 1u] = dsv41_bf16(re * s + im * c);
 }
-template<short NRT>
-void kernel_llms_indexer_score_sgm_h_impl(constant ds4_metal_args_glm_indexer_score_one & args, device const char *q, device const float *weights,
-                                          device const char *indexer_key_cache, device float *scores, threadgroup float *shmem, uint tg, uint ntg, ushort lane, ushort sg) {
-    constexpr uint NR = NRT * 8;
-    if (args.n_head != 32u || args.head_dim != 128u || args.cache_f16 == 0u || args.n_rows < NR) return;
-    threadgroup half *qs = (threadgroup half *)(shmem + NR * 32u);
-    for (uint i = (uint)sg * 32u + lane; i < 32u * 128u; i += 128u) qs[i] = (half)(((device const float *)q)[i]);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    threadgroup const half *Q = qs + (uint)sg * 8u * 128u;
-    const uint nblk = (args.n_rows + NR - 1u) / NR;
-    for (uint blk = tg; blk < nblk; blk += ntg) {
-        const uint r0 = min(blk * NR, args.n_rows - NR);
-        device const half *K = (device const half *)indexer_key_cache + (uint64_t)r0 * 128u;
-        simdgroup_float8x8 C[NRT];
-#pragma clang loop unroll(full)
-        for (short t = 0; t < NRT; t++) C[t] = make_filled_simdgroup_matrix<float, 8>(0.f);
-        for (short kt = 0; kt < 16; kt++) {
-            simdgroup_half8x8 B; simdgroup_load(B, Q + kt * 8, 128, ulong2(0, 0), true);
-#pragma clang loop unroll(full)
-            for (short t = 0; t < NRT; t++) { simdgroup_half8x8 A; simdgroup_load(A, K + t * 8 * 128 + kt * 8, 128); simdgroup_multiply_accumulate(C[t], A, B, C[t]); }
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-#pragma clang loop unroll(full)
-        for (short t = 0; t < NRT; t++) simdgroup_store(C[t], shmem + (t * 8) * 32 + sg * 8, 32);
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (sg == 0) {
-            for (uint row = lane; row < NR; row += 32u) {
-
-#pragma clang fp reassociate(off)
-
-#pragma clang fp contract(off)
-
-                float acc = 0.0f;
-                for (uint h = 0; h < 32u; h++) acc = acc + max(shmem[row * 32u + h] * args.scale, 0.0f) * weights[h];
-                if(r0+row>=blk*NR) scores[r0 + row] = acc;
-            }
-        }
-    }
-}
-kernel void kernel_llms_indexer_score_sgm_h_t4(constant ds4_metal_args_glm_indexer_score_one & args, device const char *q, device const float *weights, device const char *indexer_key_cache, device float *scores, threadgroup float *shmem [[threadgroup(0)]], uint tg [[threadgroup_position_in_grid]], uint ntg [[threadgroups_per_grid]], ushort lane [[thread_index_in_simdgroup]], ushort sg [[simdgroup_index_in_threadgroup]]) { kernel_llms_indexer_score_sgm_h_impl<4>(args, q, weights, indexer_key_cache, scores, shmem, tg, ntg, lane, sg); }
 
 kernel void score_octets(constant uint4 &a [[buffer(0)]], device const uint *bits [[buffer(1)]],
                          device uint *pool [[buffer(2)]], uint2 t [[thread_position_in_grid]]) {
@@ -7365,7 +7325,7 @@ kernel void kernel_llms_topk_radix(constant llms_topk_args & a, device const flo
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if(pass<2u && saturated){prefix-=1u;need=0u;break;}
     }
-    if ((a.mode == 1u || a.mode == 2u) && n <= 62720u) {
+    if (a.mode >= 1u && a.mode <= 3u && n <= 62720u) {
         device int *out = selected + (ulong)row*a.sel_stride;
         if (all) { for(uint i=tid;i<k;i+=1024u) out[i]=i<n ? (int)i ^ (a.canary && i==0u ? 1:0) : -1; return; }
         const uint lane=tid&31u,sg=tid>>5;
@@ -7410,8 +7370,8 @@ kernel void kernel_llms_topk_radix(constant llms_topk_args & a, device const flo
                 const uint pos=obase+popcount(gb&lowmask)+min(epre,remain);
                 if(sel) {
                     uint original=i0+lane;
-                    if(a.mode==2u) {
-                        device const uint *blocks=(device const uint*)s+a.score_stride-512u;
+                    if(a.mode>=2u) {
+                        device const uint *blocks=(device const uint*)s+a.score_stride-(a.mode==3u ? 2048u : 512u);
                         original=blocks[original>>3]*8u+(original&7u);
                     }
                     out[pos]=(int)original ^ (a.canary && pos==0u ? 1:0);
@@ -7829,6 +7789,45 @@ kernel void m1_ix_scores(constant ds4_metal_args_glm_indexer_score_one *args [[b
         for(uint h=0;h<32;h++)v=v+max(dots[lane*32+h]*args[r].scale,0.f)*weights[r*32+h];
         scores[r*b.score_stride+base+lane]=v;
     }
+}
+
+kernel void block_peaks(constant uint &n [[buffer(0)]], constant uint *own [[buffer(1)]], device const float *scores [[buffer(2)]], device uint *peaks [[buffer(3)]], uint2 t [[thread_position_in_grid]]) {
+    const uint g = (n + 7) / 8, last = own[t.y]; uint best = 0; for (uint i = t.x * 8; i < min(last, t.x * 8 + 8); i++) best = max(best, llms_fkey(scores[(ulong)t.y * n + i]));
+    if (t.x == (last - 1) / 8) best = 0xFF800000u;
+    peaks[(ulong)t.y * g + t.x] = best >> 31 ? best ^ 0x80000000u : ~best;
+}
+
+kernel void block_scores(constant ds4_metal_args_glm_indexer_score_one *args [[buffer(0)]], device const half *query [[buffer(1)]], device const float *weights [[buffer(2)]],
+        device const half *cache [[buffer(3)]], device float *scores [[buffer(4)]], device const uint *list [[buffer(5)]], threadgroup float *dots [[threadgroup(0)]],
+        uint2 tg [[threadgroup_position_in_grid]], ushort lane [[thread_index_in_simdgroup]]) {
+    const uint r = tg.y; device const uint *four = list + r * 2048 + tg.x * 4; device float *out = scores + r * 18432; simdgroup_float8x8 C[16];
+#pragma clang loop unroll(full)
+    for (short i = 0; i < 16; i++) C[i] = make_filled_simdgroup_matrix<float, 8>(0.f);
+    for (short z = 0; z < 16; z++) {
+        simdgroup_half8x8 B[4];
+#pragma clang loop unroll(full)
+        for (short h = 0; h < 4; h++) simdgroup_load(B[h], query + r * 4096 + h * 1024 + 8 * z, 128, ulong2(0, 0), true);
+#pragma clang loop unroll(full)
+        for (short t = 0; t < 4; t++) { simdgroup_half8x8 A; simdgroup_load(A, cache + (ulong)four[t] * 1024 + 8 * z, 128);
+#pragma clang loop unroll(full)
+            for (short h = 0; h < 4; h++) simdgroup_multiply_accumulate(C[4 * t + h], A, B[h], C[4 * t + h]); }
+    }
+#pragma clang loop unroll(full)
+    for (short t = 0; t < 4; t++) {
+#pragma clang loop unroll(full)
+        for (short h = 0; h < 4; h++) simdgroup_store(C[t * 4 + h], dots + t * 256 + h * 8, 32); }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    if (lane < 4) ((device uint *)out)[16384 + tg.x * 4 + lane] = four[lane];
+    {
+#pragma clang fp reassociate(off)
+#pragma clang fp contract(off)
+        float v = 0.f; for (uint h = 0; h < 32; h++) v = v + max(dots[lane * 32 + h] * args[r].scale, 0.f) * weights[r * 32 + h];
+        ((device uint *)out)[tg.x * 32 + lane] = four[lane >> 3] * 8 + (lane & 7) < args[r].n_rows ? as_type<uint>(v) : 0xFF800000u;
+    }
+}
+kernel void blocks_gone(device uint *scores [[buffer(0)]], device const uint *list [[buffer(1)]], device const uint *gone [[buffer(2)]], uint i [[thread_position_in_grid]]) {
+    const uint e = gone[i], b = e >> 3; uint lo = 0, hi = 2048; while (lo < hi) { const uint m = (lo + hi) / 2; if (list[m] < b) lo = m + 1; else hi = m; }
+    if (lo < 2048 && list[lo] == b) scores[lo * 8 + (e & 7)] = 0xFF800000u;
 }
 kernel void kernel_llms_att2_h32pv2(
         constant ds4_metal_args_dsv4_indexed_attention & args,

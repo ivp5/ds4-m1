@@ -111,7 +111,7 @@ static id<MTLCommandQueue> line_up;
 static id<MTLBuffer> work; static uint64_t work_used;
 static const uint64_t WORK_MOST = 16ull << 30;
 
-enum { FIRST_MIX, SPREAD, MIX_DOWN, PLAIN_NORM, SINKHORN, NORM, NORM_HALF, MATRIX_F16_1, TURN, TURN_TABLE, ANGLES, ROUND, COPY, COPY_HALF, HALVES, POOL_TWO, SCORE_FEW, SCORE, TOP_FEW, TOP, OCTETS,
+enum { FIRST_MIX, SPREAD, MIX_DOWN, PLAIN_NORM, SINKHORN, NORM, NORM_HALF, MATRIX_F16_1, TURN, TURN_TABLE, ANGLES, ROUND, COPY, COPY_HALF, HALVES, POOL_TWO, SCORE_FEW, TOP_FEW, TOP, OCTETS, BLOCK_PEAKS, BLOCK_SCORES, BLOCKS_GONE,
        BACK, BACK_ALL, BACK_ALL_SUM, NGRAM_ADD, ROUTER, GATE, WAIT, PLANES, BUILD, JOIN, SUM_SIX,
        K2_FIRST, K3_FIRST, K4_FIRST, K5_ONE, K6_ONE, K2_TWO, K3_TWO, K3_GATE_UP, K4_TWO, K5_TWO, K6_TWO, K2_QUERY, K3_QUERY, K4_QUERY, K5_QUERY, K6_QUERY,
        K2_OUT_A, K3_OUT_A, K4_OUT_A, K5_OUT_A, K6_OUT_A, K2_OUT_B, K3_OUT_B, K4_OUT_B, K5_OUT_B, K6_OUT_B, K2_ROUTE, K3_ROUTE, K4_ROUTE, K5_ROUTE, K6_ROUTE, K2_DOWN, K3_DOWN, K4_DOWN, K5_DOWN, K6_DOWN,
@@ -125,7 +125,7 @@ static const struct { const char *name; short groups; } kernel_is[KERNELS] = {
     [FIRST_MIX] = {"kernel_llms_hc_pre_fused_rows"}, [SPREAD] = {"kernel_llms_hc_expand4_v4b"}, [MIX_DOWN] = {"kernel_llms_hc_weighted_sum_v4b"},
     [PLAIN_NORM] = {"kernel_rms_norm_f32_4"}, [SINKHORN] = {"kernel_dsv4_hc_split_sinkhorn"}, [NORM] = {"kernel_rms_norm_mul_f32_4_b"}, [NORM_HALF] = {"kernel_rms_norm_mul_f32_4_hx"}, [MATRIX_F16_1] = {"kernel_mul_mv_f16_f32_4", 8},
     [TURN] = {"kernel_llms_dsv41_rope_rows"}, [TURN_TABLE] = {"kernel_llms_dsv41_rope_tab"}, [ANGLES] = {"kernel_llms_rope_table"}, [ROUND] = {"kernel_dsv41_quantize"}, [COPY] = {"kernel_cpy_contig_f16_f16_bits_4"}, [COPY_HALF] = {"kernel_cpy_contig_f32_f16_4"},
-    [HALVES] = {"kernel_llms_f32_to_f16_rows", 1}, [POOL_TWO] = {"kernel_dsv41_pool2"}, [SCORE_FEW] = {"kernel_glm_indexer_score_one_direct"}, [SCORE] = {"kernel_llms_indexer_score_sgm_h_t4"}, [TOP_FEW] = {"kernel_argsort_f32_i32_desc_shuffle"}, [TOP] = {"kernel_llms_topk_radix"}, [OCTETS] = {"score_octets"},
+    [HALVES] = {"kernel_llms_f32_to_f16_rows", 1}, [POOL_TWO] = {"kernel_dsv41_pool2"}, [SCORE_FEW] = {"kernel_glm_indexer_score_one_direct"}, [TOP_FEW] = {"kernel_argsort_f32_i32_desc_shuffle"}, [TOP] = {"kernel_llms_topk_radix"}, [OCTETS] = {"score_octets"}, [BLOCK_PEAKS] = {"block_peaks"}, [BLOCK_SCORES] = {"block_scores"}, [BLOCKS_GONE] = {"blocks_gone"},
     [BACK] = {"llms_mqa7_partial"}, [BACK_ALL] = {"kernel_llms_att2_r16qjh16"}, [BACK_ALL_SUM] = {"kernel_llms_att_reduce_v3"}, [NGRAM_ADD] = {"kernel_llms_engram_add_par"},
     [ROUTER] = {"llms_router41"}, [GATE] = {"kernel_swiglu_flat_f32_hx"}, [WAIT] = {"llms_db_wait"}, [PLANES] = {"kernel_llms_bs64_xplanes_par"}, [BUILD] = {"kernel_build749"}, [JOIN] = {"llms_join713"}, [SUM_SIX] = {"llms_sum6_add"},
     [K2_FIRST] = {"kernel_llms_q4l_mv_k2_r4_bxh_d2s", 258}, [K3_FIRST] = {"kernel_llms_q4l_mv_k3_d2s_a8b4", 258}, [K4_FIRST] = {"kernel_llms_q4l_mv_k4_d2s_a4b4", 258}, [K5_ONE] = {"kernel_llms_q4l_mv_k5_r4_bxh", 258}, [K6_ONE] = {"kernel_llms_q4l_mv_k6_r4_bxh", 258},
@@ -947,7 +947,7 @@ static bool in_halves;
 static place query16(int r) { return (place){query.b, query.at + (ROWS * 4ull + (uint64_t)r * 2) * HEADS * HEAD}; }
 static void append_ring(place src, int offset, place dst, uint64_t base, int first, int n, bool parallel);
 
-static place t_out, t_none;
+static place t_out, t_none, t_pack, block_list; static int list_base;
 static bool group_scores(uint32_t n, uint32_t k) { return n >= 32768 && n <= LONGEST && k == CHOSEN; }
 static void by_eight(int step, uint32_t n, uint32_t rows, uint64_t from, uint64_t space, place result, uint64_t at) {
     const uint32_t groups=(n+7)/8, stride=groups+CHOSEN;
@@ -961,6 +961,20 @@ static void by_eight(int step, uint32_t n, uint32_t rows, uint64_t from, uint64_
         K(TOP); C(0,a,40); B(1,t_out,space); B(2,last ? result : t_out,last ? at : space + groups*4ull);
         T(16448); G(rows,1,1,1024,1,1);
     }
+}
+
+enum { BLOCKS = 2048, BLOCK_ROOM = 9 * BLOCKS * 4 };
+static bool narrow(int o, uint32_t n) { return o == 3 && n > 8 * BLOCKS && n <= 8 * 62720; }
+static void blocks_kept(int step, uint32_t n, const uint32_t *own, uint32_t rows, uint64_t from, uint64_t space, uint64_t list) {
+    const uint32_t g = (n + 7) / 8, a[10] = {g, BLOCKS, rows, 0, g, 0, BLOCKS, 0, 1, 0};
+    if (!step) { K(BLOCK_PEAKS); C(0, &n, 4); C(1, own, 4 * (size_t)rows); B(2, index_scores, from); B(3, t_out, (5 << 20) + space); E(g, rows, 1, 256); }
+    else { K(TOP); C(0, a, 40); B(1, t_out, (5 << 20) + space); B(2, block_list, list); T(16448); G(rows, 1, 1, 1024, 1, 1); }
+}
+static void blocks_scored(const void *args, uint32_t rows, uint64_t question, uint64_t weight, place keys, uint64_t space, uint64_t list) {
+    K(BLOCK_SCORES); C(0, args, 20 * (size_t)rows); B(1, t_pack, question); B(2, index_radius_of, weight); B(3, keys, 0); B(4, t_out, space); B(5, block_list, list); T(4096); G(BLOCKS / 4, rows, 1, 32, 1, 1);
+}
+static void blocks_chosen(uint32_t rows, uint64_t space, place to, uint64_t at) {
+    const uint32_t a[10] = {8 * BLOCKS, CHOSEN, rows, 0, 9 * BLOCKS, 0, CHOSEN, 0, 3, 0}; K(TOP); C(0, a, 40); B(1, t_out, space); B(2, to, at); T(16448); G(rows, 1, 1, 1024, 1, 1);
 }
 static bool need_ranking(int o, int k) {
     talk *const saved=now_talk;
@@ -1009,15 +1023,22 @@ static void looking_back(int l, int k, bool rank) {
     if (asks && !rank) {
         begun=false; ROWS_(STORED) { STEP; copy(t_none,0,chosen,2048*R,STORED); }
     } else if (asks) {
-        begun = false; ROWS_(STORED) { const uint32_t s = STORED, v[5] = {s, INDEX_HEADS, INDEX, 1, bits_of(.015625f)}; STEP; K(s < 32 ? SCORE_FEW : SCORE); C(0, v, 20); B(1, index_query, 16384 * R); B(2, index_radius_of, 128 * R); B(3, long_index[o], 0); B(4, index_scores, 4 * (uint64_t)longest_text * R); T(s < 32 ? 528 : 12288); G(s < 32 ? s : (s + 31) / 32, 1, 1, 32, 4, 1); }
-        begun = false; ROWS_(STORED && gone_n[o != 3]) { const uint32_t s = STORED; STEP; K(ONCE_OUT); C(0, &s, 4); B(1, index_scores, 4 * (uint64_t)longest_text * R); B(2, gone_list[o != 3], 0); E((uint64_t)gone_n[o != 3], 1, 1, 256); }
+        #define ABOVE (l > 20 && narrow(o, STORED))
+        K(T_PACK); B(1, index_query, 0); B(4, t_pack, 0); G(8 * (uint64_t)k, 1, 1, 128, 1, 1);
+        begun = false; ROWS_(STORED) {
+            const uint32_t s = STORED, v[5] = {s, INDEX_HEADS, INDEX, 1, bits_of(.015625f)}, w[2] = {1, 0}; const bool few = s < 32; STEP; if (ABOVE) { blocks_scored(v, 1, 8192 * R, 128 * R, long_index[o], BLOCK_ROOM * R, 8192 * R); continue; }
+            K(few ? SCORE_FEW : T_SCORES); C(0, v, 20); B(1, few ? index_query : t_pack, (few ? 16384 : 8192) * R); B(2, index_radius_of, 128 * R); B(3, long_index[o], 0); B(4, index_scores, 4 * (uint64_t)longest_text * R); if (!few) C(5, w, 8); T(few ? 528 : 4096); G(few ? s : (s + 31) / 32, 1, 1, 32, few ? 4 : 1, 1);
+        }
+        begun = false; ROWS_(STORED && gone_n[o != 3]) { const uint32_t s = STORED; STEP; if (ABOVE) { K(BLOCKS_GONE); B(0, t_out, BLOCK_ROOM * R); B(1, block_list, 8192 * R); } else { K(ONCE_OUT); C(0, &s, 4); B(1, index_scores, 4 * (uint64_t)longest_text * R); } B(2, gone_list[o != 3], 0); E((uint64_t)gone_n[o != 3], 1, 1, 256); }
+        for (int step = 0; step < 2 && l == 20; step++) { begun = false; ROWS_(narrow(o, STORED)) { const uint32_t s = STORED; STEP; blocks_kept(step, s, &s, 1, 4 * (uint64_t)longest_text * R, (R << 18), 8192 * R); } }
 
         bool grouped=false;
         for(int phase=0;phase<(grouped?4:1);phase++) {
             begun=false;
             ROWS_(STORED) {
                 const uint32_t s=STORED, take=TAKEN;
-                if(group_scores(s,take)) {
+                if(ABOVE) { if(!phase) { STEP; blocks_chosen(1,BLOCK_ROOM*R,chosen,2048*R); } }
+                else if(group_scores(s,take)) {
                     grouped=true;
                     const uint64_t space=4*R*(LONGEST/8+CHOSEN);
                     STEP; by_eight(phase,s,1,4*R*longest_text,space,chosen,2048*R);
@@ -1837,7 +1858,7 @@ enum { T_ONE=0, T_TWO=NAMES, T_FOUR=3*NAMES, T_LIVE=T_FOUR+PAIRS_T+NAMES,
        T_PACKETS=T_LIVE+PAIRS_T, T_CLASS=(T_PACKETS+10*((PAIRS_T+7*NAMES)/8)+63)&~63, T_WORDS=2*T_CLASS };
 static uint32_t pairs_[PAIRS_T], gates_[2][3], used_[2], packets_[2];
 static int t_begin[NAMES+1];
-static place c_chosen, t_turned, t_parts, t_pool[2], t_pack, t_lists, t_next_ids, t_next_weights, t_next_odds;
+static place c_chosen, t_turned, t_parts, t_pool[2], t_lists, t_next_ids, t_next_weights, t_next_odds;
 static place set_of[2][7];
 static const int *ng_text; static int ng_at[2], ng_n[2], ng_asked[2][NGRAMS], ng_have[2][NGRAMS], ng_now;
 static bool wide_now;
@@ -1847,7 +1868,7 @@ static place staging;
 static void tiles_lay(void) {
     staging=room(sizeof mark[MARKS-1].span + sizeof mark[MARKS-1].pool);
     const uint64_t t = ROWS_T, f = 4; c_streams = room((STRETCH + 8) * (uint64_t)STATE * f); c_splits = room(STRETCH * SPLIT_); c_chosen = room(STRETCH * CHOSEN * f);
-    t_turned = room(4 * XT); t_parts = room(4 * PT); t_out = room(12 << 20); t_pool[0] = room(t * 2048); t_pool[1] = room(t * 2048); t_pack = room(HALF_T * 8192); t_none = room(CHOSEN * f); t_lists = room(T_WORDS * 4); t_next_ids = room(t * 24); t_next_weights = room(t * 24); t_next_odds = room(2 * t * NAMES * f);
+    t_turned = room(4 * XT); t_parts = room(4 * PT); t_out = room(12 << 20); t_pool[0] = room(t * 2048); t_pool[1] = room(t * 2048); t_pack = room(HALF_T * 8192); block_list = room(ROWS_T * 8192); t_none = room(CHOSEN * f); t_lists = room(T_WORDS * 4); t_next_ids = room(t * 24); t_next_weights = room(t * 24); t_next_odds = room(2 * t * NAMES * f);
     for (uint32_t i = 0; i < CHOSEN; i++) at_(t_none)[i] = i;
     const place a[7] = {normed, streams[1], picked, picked_weight, t_lists, t_next_ids, t_next_weights}, b[7] = {room(t * WIDE * f), room(t * STATE * f), room(t * 24), room(t * 24), room(T_WORDS * 4), room(t * 24), room(t * 24)}; memcpy(set_of[0], a, sizeof a); memcpy(set_of[1], b, sizeof b);
 }
@@ -1920,9 +1941,11 @@ static void tile_first(int l, int at, int off, int n, bool only_kv) {
         for (int s = 0; s < n; s += many) {
             const int m = n - s < many ? n - s : many; struct { uint32_t rows, heads_n, width, one; float scale; } v[HALF_T]; uint32_t own[HALF_T], w[2] = {(uint32_t)m, stored}, h[2] = {stored, 0}, t[10] = {stored, CHOSEN, (uint32_t)m, 0, stored, 0, CHOSEN, 0, 1, 0};
             for (int r = 0; r < m; r++) { own[r] = (uint32_t)(o == 3 ? at + s + r + 1 : (at + s + r + 1) >> 1); v[r].rows = own[r]; v[r].heads_n = INDEX_HEADS; v[r].width = INDEX; v[r].one = 1; v[r].scale = .015625f; } h[1] = own[0];
-            K(T_PACK); B(1, index_query, (uint64_t)s * 16384); B(4, t_pack, 0); G(8 * (uint64_t)m, 1, 1, 128, 1, 1);
+            K(T_PACK); B(1, index_query, (uint64_t)s * 16384); B(4, t_pack, 0); G(8 * (uint64_t)m, 1, 1, 128, 1, 1); const uint64_t list = (uint64_t)(off + s - list_base) * 8192;
+            if (l > 20 && narrow(o, stored)) { blocks_scored(v, (uint32_t)m, 0, (uint64_t)s * 128, long_index[o], 0, list); blocks_chosen((uint32_t)m, 0, c_chosen, (uint64_t)(off + s) * 2048); continue; }
             if (h[1] < stored) { beside = true; K(T_HIDE); B(0, index_scores, 0); C(1, own, 4 * (size_t)m); C(2, h, 8); G((stored - h[1] + 31) / 32, (uint64_t)m, 1, 32, 1, 1); }
             K(T_SCORES); C(0, v, 20 * (size_t)m); B(1, t_pack, 0); B(2, index_radius_of, (uint64_t)s * 128); B(3, long_index[o], 0); B(4, index_scores, 0); C(5, w, 8); T(4096); G((stored + 31) / 32, (uint64_t)m, 1, 32, 1, 1);
+            for (int step = 0; step < 2 && l == 20 && narrow(o, stored); step++) blocks_kept(step, stored, own, (uint32_t)m, 0, 0, list);
             if(stored>=65536 && group_scores(stored,CHOSEN)) {
                 for(int phase=0;phase<4;phase++)by_eight(phase,stored,(uint32_t)m,0,0,c_chosen,(uint64_t)(off+s)*2048);
             } else {
@@ -2106,7 +2129,7 @@ static int read_text(const int *w, int at, int n, int end, bool resumed, bool ma
             at>=edge ? 0 : edge<=at+many ? edge : at+many;
         const bool due = may_pause && !pictures && line_length();
         const bool last = at + many == requested_end; ng_text = w; ng_now ^= 1; if (!done) stretch_words(ng_now, at, many); stretch_ = may_pause && others_write() ? piece_ : STRETCH; planned = due ? 0 : stretch_of(n - done - many); stretch_words(ng_now ^ 1, at + many, planned); for (int r = 0; r < many; r++) { row_into(at + r, (float *)at_(c_streams) + (uint64_t)r * STATE); if (r < 64) ngram_next(); }
-        memory_look(-1); in_tiles = true; const int seen = many > HALF_T ? many - HALF_T : 0; oldest = (done || resumed || many > HALF_T) ? at + seen : 0; int todo_n = 0; tile_done[0] = tile_done[1] = nil;
+        memory_look(-1); in_tiles = true; const int seen = many > HALF_T ? many - HALF_T : 0; list_base = seen; oldest = (done || resumed || many > HALF_T) ? at + seen : 0; int todo_n = 0; tile_done[0] = tile_done[1] = nil;
         for (int l = 0, k; l < (last ? LAYERS : 21); l++) for (int off = l > 20 ? seen : 0; off < many; off += k) { k = many - off < ROWS_T ? many - off : ROWS_T; if (l == 20 && off < seen && off + k > seen) k = seen - off; if (pictures) k = until_border(at + off, k); todo[todo_n++] = (typeof(todo[0])){l, off, k, l < 20 || (last && off >= seen), pictures && picture_of(at + off) >= 0}; }
         for (int i = 0, sent = 0; i < todo_n && !stopped; i++) {
             for (; sent < todo_n && sent <= i + 1 && (sent <= i || todo[sent].l == todo[i].l || todo[sent].off + todo[sent].k <= todo[i].off); sent++) {
@@ -2158,7 +2181,7 @@ static int read_text(const int *w, int at, int n, int end, bool resumed, bool ma
 static double wide_gpu[5];
 static void wide_rows(int at, int n) {
     ng_text = history; ng_now ^= 1; stretch_words(ng_now, at, n); ng_n[ng_now ^ 1] = 0; for (int r = 0; r < n; r++) { row_into(at + r, (float *)at_(c_streams) + (uint64_t)r * STATE); ngram_next(); }
-    memory_look(-1); in_tiles = wide_now = true; tile_sees = false; use_set(0); const double begun = clock_ms(); for (int r = 0; r < ROWS; r++) row_worth[r] = 1, row_reach[r] = wide_worth;
+    memory_look(-1); in_tiles = wide_now = true; list_base = 0; tile_sees = false; use_set(0); const double begun = clock_ms(); for (int r = 0; r < ROWS; r++) row_worth[r] = 1, row_reach[r] = wide_worth;
     static id<MTLCommandBuffer> before; before = nil;
     for (int l = 0; l < LAYERS; l++) {
         if (l == 1 || l == 14) while (ng_have[ng_now][l == 14] < n) { tend(); ngram_next(); }

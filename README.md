@@ -15,6 +15,13 @@
 
 The speeds are those of whole sessions with the agent, over everything it wrote in them. Experts of negligible effect are left out, which is how the programs start (`--skip-negligible on`); with every expert waited for the engine before wrote about half as fast. The clock of the GPU decides much of it: 3.0 to 3.3 tok/s for every 100 MHz.
 
+## New at three in the afternoon of 30 December 2026
+
+`git pull`, then `make deepseek-setup`; nothing new to download behind the version of eight o'clock. **Please update if your conversations grow beyond 16,384 tokens.**
+
+- **In long conversations it looks back as the original does.** The model's own configuration has a rule for them: beyond 16,384 tokens layers 24, 28, 32 and 36 may only look into the 2,048 blocks of eight tokens that layer 20 has chosen. The versions since 28 December had lost it, and those four layers searched the whole conversation. That took longer, and it is not what the model was trained with. Now every row looks at the places the published rule gives: the same ones as in an independent calculation, in 230 of 230 searches at 16,448 and 60,000 tokens. Shorter conversations are as they were.
+- **The search itself takes .58 of the time:** a round at 75,000 tokens 89 ms for 91.
+
 ## New at two in the afternoon of 30 December 2026
 
 `git pull`, then `make deepseek-setup`; nothing new to download behind the version of eight o'clock. **Please update if other large programs run beside it.**
