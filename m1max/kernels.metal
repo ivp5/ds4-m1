@@ -3019,32 +3019,42 @@ static inline void llms_q4l_mv_kxh1_impl(constant ds4_metal_args_mul_mv & args, 
     }
 }
 [[host_name("kernel_llms_q4l_mv_k" "3" "_r" "4" "_bxh_n1x")]] kernel void kernel_llms_q4l_mv_k3_r4_bxh_n1x(constant ds4_metal_args_mul_mv & args, device const char * src0, device const char * src1, device char * dst, threadgroup char * shmem [[threadgroup(0)]], uint3 tgpig [[threadgroup_position_in_grid]], ushort tiisg [[thread_index_in_simdgroup]], ushort sgitg [[simdgroup_index_in_threadgroup]]) { llms_q4l_mv_kxh1_impl<4, 3, true>(args, src0, src1, dst, shmem, tgpig, tiisg, sgitg); }
-kernel void kernel_llms_x2ht(device const float * x [[buffer(2)]], device half * xt [[buffer(7)]], constant uint2 & kc [[buffer(8)]],
-                             uint tg [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]]) {
-    threadgroup half t[32 * 72];
-    const uint k0 = tg * 32u;
-    for (uint j = 0; j < 8u; j++) { const uint i = tid + 256u * j, c = i >> 5, k = i & 31u;
-        t[k * 72u + c] = (c < kc.y && k0 + k < kc.x) ? (half)x[(ulong)c * kc.x + k0 + k] : (half)0.0f; }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    const uint k = tid >> 3, c8 = (tid & 7u) * 8u;
-    if (k0 + k < kc.x) {
-        half4 a = half4(t[k * 72u + c8], t[k * 72u + c8 + 1], t[k * 72u + c8 + 2], t[k * 72u + c8 + 3]);
-        half4 b = half4(t[k * 72u + c8 + 4], t[k * 72u + c8 + 5], t[k * 72u + c8 + 6], t[k * 72u + c8 + 7]);
-        device half4 * o = (device half4 *)(xt + (ulong)(k0 + k) * 64u + c8); o[0] = a; o[1] = b;
+
+kernel void packed_columns(device const float *x [[buffer(2)]], device half *xt [[buffer(7)]],
+                          constant uint2 &kn [[buffer(8)]], uint2 tg [[threadgroup_position_in_grid]],
+                          ushort tid [[thread_index_in_threadgroup]]) {
+    threadgroup half tmp[32*72];
+    const uint r=64*tg.y, k=32*tg.x;
+    for (uint j=0;j<8;j++) {
+        const uint b=(tid>>5)+8*j, f=tid&31;
+        tmp[f*72+b]=r+b<kn.y ? half(x[(r+b)*kn.x+k+f]) : 0.0h;
     }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint f=tid>>3, b=(tid&7)*8;
+    *(device half4*)(xt+((tg.y*kn.x+k+f)*64+b))=*(threadgroup half4*)(tmp+f*72+b);
+    *(device half4*)(xt+((tg.y*kn.x+k+f)*64+b+4))=*(threadgroup half4*)(tmp+f*72+b+4);
 }
-kernel void kernel_llms_q4g_ksred(constant llms_q4g_ks_args & a [[buffer(0)]], device const float4 * part [[buffer(4)]], device float4 * dst [[buffer(3)]], uint i [[thread_position_in_grid]]) {
-    const uint n4 = (uint)(a.C * a.R) / 4u; if (i >= n4) return;
-    float4 v = part[i];
-    for (int q = 1; q < a.S - ((a.rb >> 1) & 1); q++) v += part[(ulong)q * n4 + i];
-    if (a.rb & 1) { uint4 bits = as_type<uint4>(v);
-        for (int k = 0; k < 4; k++) { uint b = bits[k]; if ((b & 0x7f800000u) != 0x7f800000u) b += 0x7fffu + ((b >> 16u) & 1u); bits[k] = b & 0xffff0000u; } v = as_type<float4>(bits); }
-    dst[i] = v;
+inline float rounded_bf(float x) {
+    uint u=as_type<uint>(x);
+    if ((u&0x7f800000u)!=0x7f800000u) u+=0x7fffu+((u>>16u)&1u);
+    return as_type<float>(u&0xffff0000u);
 }
-kernel void kernel_llms_q4g64_kspr5le_xt(constant llms_q4g_ks_args & a [[buffer(0)]], device const char * src0 [[buffer(1)]], device float * dst [[buffer(3)]],
-        device float * part [[buffer(4)]], device const half * xt [[buffer(7)]], threadgroup float * sh [[threadgroup(0)]], uint2 tg [[threadgroup_position_in_grid]],
+kernel void fold_columns(constant llms_q4g_ks_args &a [[buffer(0)]], device const float4 *part [[buffer(4)]],
+                         device float4 *dst [[buffer(3)]], uint2 row [[thread_position_in_grid]]) {
+    const uint size=16u*a.R;
+    const uint column=row.y*size+row.x;
+    if (column>=uint(a.C*a.R)/4u) return;
+    part+=row.y*a.S*size+row.x;
+    float4 v=part[0];
+    for (int s=1;s<a.S;s++)v+=part[s*size];
+    for (int k=0;k<4;k++)v[k]=rounded_bf(v[k]);
+    dst[column]=v;
+}
+kernel void split_columns(constant llms_q4g_ks_args & a [[buffer(0)]], device const char * src0 [[buffer(1)]],
+        device float * part [[buffer(3)]], device const half * xt [[buffer(7)]], threadgroup float * sh [[threadgroup(0)]], uint3 tg [[threadgroup_position_in_grid]],
         ushort tid [[thread_index_in_threadgroup]], ushort sg [[simdgroup_index_in_threadgroup]]) {
-    const int K = a.K, R = a.R, C = a.C, S = a.S, s = (int)tg.y, r0 = (int)tg.x * 64, nb = K / 32; const ulong rowb = (ulong)K / 2 + (ulong)nb * 1;
+    xt+=(ulong)tg.z*a.K*64; part+=(ulong)tg.z*a.S*64*a.R;
+    const int K = a.K, R = a.R, C = 64, S = a.S, s = (int)tg.y, r0 = (int)tg.x * 64, nb = K / 32; const ulong rowb = (ulong)K / 2 + (ulong)nb * 1;
     const int b0 = (int)((long)nb * s / S), b1 = (int)((long)nb * (s + 1) / S);
     threadgroup half * Ws = (threadgroup half *)sh;
     threadgroup half * Xs = Ws + 64 * 40;
@@ -3082,20 +3092,15 @@ kernel void kernel_llms_q4g64_kspr5le_xt(constant llms_q4g_ks_args & a [[buffer(
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
-    for (int p = 0; p < 2; p++) {
-    if (tq == p) for (int i = 0; i < 4; i++) for (int j = 0; j < 4; j++) simdgroup_store(acc[i][j], sh + (j * 8) * 64 + rq * 32 + i * 8, 64, ulong2(0, 0), true);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (int i = tid; i < 32 * 64; i += 128) {
-        const int c = p * 32 + (i >> 6), r = i & 63;
-        if (c < C && r0 + r < R) part[((ulong)s * C + c) * R + r0 + r] = sh[(i >> 6) * 64 + r];
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for(int i=0;i<4;i++)for(int j=0;j<4;j++) {
+        simdgroup_store(acc[i][j],part+(s*64+tq*32+j*8)*R+r0+rq*32+i*8,R,ulong2(0,0),true);
     }
 }
-kernel void kernel_llms_q4g64rb5le_xt(constant llms_q4g_args & a [[buffer(0)]], device const char * src0 [[buffer(1)]], device float * dst [[buffer(3)]],
-        device const half * xt [[buffer(7)]], threadgroup float * sh [[threadgroup(0)]], uint tgx [[threadgroup_position_in_grid]],
+kernel void whole_columns(constant llms_q4g_args & a [[buffer(0)]], device const char * src0 [[buffer(1)]], device float * dst [[buffer(3)]],
+        device const half * xt [[buffer(7)]], threadgroup float * sh [[threadgroup(0)]], uint3 tg [[threadgroup_position_in_grid]],
         ushort tid [[thread_index_in_threadgroup]], ushort sg [[simdgroup_index_in_threadgroup]]) {
-    const int K = a.K, R = a.R, C = a.C, rb = a.rb, r0 = (int)tgx * 64, nb = K / 32; const ulong rowb = (ulong)K / 2 + (ulong)nb * 1;
+    xt+=(ulong)tg.z*a.K*64; dst+=(ulong)tg.z*64*a.R;
+    const int K = a.K, R = a.R, C = 64, rb = a.rb, r0 = (int)tg.x * 64, nb = K / 32; const ulong rowb = (ulong)K / 2 + (ulong)nb * 1;
     threadgroup half * Ws = (threadgroup half *)sh;
     threadgroup half * Xs = Ws + 64 * 40;
     simdgroup_float8x8 acc[4][4];
@@ -3130,18 +3135,11 @@ kernel void kernel_llms_q4g64rb5le_xt(constant llms_q4g_args & a [[buffer(0)]], 
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
-    for (int p = 0; p < 2; p++) {
-    if (tq == p) for (int i = 0; i < 4; i++) for (int j = 0; j < 4; j++) simdgroup_store(acc[i][j], sh + (j * 8) * 64 + rq * 32 + i * 8, 64, ulong2(0, 0), true);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (int i = tid; i < 32 * 64; i += 128) {
-        const int c = p * 32 + (i >> 6), r = i & 63;
-        if (c < C && r0 + r < R) {
-            float v = sh[(i >> 6) * 64 + r];
-            if (rb) { uint bits = as_type<uint>(v); if ((bits & 0x7f800000u) != 0x7f800000u) bits += 0x7fffu + ((bits >> 16u) & 1u); v = as_type<float>(bits & 0xffff0000u); }
-            dst[(ulong)c * R + r0 + r] = v;
-        }
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for(int i=0;i<4;i++)for(int j=0;j<4;j++) {
+        simdgroup_float8x8 v;
+        v.thread_elements()[0]=rounded_bf(acc[i][j].thread_elements()[0]);
+        v.thread_elements()[1]=rounded_bf(acc[i][j].thread_elements()[1]);
+        simdgroup_store(v,dst+(tq*32+j*8)*R+r0+rq*32+i*8,R,ulong2(0,0),true);
     }
 }
 template<short NR0, short KC, short S>
