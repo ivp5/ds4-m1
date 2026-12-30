@@ -1953,7 +1953,7 @@ static int read_text(const int *w, int at, int n, int end, bool resumed, bool ma
     if (!at) now_talk->interior=now_talk->last_tile=0;
     if (at<now_talk->last_tile) now_talk->last_tile=0;
 
-    const int phase=resumed && at==now_talk->last_tile ? now_talk->last_offset : resumed ? at%stretch_ : 0;
+    const int phase=!resumed ? 0 : at==now_talk->last_tile ? now_talk->last_offset : at==now_talk->interior ? at : 0;
     const int edge=!pictures && n>=2*TILE ? at+(n-TILE)/TILE*TILE : 0;
     for (int done=0, many; done<n && !stopped; done+=many, at+=many) {
         const int offset=done?0:phase%stretch_;
