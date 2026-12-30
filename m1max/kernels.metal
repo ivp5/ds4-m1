@@ -7291,12 +7291,32 @@ void kernel_llms_indexer_score_sgm_h_impl(constant ds4_metal_args_glm_indexer_sc
 
                 float acc = 0.0f;
                 for (uint h = 0; h < 32u; h++) acc = acc + max(shmem[row * 32u + h] * args.scale, 0.0f) * weights[h];
-                scores[r0 + row] = acc;
+                if(r0+row>=blk*NR) scores[r0 + row] = acc;
             }
         }
     }
 }
 kernel void kernel_llms_indexer_score_sgm_h_t4(constant ds4_metal_args_glm_indexer_score_one & args, device const char *q, device const float *weights, device const char *indexer_key_cache, device float *scores, threadgroup float *shmem [[threadgroup(0)]], uint tg [[threadgroup_position_in_grid]], uint ntg [[threadgroups_per_grid]], ushort lane [[thread_index_in_simdgroup]], ushort sg [[simdgroup_index_in_threadgroup]]) { kernel_llms_indexer_score_sgm_h_impl<4>(args, q, weights, indexer_key_cache, scores, shmem, tg, ntg, lane, sg); }
+
+kernel void score_octets(constant uint4 &a [[buffer(0)]], device const uint *bits [[buffer(1)]],
+                         device uint *pool [[buffer(2)]], uint2 t [[thread_position_in_grid]]) {
+    const uint n=a.x, groups=(n+7u)>>3;
+    pool+=t.y*(groups+512u);
+    bits+=t.y*n;
+    if (a.y) {
+        const uint i=pool[groups+(t.x>>3)]*8u+(t.x&7u);
+        pool[t.x]=i<n ? bits[i] : ~0u;
+    } else {
+        const uint first=8u*t.x;
+        uint peak=0u;
+        for (uint j=first;j<min(n,first+8u);j++) {
+            const uint u=bits[j];
+            peak=max(peak,(u>>31)?~u:u|0x80000000u);
+        }
+        pool[t.x]=(peak>>31)?peak^0x80000000u:~peak;
+    }
+}
+
 struct llms_topk_args { uint n, k, rows, canary; ulong score_stride, sel_stride; uint mode; };
 static inline uint llms_fkey(float f) { const uint u = as_type<uint>(f); return (u & 0x80000000u) ? ~u : (u | 0x80000000u); }
 kernel void kernel_llms_topk_radix(constant llms_topk_args & a, device const float *scores, device int *selected,
@@ -7345,7 +7365,7 @@ kernel void kernel_llms_topk_radix(constant llms_topk_args & a, device const flo
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if(pass<2u && saturated){prefix-=1u;need=0u;break;}
     }
-    if (a.mode == 1u && n <= 62720u) {
+    if ((a.mode == 1u || a.mode == 2u) && n <= 62720u) {
         device int *out = selected + (ulong)row*a.sel_stride;
         if (all) { for(uint i=tid;i<k;i+=1024u) out[i]=i<n ? (int)i ^ (a.canary && i==0u ? 1:0) : -1; return; }
         const uint lane=tid&31u,sg=tid>>5;
@@ -7388,7 +7408,14 @@ kernel void kernel_llms_topk_radix(constant llms_topk_args & a, device const flo
                 const uint remain=need>tie_before+tbase?need-tie_before-tbase:0u;
                 const bool sel=((gb>>lane)&1u) || (((eb>>lane)&1u) && epre<remain);
                 const uint pos=obase+popcount(gb&lowmask)+min(epre,remain);
-                if(sel) out[pos]=(int)(i0+lane) ^ (a.canary && pos==0u ? 1:0);
+                if(sel) {
+                    uint original=i0+lane;
+                    if(a.mode==2u) {
+                        device const uint *blocks=(device const uint*)s+a.score_stride-512u;
+                        original=blocks[original>>3]*8u+(original&7u);
+                    }
+                    out[pos]=(int)original ^ (a.canary && pos==0u ? 1:0);
+                }
                 tbase+=popcount(eb);obase+=popcount(gb)+min(popcount(eb),remain);
                 if(obase>=finish) break;
             }
