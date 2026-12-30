@@ -73,7 +73,7 @@ enum { SPECIALS = sizeof special / sizeof *special };
 typedef struct { __unsafe_unretained id<MTLBuffer> b; uint64_t at; } place;
 enum { CORE, SPARK, PAIRS, FOLLOWERS, TAUGHT, DENSE, DRAFT, FIRST_LOOK, FILES };
 static struct { const char *name; uint8_t *at; uint64_t bytes; id<MTLBuffer> b; } file[FILES] = {
-    [CORE] = {"DeepSeek-V4.1-Flash-1214.core"}, [SPARK] = {"DeepSeek-V4.1-Flash-1214-DSpark.core"}, [PAIRS] = {"draft/q8.span"}, [FOLLOWERS] = {"draft/next256.dat"}, [TAUGHT] = {"taught/taught1.bin"},
+    [CORE] = {"DeepSeek-V4.1-Flash-1214.core"}, [SPARK] = {"DeepSeek-V4.1-Flash-1214-DSpark.core"}, [PAIRS] = {"draft/q8.span"}, [FOLLOWERS] = {"draft/next256.dat"}, [TAUGHT] = {"taught/taught2.bin"},
     [DENSE] = {"dense/dense6_q4s8e.bin"}, [DRAFT] = {"dense/draft9_q4s8e.bin"}, [FIRST_LOOK] = {"dense/joint_q2s.bin"} };
 static const __fp16 *embedding; static const uint16_t *ngram_kv[2];
 static char pack[1024], fault[512];
@@ -111,7 +111,7 @@ static id<MTLCommandQueue> line_up;
 static id<MTLBuffer> work; static uint64_t work_used;
 static const uint64_t WORK_MOST = 16ull << 30;
 
-enum { FIRST_MIX, SPREAD, MIX_DOWN, PLAIN_NORM, SINKHORN, NORM, NORM_HALF, MATRIX_F16_1, TURN, TURN_TABLE, ANGLES, ROUND, COPY, COPY_HALF, HALVES, POOL_TWO, SCORE_FEW, TOP_FEW, TOP, OCTETS, BLOCK_PEAKS, BLOCK_SCORES, BLOCKS_GONE,
+enum { FIRST_MIX, SPREAD, MIX_DOWN, PLAIN_NORM, SINKHORN, NORM, NORM_HALF, MATRIX_F16_1, TURN, TURN_TABLE, ANGLES, ROUND, COPY, COPY_HALF, HALVES, POOL_TWO, SCORE_FEW, TOP_FEW, TOP, OCTETS, BLOCK_PEAKS, BLOCK_ROWS, BLOCK_SCORES, BLOCKS_GONE,
        BACK, BACK_ALL, BACK_ALL_SUM, NGRAM_ADD, ROUTER, GATE, WAIT, PLANES, BUILD, JOIN, SUM_SIX,
        K2_FIRST, K3_FIRST, K4_FIRST, K5_ONE, K6_ONE, K2_TWO, K3_TWO, K3_GATE_UP, K4_TWO, K5_TWO, K6_TWO, K2_QUERY, K3_QUERY, K4_QUERY, K5_QUERY, K6_QUERY,
        K2_OUT_A, K3_OUT_A, K4_OUT_A, K5_OUT_A, K6_OUT_A, K2_OUT_B, K3_OUT_B, K4_OUT_B, K5_OUT_B, K6_OUT_B, K2_ROUTE, K3_ROUTE, K4_ROUTE, K5_ROUTE, K6_ROUTE, K2_DOWN, K3_DOWN, K4_DOWN, K5_DOWN, K6_DOWN,
@@ -119,13 +119,14 @@ enum { FIRST_MIX, SPREAD, MIX_DOWN, PLAIN_NORM, SINKHORN, NORM, NORM_HALF, MATRI
        FIR_UP_2, FIR_UP_4, FIR_DOWN_2, FIR_DOWN_4,
        MATRIX_F32, RING_MIX, K2_ONE, K3_ONE, K4_ONE, D_BACK, D_BACK_SUM, D_ROUTER, D_UP, D_PLANES, D_DOWN_, D_WORDS, D_WORDS3,
        T_MIX, T_MIX_SUM, T_TURNED, T_SPLIT, T_SPLIT_SUM, T_WHOLE, T_BACK, T_OUT_X, T_OUT_A, T_OUT_B, T_OUT_SUM, T_ROUTE, T_UP_1, T_UP_2, T_UP_4, T_PLANES, T_DOWN, T_NGRAM, T_HIDE, T_PACK, T_SCORES, T_F16_2, T_F16_4, T_ROPE, LEAN, LEAN_FAR, LEAN_ADD, NGRAM_OPEN, ONCE_OUT, MIX_NEXT, SUM_READY, SIZED, LOW_READY, KEYS_READY, QUERY_READY, HEADS_READY, GATE_READY, QUERY_HALVES, LOOK_HALVES, HEADS_HALVES,
-       V_MATRIX, V_ROUND, V_ADD_BIAS, V_NORM, V_THREE, V_LOOK, V_BIAS_ADD, V_SWIGLU, V_ADD, V_THREE_BY_THREE, V_GELU, CURVED_B, KERNELS };
+       V_MATRIX, V_ROUND, V_ADD_BIAS, V_NORM, V_THREE, V_LOOK, V_BIAS_ADD, V_SWIGLU, V_ADD, V_THREE_BY_THREE, V_GELU, CURVED_B, FEW_S16, FEW_S32, FEW_W16, FEW_W32, KERNELS };
 static id<MTLComputePipelineState> kernel[KERNELS];
 static const struct { const char *name; short groups; } kernel_is[KERNELS] = {
+    [FEW_S16] = {"thin_16_0_1"}, [FEW_S32] = {"thin_32_0_1"}, [FEW_W16] = {"thin_16_0_0"}, [FEW_W32] = {"thin_32_0_0"},
     [FIRST_MIX] = {"kernel_llms_hc_pre_fused_rows"}, [SPREAD] = {"kernel_llms_hc_expand4_v4b"}, [MIX_DOWN] = {"kernel_llms_hc_weighted_sum_v4b"},
     [PLAIN_NORM] = {"kernel_rms_norm_f32_4"}, [SINKHORN] = {"kernel_dsv4_hc_split_sinkhorn"}, [NORM] = {"kernel_rms_norm_mul_f32_4_b"}, [NORM_HALF] = {"kernel_rms_norm_mul_f32_4_hx"}, [MATRIX_F16_1] = {"kernel_mul_mv_f16_f32_4", 8},
     [TURN] = {"kernel_llms_dsv41_rope_rows"}, [TURN_TABLE] = {"kernel_llms_dsv41_rope_tab"}, [ANGLES] = {"kernel_llms_rope_table"}, [ROUND] = {"kernel_dsv41_quantize"}, [COPY] = {"kernel_cpy_contig_f16_f16_bits_4"}, [COPY_HALF] = {"kernel_cpy_contig_f32_f16_4"},
-    [HALVES] = {"kernel_llms_f32_to_f16_rows", 1}, [POOL_TWO] = {"kernel_dsv41_pool2"}, [SCORE_FEW] = {"kernel_glm_indexer_score_one_direct"}, [TOP_FEW] = {"kernel_argsort_f32_i32_desc_shuffle"}, [TOP] = {"kernel_llms_topk_radix"}, [OCTETS] = {"score_octets"}, [BLOCK_PEAKS] = {"block_peaks"}, [BLOCK_SCORES] = {"block_scores"}, [BLOCKS_GONE] = {"blocks_gone"},
+    [HALVES] = {"kernel_llms_f32_to_f16_rows", 1}, [POOL_TWO] = {"kernel_dsv41_pool2"}, [SCORE_FEW] = {"kernel_glm_indexer_score_one_direct"}, [TOP_FEW] = {"kernel_argsort_f32_i32_desc_shuffle"}, [TOP] = {"kernel_llms_topk_radix"}, [OCTETS] = {"score_octets"}, [BLOCK_PEAKS] = {"block_peaks"}, [BLOCK_ROWS] = {"block_rows"}, [BLOCK_SCORES] = {"block_scores"}, [BLOCKS_GONE] = {"blocks_gone"},
     [BACK] = {"llms_mqa7_partial"}, [BACK_ALL] = {"kernel_llms_att2_r16qjh16"}, [BACK_ALL_SUM] = {"kernel_llms_att_reduce_v3"}, [NGRAM_ADD] = {"kernel_llms_engram_add_par"},
     [ROUTER] = {"llms_router41"}, [GATE] = {"kernel_swiglu_flat_f32_hx"}, [WAIT] = {"llms_db_wait"}, [PLANES] = {"kernel_llms_bs64_xplanes_par"}, [BUILD] = {"kernel_build749"}, [JOIN] = {"llms_join713"}, [SUM_SIX] = {"llms_sum6_add"},
     [K2_FIRST] = {"kernel_llms_q4l_mv_k2_r4_bxh_d2s", 258}, [K3_FIRST] = {"kernel_llms_q4l_mv_k3_d2s_a8b4", 258}, [K4_FIRST] = {"kernel_llms_q4l_mv_k4_d2s_a4b4", 258}, [K5_ONE] = {"kernel_llms_q4l_mv_k5_r4_bxh", 258}, [K6_ONE] = {"kernel_llms_q4l_mv_k6_r4_bxh", 258},
@@ -189,6 +190,7 @@ typedef struct {
     float nats[LONGEST]; double nats_before[LONGEST + 1], saved_leave[LONGEST], pending_leave; uint8_t copy_kind[LONGEST]; uint32_t evidence[LONGEST]; int own_since, new_until[LONGEST + 1];
     int lag_held, list_go; double list_hold;
     struct { int start, last; double leave; } small[4]; int small_n, pending_at, pending_start;
+    int recent_pos[64][5];
     int word_was[64], last_was[64]; bool plain_word[64];
     float shy; bool shown[WORDS]; int shown_all[WORDS], shown_n;
     int bare[BARE], bare_before[BARE], bare_last[HEADS_B], bare_n;
@@ -514,7 +516,7 @@ static const char *files_open(const char *model) {
     gpu = MTLCreateSystemDefaultDevice(); line_up = [gpu newCommandQueue]; if (!line_up) return bad("this Mac has no GPU for Metal");
     work_at = mmap(NULL, WORK_MOST, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE | MAP_NORESERVE, -1, 0); if (work_at == MAP_FAILED) return bad("no memory for the work of the GPU");
     for (int i = 0; i < FILES; i++) {
-        snprintf(path, sizeof path, "%s/%s", pack, file[i].name); const int fd = open(path, O_RDONLY);
+        snprintf(path, sizeof path, "%s/%s", pack, file[i].name); int fd = open(path, O_RDONLY); if (i == TAUGHT && fd < 0) snprintf(path, sizeof path, "%s/taught/taught1.bin", pack), fd = open(path, O_RDONLY);
         if (i == TAUGHT && !(taught = fd >= 0)) { if (fd >= 0) close(fd); continue; }
         if (fd < 0 || fstat(fd, &st)) return bad("%s is missing: make deepseek-setup fetches it", path);
         file[i].bytes = (uint64_t)st.st_size; file[i].at = mmap(NULL, file[i].bytes, PROT_READ, MAP_SHARED, fd, 0); close(fd);
@@ -695,7 +697,6 @@ static void say_flag(uint32_t v) { flag_said = v; __atomic_store_n(at_(flag), v,
 static uint64_t late_reads, soon_reads;
 static double stood_by[5][4]; static uint64_t stood_by_n[5][4]; static int stood_what, stood_beside, stood_fresh; static float stood_part;
 static double stood_ms, stood_from; static uint64_t stood_n;
-static double urgent_at;
 static int hand;
 static bool place_free(void) { while (hand < places && holds[hand] >= 0) hand++; return hand < places; }
 static void lies_at(int32_t e, int32_t p) { const uint64_t at = slab_gpu[p / SLAB] + (uint64_t)(p % SLAB) * EXPERT; ((uint64_t *)at_(gate_table))[e] = at; ((uint64_t *)at_(up_table))[e] = at + GATE_UP; ((uint64_t *)at_(down_table))[e] = at + 2 * GATE_UP; }
@@ -722,7 +723,7 @@ static bool line_goes(int i, uint32_t most) {
     const int32_t x = flying[i].expert, p = flying[i].place; const uint32_t got = flying[i].got, n = EXPERT - got < most ? EXPERT - got : most;
     flying[i].io = (struct aiocb){.aio_fildes = expert_file[x / NAMES], .aio_offset = (off_t)(x % NAMES) * EXPERT + got, .aio_buf = slab_at[p / SLAB] + (uint64_t)(p % SLAB) * EXPERT + got, .aio_nbytes = n, .aio_sigevent.sigev_notify = SIGEV_NONE};
     if (aio_read(&flying[i].io)) { if (errno == EAGAIN) return false; die("the drive takes no read: %s", strerror(errno)); }
-    flying[i].asked = n; read_bytes += n; if (flying[i].kind == URGENT) urgent_at = clock_ms(); return true;
+    flying[i].asked = n; read_bytes += n; return true;
 }
 static void bring(void) {
     while (lines_of[LATE] < late_lines && first_at < first_n && lines_of[URGENT] + lines_of[SOON] < FLYING / 2) { const int32_t x = first_ones[first_at++]; if (!place_free()) first_at = first_n; else if (place_of[x] < 0) open_line(x, LATE); }
@@ -750,8 +751,16 @@ static void plan_of(uint32_t *r, const uint16_t (*g)[6], int n) {
     if (!n) { r[16] = UINT32_MAX; r[17] = 0; }
     for (int i = 0; i < n; i++) for (int j = 0; j < 6; j++) r[16 + 10 * i + j] = g[i][j];
 }
+static uint8_t far_names[2][NAMES];
 static int together = 4;
 static int filling;
+static void drop_line(int j) {
+    used_at[flying[j].place] = 0; if (flying[j].asked || (flying[j].got && lines_of[LATE] < LATE_MOST)) { lines_of[URGENT]--; lines_of[LATE]++; flying[j].kind = LATE; return; }
+    line_back(j);
+}
+static void release_unused(int l) {
+    for (int j = 0; j < FLYING; j++) if (flying[j].expert >= 0 && flying[j].kind == URGENT && foretold[flying[j].expert] && flying[j].expert / NAMES <= l) {  drop_line(j); }
+}
 static void serve(void) {
     const int l = open_layer, k = open_rows - filling; int32_t *id = (int32_t *)at_(picked); static uint16_t g[2][36][6]; int n[2] = {0, 0}, last[2][2 * NAMES]; uint32_t *r = at_(plans) + (uint64_t)(box_ticket & (BOOK - 1)) * 2 * PLAN;
     busy_since = ++clock_of_layers; open_missing = 0; memset(last, -1, sizeof last); if (!l) rows_written += (uint32_t)k; if (filling) memset(id + 6 * k, -1, 24);
@@ -766,12 +775,9 @@ static void serve(void) {
         g[late][j][2 + g[late][j][1]++] = (uint16_t)i;
     }
     open_missing = 0; for (int q = l * NAMES; q < (l + 1) * NAMES; q++) waits_for[q % NAMES] = false; for (int i = 0; i < n[1]; i++) if (!waits_for[g[1][i][0]]) { waits_for[g[1][i][0]] = true; open_missing++; }
+    release_unused(l);
     plan_of(r, g[0], n[0]); plan_of(r + PLAN, g[1], n[1]); bring();
     if (open_missing) stood_from = clock_ms(), stood_n++, stood_what = open_missing < 4 ? open_missing : 4, stood_beside = lines_of[LATE] + lines_of[SOON] < 3 ? lines_of[LATE] + lines_of[SOON] : 3; say_flag(2 * box_ticket + (open_missing ? 1 : 2));
-}
-static void drop_line(int j) {
-    used_at[flying[j].place] = 0; if (flying[j].asked || (flying[j].got && lines_of[LATE] < LATE_MOST)) { lines_of[URGENT]--; lines_of[LATE]++; flying[j].kind = LATE; return; }
-    line_back(j);
 }
 static void foresee(int l, int name) {
     const int32_t e = l * NAMES + name; if (place_of[e] >= 0 || lines_of[URGENT] >= sight_queue || lines_of[URGENT] + lines_of[SOON] + lines_of[LATE] >= FLYING / 2) return;
@@ -783,10 +789,11 @@ static void first_ahead(int word) {
     bring();
 }
 static void look_ahead(int l, int k) {
-    for (int j = 0; j < FLYING; j++) if (flying[j].expert >= 0 && flying[j].kind == URGENT && foretold[flying[j].expert] && flying[j].expert / NAMES <= l) drop_line(j);
     memset(foretold + l * NAMES, 0, NAMES); if (!look_set || wait_for_all) return; static float claim[NAMES], root[NAMES], rank[NAMES];
+    int next=-1;float worth=0;
     for (int g = LOOKS - 1; g >= 0; g--) {
         const int to = l + lead[g]; if (!(look_set >> g & 1) || to >= LAYERS) continue; const float *bias = (const float *)at_(router_bias[to]), *base = sight_base[g][l]; float most; vDSP_maxv(bias, 1, &most, NAMES); memset(claim, 0, sizeof claim);
+        if(!g) memset(far_names[l&1],0,NAMES);
         for (int r = 0; r < k; r++) {
             const float *y_ = (const float *)at_(ahead[l & 1]) + (size_t)(g * ROWS + r) * NAMES; int six[6], n = 0; float all = 0;
             for (int e = 0; e < NAMES; e++) {
@@ -794,17 +801,52 @@ static void look_ahead(int l, int k) {
                 int j = n < 6 ? n++ : 6; if (j == 6) { if (rank[six[5]] >= y) continue; j = 5; } while (j && rank[six[j - 1]] < y) six[j] = six[j - 1], j--; six[j] = e;
             }
             for (int i = 0; i < 6; i++) all += root[six[i]]; if (all > 0) for (int i = 0; i < 6; i++) { const float s = root[six[i]] / all; claim[six[i]] += row_worth[r] * row_reach[r] * s * s * dear[to * NAMES + six[i]]; }
+
+            if ((look_set & 3) == 3) {
+                int32_t name[6]; float score[6], sum=0; int top=-1; bool available=false;
+                for (int i=0;i<6;i++) name[i]=six[i],score[i]=root[six[i]];
+                without_light(name,score);
+                for (int i=0;i<6;i++) if(name[i]>=0) {
+                    if (!g) far_names[l&1][name[i]] |= 1u<<r;
+                    available |= here(to*NAMES+name[i]);
+                    if (top<0 || score[i]>score[top]) top=i;
+                    sum+=score[i];
+                }
+                if(g && l>=2 && sum>0) {
+                    const bool inside=row_inside[r]==2||(row_inside[r] && to>=inside_from && to<inside_to);
+                    const float part=row_inside[r]==2?again_share:inside_share;
+                    for(int i=0;i<6;i++) if(name[i]>=0 && (far_names[l&1][name[i]] & (1u<<r))
+                            && ((inside && score[i]>=part*sum) || (!available && i==top)) && !here(to*NAMES+name[i])) {
+                        float value=score[i]/sum*row_reach[r];
+                        if(value>worth) worth=value,next=name[i];
+                    }
+                }
+            }
         }
         for (;;) { int e = 0; for (int i = 1; i < NAMES; i++) if (claim[i] > claim[e]) e = i; if (claim[e] < sight_floor * price * price || lines_of[URGENT] >= sight_queue) break; foresee(to, e); claim[e] = 0; }
+    }
+    if (next>=0 && lines_of[URGENT]<2 && !here((l+2)*NAMES+next)) {
+        foresee(l+2,next);
     }
     bring();
 }
 static double heard_at, usual[LAYERS + 1][ROWS + 1]; static int run_of; static bool awake, slept, unsure; static uint64_t overslept, naps;
 int ds4_idle_fd = -1; void (*ds4_idle_soon)(void); bool (*ds4_spare)(void), ds4_keys;
+static const struct aiocb *in_progress[FLYING];
+static const struct timespec service_again = {0, 4000000};
 static void rest(void) {
     if (ds4_idle_soon) ds4_idle_soon();
-    double left = (open_missing ? urgent_at + 1.3 * open_missing : heard_at + usual[open_layer][run_of] - .12) - clock_ms(); const bool drive = lines_of[URGENT] + lines_of[SOON] + lines_of[LATE] > (open_missing ? open_missing : 0);
-    if (awake || left < .06 || (unsure && !open_missing)) { __asm__ volatile("wfe"); slept = false; return; }
+    if (open_missing && !awake) {
+        int count=0;
+        for(int i=0; i<FLYING; i++) if(flying[i].asked && flying[i].kind==URGENT) in_progress[count++]=&flying[i].io;
+        if(count) {
+            aio_suspend(in_progress,count,&service_again);
+            slept=true;
+            return;
+        }
+    }
+    double left = (heard_at + usual[open_layer][run_of] - .12) - clock_ms(); const bool drive = lines_of[URGENT] + lines_of[SOON] + lines_of[LATE] > (open_missing ? open_missing : 0);
+    if (awake || open_missing || left < .06 || unsure) { __asm__ volatile("wfe"); slept = false; return; }
     if (drive && left > .3) left = .3; mach_wait_until(mach_absolute_time() + (uint64_t)((left < 4 ? left : 4) * 24000)); slept = true; naps++;
 }
 static void learn(double t) {
@@ -830,15 +872,16 @@ static bool spare(void) {
 }
 static bool hear(void) {
     bool news = hear_drive();
-    bring();
     if (open_layer < LAYERS && !open_missing) {
         const uint32_t *b = at_(box) + 32 + 16 * (box_ticket & 31), np = (uint32_t)(NAMES * open_rows), ns = (uint32_t)(6 * open_rows); uint32_t sum = 0, is = 0;
-        for (int r = 0; r < open_rows; r++) { if (__atomic_load_n(b + 2 * r, __ATOMIC_ACQUIRE) != box_ticket) return news; sum += b[2 * r + 1]; }
+        for (int r = 0; r < open_rows; r++) { if (__atomic_load_n(b + 2 * r, __ATOMIC_ACQUIRE) != box_ticket) goto refill; sum += b[2 * r + 1]; }
         for (uint32_t i = 0; i < np; i++) is += mixed(at_(odds)[i], i);
         for (uint32_t i = 0; i < ns; i++) is += mixed(at_(picked)[i], np + i) + mixed(at_(picked_weight)[i], np + ns + i);
-        if (is != sum) return news;
-        const int l = open_layer, k = open_rows; learn(clock_ms()); serve(); look_ahead(l, k - filling); if (!open_missing) { box_ticket++; open_layer++; } news = true;
+        if (is != sum) goto refill;
+        const int l = open_layer, k = open_rows; learn(clock_ms()); serve(); look_ahead(l, k - filling); if (!open_missing) { box_ticket++; open_layer++; } return true;
     }
+refill:
+    bring();
     return news;
 }
 
@@ -979,11 +1022,15 @@ static void by_eight(int step, uint32_t n, uint32_t rows, uint64_t from, uint64_
 }
 
 enum { BLOCKS = 2048, BLOCK_ROOM = 9 * BLOCKS * 4 };
-static bool narrow(int o, uint32_t n) { return o == 3 && n > 8 * BLOCKS && n <= 8 * 62720; }
+static bool narrow(int o, uint32_t n) { return o == 3 && n > 8 * BLOCKS && n <= LONGEST; }
 static void blocks_kept(int step, uint32_t n, const uint32_t *own, uint32_t rows, uint64_t from, uint64_t space, uint64_t list) {
     const uint32_t g = (n + 7) / 8, a[10] = {g, BLOCKS, rows, 0, g, 0, BLOCKS, 0, 1, 0};
     if (!step) { K(BLOCK_PEAKS); C(0, &n, 4); C(1, own, 4 * (size_t)rows); B(2, index_scores, from); B(3, t_out, (5 << 20) + space); E(g, rows, 1, 256); }
     else { K(TOP); C(0, a, 40); B(1, t_out, (5 << 20) + space); B(2, block_list, list); T(16448); G(rows, 1, 1, 1024, 1, 1); }
+}
+
+static void block_rows(uint32_t n, uint32_t rows, uint64_t from, uint64_t space, uint64_t list) {
+    K(BLOCK_ROWS); C(0,&n,4); B(1,index_scores,from); B(2,block_list,list); B(3,t_out,space); E(8*BLOCKS,rows,1,256);
 }
 static void blocks_scored(const void *args, uint32_t rows, uint64_t question, uint64_t weight, place keys, uint64_t space, uint64_t list) {
     K(BLOCK_SCORES); C(0, args, 20 * (size_t)rows); B(1, t_pack, question); B(2, index_radius_of, weight); B(3, keys, 0); B(4, t_out, space); B(5, block_list, list); T(4096); G(BLOCKS / 4, rows, 1, 32, 1, 1);
@@ -1045,7 +1092,7 @@ static void looking_back(int l, int k, bool rank) {
             K(few ? SCORE_FEW : T_SCORES); C(0, v, 20); B(1, few ? index_query : t_pack, (few ? 16384 : 8192) * R); B(2, index_radius_of, 128 * R); B(3, long_index[o], 0); B(4, index_scores, 4 * (uint64_t)longest_text * R); if (!few) C(5, w, 8); T(few ? 528 : 4096); G(few ? s : (s + 31) / 32, 1, 1, 32, few ? 4 : 1, 1);
         }
         begun = false; ROWS_(STORED && gone_n[o != 3]) { const uint32_t s = STORED; STEP; if (ABOVE) { K(BLOCKS_GONE); B(0, t_out, BLOCK_ROOM * R); B(1, block_list, 8192 * R); } else { K(ONCE_OUT); C(0, &s, 4); B(1, index_scores, 4 * (uint64_t)longest_text * R); } B(2, gone_list[o != 3], 0); E((uint64_t)gone_n[o != 3], 1, 1, 256); }
-        for (int step = 0; step < 2 && l == 20; step++) { begun = false; ROWS_(narrow(o, STORED)) { const uint32_t s = STORED; STEP; blocks_kept(step, s, &s, 1, 4 * (uint64_t)longest_text * R, (R << 18), 8192 * R); } }
+        for (int step = 0; step < 2 && l == 20; step++) { begun = false; ROWS_(narrow(o, STORED)) { const uint32_t s = STORED; STEP; blocks_kept(step, s, &s, 1, 4 * (uint64_t)longest_text * R, R * (LONGEST / 8) * 4, 8192 * R); } }
 
         bool grouped=false;
         for(int phase=0;phase<(grouped?4:1);phase++) {
@@ -1053,7 +1100,11 @@ static void looking_back(int l, int k, bool rank) {
             ROWS_(STORED) {
                 const uint32_t s=STORED, take=TAKEN;
                 if(ABOVE) { if(!phase) { STEP; blocks_chosen(1,BLOCK_ROOM*R,chosen,2048*R); } }
-                else if(group_scores(s,take)) {
+                else if(l==20 && s>=65536 && narrow(o,s) && take==CHOSEN) {
+                    grouped=true;
+                    if(!phase) { STEP; block_rows(s,1,4*R*longest_text,BLOCK_ROOM*R,8192*R); }
+                    else if(phase==1) { STEP; blocks_chosen(1,BLOCK_ROOM*R,chosen,2048*R); }
+                } else if(group_scores(s,take)) {
                     grouped=true;
                     const uint64_t space=4*R*(LONGEST/8+CHOSEN);
                     STEP; by_eight(phase,s,1,4*R*longest_text,space,chosen,2048*R);
@@ -1168,12 +1219,12 @@ static void pass(int k, uint32_t ticket) {
         next_half(k, l, streams[0], split_attn, streams[1], ffn_norm[l]);
         matrix_args(say, WIDE, NAMES, 5280, 1, rows, s->ro[1]); K(s->route); C(0, say, 112); B(1, router8[l], 0); B(2, normed, 0); B(3, scores, 0); T(s->ro[2]); G(s->ro[0], 1, 1, 32, 4, 1);
         for (int g = 0; g < LOOKS; g++) if (look_set >> g & 1 && l + lead[g] < LAYERS) { beside = true; K(s->route); C(0, say, 112); B(1, sight8[g][l], 0); B(2, normed, 0); B(3, ahead[l & 1], (uint64_t)g * ROWS * NAMES * 4); T(s->ro[2]); G(s->ro[0], 1, 1, 32, 4, 1); }
+        ask_experts(l, k, ticket + (uint32_t)l); encoder();
         beside = true; two_matrices(k, k == 3 ? K3_GATE_UP : s->two, INNER, INNER, shared_gate[l], shared_up[l], low, (place){low.b, low.at + TILE * INNER * 4}, streams[1], ffn_mix[l], ffn_mix_scale[l], ffn_mix_base[l], split_ffn, s->gu);
         const uint32_t p_[4] = {rows, WIDE, 6, 3};
         beside = true; K(PLANES); B(0, normed, 0); B(1, planes_a, 0); B(2, planes_b, 0); C(3, p_, 16); E(WIDE * R, 1, 1, 256);
-        lean_look(l, L_GATE, normed, k); lean_look(l, L_UP, normed, k); beside = false; ask_experts(l, k, ticket + (uint32_t)l);
-        beside = true; K(GATE_READY); B(0, low, 0); B(1, low, TILE * INNER * 4); B(2, low, TILE * INNER * 8); B(3, half, 0); B(4, far_of(L_GATE), 0); B(5, far_of(L_UP), 0); B(6, turned_by(l, L_GATE), 0); B(7, turned_by(l, L_UP), 0); C(8, &with_, 4); E(INNER, R, 1, 256);
-        encoder();
+        lean_look(l, L_GATE, normed, k); lean_look(l, L_UP, normed, k); beside = false;
+        K(GATE_READY); B(0, low, 0); B(1, low, TILE * INNER * 4); B(2, low, TILE * INNER * 8); B(3, half, 0); B(4, far_of(L_GATE), 0); B(5, far_of(L_UP), 0); B(6, turned_by(l, L_GATE), 0); B(7, turned_by(l, L_UP), 0); C(8, &with_, 4); E(INNER, R, 1, 256);
         matrix(s->down, INNER, WIDE, shared_down[l], half, next_x, k, s->dn[1], s->dn[2], s->dn[0], 32, 4); lean_look(l, L_DOWN, (place){low.b, low.at + TILE * INNER * 8}, k);
         experts(l, k, s->up_x, s->down_x, ticket + (uint32_t)l);
 
@@ -1292,9 +1343,10 @@ static void every_word(const float *z,cut *c) {
     settle(c,0);
 }
 static void cut_of_model(const float *z, cut *c) {
-    if(temperature>0&&(min_p<=0||(top_p<1&&top_k>0))){every_word(z,c);return;}
+    const bool prefix=temperature==1 && !top_k && min_p==0 && top_p>0 && top_p<1;
+    if(!prefix&&temperature>0&&(min_p<=0||(top_p<1&&top_k>0))){every_word(z,c);return;}
     float32x4_t m = vdupq_n_f32(-INFINITY); for (int i = 0; i < WORDS; i += 4) m = vmaxq_f32(m, vld1q_f32(z + i));
-    const float top = vmaxvq_f32(m), low = temperature > 0 ? top - 16 * temperature : top, edge = min_p > 0 && temperature > 0 ? top + temperature * logf(min_p) - 1e-3f : low; const float32x4_t e = vdupq_n_f32(edge); c->n = 0; c->most = 1;
+    const float top = vmaxvq_f32(m), low = temperature > 0 ? top - 16 * temperature : top, edge = prefix ? top-logf((float)CUT) : min_p > 0 && temperature > 0 ? top + temperature * logf(min_p) - 1e-3f : low; const float32x4_t e = vdupq_n_f32(edge); c->n = 0; c->most = 1;
 
     double mass=0;
     if(temperature>0&&top_p<1){
@@ -1306,6 +1358,16 @@ static void cut_of_model(const float *z, cut *c) {
     }
     for (int i = 0; i < WORDS; i += 16) { const uint32x4_t a = vorrq_u32(vcgeq_f32(vld1q_f32(z + i), e), vcgeq_f32(vld1q_f32(z + i + 4), e)), b = vorrq_u32(vcgeq_f32(vld1q_f32(z + i + 8), e), vcgeq_f32(vld1q_f32(z + i + 12), e)); if (vmaxvq_u32(vorrq_u32(a, b))) for (int j = i; j < i + 16; j++) if(z[j]>=edge){if(! (temperature>0)){c->id[0]=j;c->n=1;c->p[0]=1;return;}
             if(c->n==CUT){every_word(z,c);return;}insert(c,CUT,j,z[j]);} }
+    if(prefix){
+
+        double need=mass*top_p, sum=0;
+        for(int i=0;i<c->n;i++){
+            sum+=expf(c->p[i]-top);
+            if(fabs(sum-need)<=mass*1.e-5)break;
+            if(sum>need) { settle(c,mass); c->most=1.0/mass; return; }
+        }
+        every_word(z,c);return;
+    }
     if (temperature > 0) settle(c,mass); else { c->n = 1; c->p[0] = 1; }
 }
 static bool echo_of(int a, int b) {
@@ -1427,7 +1489,7 @@ static const char *lay_memory(int longest) {
     plans = room(BOOK * 2 * PLAN * 4); flag = room(64); flag_marks = room(64); box = room(4096); words_of_rows = room(t * 4); not_first = room(1028); for (int i = 1; i < 257; i++) ((uint32_t *)at_(not_first))[i] = 1; gate_table = room(LAYERS * NAMES * 8); up_table = room(LAYERS * NAMES * 8); down_table = room(LAYERS * NAMES * 8);
     steer = room(LAYERS * WIDE * f); own_ways = room(LAYERS * WIDE * f); longest_text = longest; index_scores = room(ROWS * (uint64_t)longest * f > 34 << 20 ? ROWS * (uint64_t)longest * f : 34 << 20);
     talk_lay(&first_talk, longest);
-    for (int j = 0; j < 2; j++) ahead[j] = room(LOOKS * ROWS * NAMES * f); for (int l = 0; l < LAYERS; l++) { router8[l] = room(NAMES * 5280ull); for (int g = 0; g < LOOKS; g++) if (l + lead[g] < LAYERS) sight8[g][l] = room(NAMES * 5280ull); if (taught && l > 5) directions[l] = room(215808 * 4); sizes[l] = room(3 * WIDE * 4); } lean_far = room(LEANS * TILE * 64);
+    for (int j = 0; j < 2; j++) ahead[j] = room(LOOKS * ROWS * NAMES * f); for (int l = 0; l < LAYERS; l++) { router8[l] = room(NAMES * 5280ull); for (int g = 0; g < LOOKS; g++) if (l + lead[g] < LAYERS) sight8[g][l] = room(NAMES * 5280ull); if (taught && l > 5) directions[l] = room(215808 * 4); sizes[l] = room(4 * WIDE * 4); } lean_far = room(LEANS * TILE * 64);
     for (int g = 0; g < NGRAMS; g++) ngram_raw[g] = room(GRAM_ROWS * NGRAM_COLUMNS * NGRAM_ROW);
     for (int g = 0; g < NGRAMS; g++) ngram8[g] = room(6144ull * 25600 + 6144 * 25600 / 1024);
     for (int r = 0; r < 256; r++) memcpy(at_(split_first) + 4 * r, (float[4]){1, 0, 0, 0}, 16);
@@ -1557,7 +1619,7 @@ static const char *engine_start(const char *model, const char *kernels, int long
         for (int c = 0; c < NGRAM_COLUMNS; c++) { gram_column[g][c] = off; off += ngram_prime[g][c] * NGRAM_ROW; }
         const int e = ngram_to_8(ngram_kv[g], (uint8_t *)at_(ngram8[g]), (int8_t *)at_(ngram8[g]) + 157286400); if (e) return bad("the n-gram projection does not fit eight bits (%d)", e); }
     for (int l = 0; l < LAYERS; l++) {
-        const uint32_t *w = router_from[l]; uint16_t *to = (uint16_t *)at_(router[l]); float *size = (float *)at_(sizes[l]); for (int i = 0; i < 3 * WIDE; i++) size[i] = 1;
+        const uint32_t *w = router_from[l]; uint16_t *to = (uint16_t *)at_(router[l]); float *size = (float *)at_(sizes[l]); for (int i = 0; i < 4 * WIDE; i++) size[i] = i < 3 * WIDE;
         if (taught) {
             static float changed[NAMES * WIDE]; const uint8_t *t = file[TAUGHT].at + (uint64_t)l * (file[TAUGHT].bytes / LAYERS); const __fp16 *an = (const __fp16 *)t, *step = an + 2 * WIDE; const int8_t *q = (const int8_t *)(step + NAMES);
             for (int h = 0; h < 2; h++) { float *n = (float *)at_(h ? ffn_norm[l] : attn_norm[l]); for (int i = 0; i < WIDE; i++) n[i] += (float)an[h * WIDE + i] * fabsf(n[i]); }
@@ -1565,6 +1627,7 @@ static const char *engine_start(const char *model, const char *kernels, int long
             if (l > 5) memcpy(at_(directions[l]), q + NAMES * WIDE, 215808 * 4); w = (const uint32_t *)changed;
             const __fp16 *more = (const __fp16 *)(q + NAMES * WIDE + 215808 * 4); if (file[TAUGHT].bytes / LAYERS >= (uint64_t)((const uint8_t *)more - t) + 34304) {
                 float *a = (float *)at_(query_norm[l]), *b = (float *)at_(keyval_norm[l]); for (int i = 0; i < QUERY; i++) a[i] += (float)more[i] * fabsf(a[i]); for (int i = 0; i < KEYVALUE; i++) b[i] += (float)more[QUERY + i] * fabsf(b[i]); for (int i = 0; i < 3 * WIDE; i++) size[i] += (float)more[QUERY + KEYVALUE + i]; }
+            if (file[TAUGHT].bytes / LAYERS >= (uint64_t)((const uint8_t *)more - t) + 34304 + 2 * WIDE) for (int i = 0; i < WIDE; i++) size[3 * WIDE + i] = (float)more[QUERY + KEYVALUE + 3 * WIDE + i];
         }
         router_to_8(w, (int8_t *)at_(router8[l])); for (int i = 0; i < NAMES * WIDE; i++) to[i] = (uint16_t)((w[i] + 0x7fff + (w[i] >> 16 & 1)) >> 16); }
     static const uint32_t near_[32] = {0x3f800000, 0x3f3ff911, 0x3f0ff59a, 0x3ed7e89b, 0x3ea1e89b, 0x3e72d423, 0x3e361887, 0x3e088d77, 0x3dcccccd, 0x3d99940d, 0x3d6655c2, 0x3d2cba15, 0x3d0186e3, 0x3cc2434f, 0x3c91ad39, 0x3c5a7bf2, 0x3c23d70a, 0x3bf5b9b0, 0x3bb8449c, 0x3b8a2e77, 0x3b4f3e38, 0x3b1b690d, 0x3ae91528, 0x3aaec98e, 0x3a83126f, 0x3a44948c, 0x3a136a16, 0x39dd1725, 0x39a5cb60, 0x3978a815, 0x393a7753, 0x390bd472},
@@ -1639,7 +1702,16 @@ static void mark_lap(int last, int lag) {
     for (int i = last; i > last - lag && i > 0 && !(copy_kind[i] & GOES_ROUND); i--) copy_kind[i] |= GOES_ROUND;
 }
 static void record_cost(int at, float cost) {
-    const int w = history[at], i_ = at & 63; word_was[i_] = word_last[w]; plain_word[i_] = saved_leave[at]>=0 && !(evidence[at] & 0x7fffffffu);
+    const int w = history[at], i_ = at & 63;
+
+    int *dst=now_talk->recent_pos[at&63], used=1;
+    dst[0]=at+1;
+    if(at) {
+        const int *prev=now_talk->recent_pos[(at-1)&63];
+        for(int j=0;j<5 && used<5 && prev[j];j++) if(history[prev[j]-1]!=w) dst[used++]=prev[j];
+    }
+    if(used<5) dst[used]=0;
+    word_was[i_] = word_last[w]; plain_word[i_] = saved_leave[at]>=0 && !(evidence[at] & 0x7fffffffu);
     if (saved_leave[at]<0) own_since=at+1;
     if (evidence[at] & 0x7fffffffu) short_leave(at, (int)(evidence[at] & 0x7fffffffu) - 1, saved_leave[at], true);
     word_last[w] = at + 1; nats[at] = cost; nats_before[at + 1] = nats_before[at] + cost; copy_kind[at] = 0; source[at] = -1; chain[at] = at + 1; new_until[at + 1] = new_until[at] + 1; if (at < 15) return;
@@ -1708,7 +1780,11 @@ static void held_open(cut *c, const float *z, const int *kind, int k, double hol
 }
 static void circle_held(int at, const float *z, cut *c) {
     if (!(temperature > 0) || !circles_on) return; const int go = c->id[0]; double hold = 0; int kind[4], k = 0, i = at - 1;
-    for (; i >= own_from; i--) if (!one_of(kind, k, history[i])) { if (k == 4) break; kind[k++] = history[i]; }
+    if(at>own_from) {
+        const int *last=now_talk->recent_pos[(at-1)&63];
+        while(k<4 && last[k]>own_from) { kind[k]=history[last[k]-1]; k++; }
+        i=(k==4 && last[4]>own_from ? last[4] : own_from)-1;
+    }
     if (at - i > 24 && one_of(kind, k, go)) {
         double all = 1 + all_others(z, go), stay = 0; for (int j = 0; j < k; j++) stay += exp(z[kind[j]] - z[go]); double leave = fmax(0, all - stay) / all; pending_at = at; pending_start = i + 1; pending_leave = leave;
         leave = short_leave(at, pending_start, leave, false); if (leave > 0) held_open(c, z, kind, k, leave); return;
@@ -1721,7 +1797,7 @@ static const float *shyly(const float *z, int at, int r) {
     for (int i = 0; i <= r; i++) { const int w = history[at + i]; bool twice = shown[w]; for (int j = 0; j < i && !twice; j++) twice = history[at + j] == w; if (!twice) draw_scores[w] -= shy; } return draw_scores;
 }
 
-static float row_price = .42f, stands_from; static bool stands_coin, loose_now; static uint64_t rounds, guessed, stood; static double ms_draft, ms_draw, ms_check;
+static float row_price = .36f, stands_from; static bool stands_coin, loose_now; static uint64_t rounds, guessed, stood; static double ms_draft, ms_draw, ms_check;
 static void word_into(int w, float *to) { const __fp16 *e = embedding + (uint64_t)w * WIDE; for (int i = 0; i < WIDE; i++) to[i] = (float)e[i]; for (int s = 1; s < STREAMS; s++) memcpy(to + s * WIDE, to, WIDE * 4); }
 static void row_into(int at, float *to) { const int i = pictures ? picture_of(at) : -1; if (i < 0 || !picture[i].rows) { word_into(history[at], to); return; } const float *e = picture[i].rows + (uint64_t)(at - picture[i].at) * WIDE; for (int s = 0; s < STREAMS; s++) memcpy(to + s * WIDE, e, WIDE * 4); }
 static int known[LONGEST];
@@ -1843,8 +1919,8 @@ static int round_ends(const set_out *b, const float *rows, bool alone, bool care
         if (r == n && !held) { float x = throw_dice(); w = p->id[p->n - 1]; for (int i = 0; i < p->n; i++) if ((x -= p->p[i]) <= 0) { w = p->id[i]; break; } next = w; }
         else {
             if (bend_by > 1 && way_of_writing == 1 && !copy_n && !held && !straight) p = bent(p, q);
-            float a = 0, b_ = 1; for (int i = 0; i < p->n; i++) if (p->id[i] == w) a = p->p[i]; for (int i = 0; i < q->n; i++) if (q->id[i] == w) b_ = q->p[i]; if (!copy_n && !held) stood_so(r, q->most, fminf(1, a / b_));
-            if (loose_now && !copy_n && !held && !straight && a >= stands_from * p->p[0] && a > 0 || a >= b_ || throw_dice() * b_ < a) { if (r == n) next = w; }
+            float a = 0, b_ = 1; for (int i = 0; i < p->n; i++) if (p->id[i] == w) a = p->p[i]; for (int i = 0; i < q->n; i++) if (q->id[i] == w) b_ = q->p[i]; const bool near_best = loose_now && !copy_n && !held && !straight && a >= stands_from * p->p[0] && a > 0; if (!copy_n && !held) stood_so(r, q->most, near_best ? 1 : fminf(1, a / b_));
+            if (near_best || a >= b_ || throw_dice() * b_ < a) { if (r == n) next = w; }
             else strange = lacks > 1.2f && !copy_n && b_ >= .8f && a < .05f, next = w = from_the_rest(p, q);
         }
         if (strange || (lacks > .2f && says_again(history[at + r], w))) { if (alone) { first_said(p, w); again_at = r; break; } next = judged_again(at, r, p, w); redone = true; }
@@ -1894,8 +1970,9 @@ static void tile_turn(place x, uint32_t in, int n) {
 }
 static void tile_product(place w, uint32_t in, uint32_t out, uint32_t parts, place y, int n) {
     const uint32_t a[]={in,out,(uint32_t)n,1,parts ?: 1}, panels=(n+63)/64;
-    K(parts?T_SPLIT:T_WHOLE); C(0,a,parts?20:16); B(1,w,0); B(3,parts?t_parts:y,0); B(7,t_turned,0);
-    T(9216); G(out/64,a[4],panels,128,1,1);
+    const int step=n<=16 ? (parts?FEW_S16:FEW_W16) : n<=32 ? (parts?FEW_S32:FEW_W32) : (parts?T_SPLIT:T_WHOLE);
+    K(step); C(0,a,parts||n<=32?20:16); B(1,w,0); B(3,parts?t_parts:y,0); B(7,t_turned,0);
+    T(n<=16?6144:n<=32?7168:9216); G(out/64,a[4],panels,128,1,1);
     if (parts) {
         K(T_SPLIT_SUM); C(0,a,20); B(3,y,0); B(4,t_parts,0); E(out*16,panels,1,256);
     }
@@ -1961,7 +2038,10 @@ static void tile_first(int l, int at, int off, int n, bool only_kv) {
             if (h[1] < stored) { beside = true; K(T_HIDE); B(0, index_scores, 0); C(1, own, 4 * (size_t)m); C(2, h, 8); G((stored - h[1] + 31) / 32, (uint64_t)m, 1, 32, 1, 1); }
             K(T_SCORES); C(0, v, 20 * (size_t)m); B(1, t_pack, 0); B(2, index_radius_of, (uint64_t)s * 128); B(3, long_index[o], 0); B(4, index_scores, 0); C(5, w, 8); T(4096); G((stored + 31) / 32, (uint64_t)m, 1, 32, 1, 1);
             for (int step = 0; step < 2 && l == 20 && narrow(o, stored); step++) blocks_kept(step, stored, own, (uint32_t)m, 0, 0, list);
-            if(stored>=65536 && group_scores(stored,CHOSEN)) {
+            if (l == 20 && stored >= 65536 && narrow(o,stored)) {
+                block_rows(stored,(uint32_t)m,0,0,list);
+                blocks_chosen((uint32_t)m,0,c_chosen,(uint64_t)(off+s)*2048);
+            } else if(stored>=65536 && group_scores(stored,CHOSEN)) {
                 for(int phase=0;phase<4;phase++)by_eight(phase,stored,(uint32_t)m,0,0,c_chosen,(uint64_t)(off+s)*2048);
             } else {
                 K(TOP); C(0, t, 40); B(1, index_scores, 0); B(2, c_chosen, (uint64_t)(off + s) * 2048); T(16448); G((uint64_t)m, 1, 1, 1024, 1, 1);
@@ -1985,7 +2065,7 @@ static void tile_first(int l, int at, int off, int n, bool only_kv) {
         K(T_OUT_X); B(2, heads, in); B(7, t_out, 0); C(8, x, 16); G(128, two, 8, 256, 1, 1); K(T_OUT_A); C(8, &words_, 4); B(1, out_a[l], 0); B(2, t_out, 0); B(3, half_low, offset); T(13312); G(16, 1, 8, 256, 1, 1);
         K(T_OUT_B); C(8, &words_, 4); B(1, out_b[l], 0); B(2, half_low, offset); B(3, t_out, 0); T(13312); G(80, 1, 4, 256, 1, 1); K(T_OUT_SUM); B(2, t_out, 0); B(3, block, (uint64_t)s * WIDE * 4); G(640, 1, 1, 256, 1, 1);
     }
-    leans(l, L_OUT, heads, block, n); if (taught && l > 5) { K(SIZED); B(0, block, 0); B(1, sizes[l], 0); E(WIDE / 4, (uint64_t)n, 1, 256); } steer_out(l, n, 1); own_way(l, n, own_attn);
+    leans(l, L_OUT, heads, block, n); if (taught) { K(SIZED); B(0, block, 0); B(1, sizes[l], 0); E(WIDE / 4, (uint64_t)n, 1, 256); } steer_out(l, n, 1); own_way(l, n, own_attn);
     tile_spread(n, block, from, split_attn, 0, streams[1]);
 }
 static void tile_second(int l, int at, int off, int n) {
@@ -2319,6 +2399,7 @@ static int mark_here(void) {
 }
 static int go_back(int n) {
     now_talk->stopped_at = 0;
+    if (n <= now_talk->branched_at) now_talk->branched_at=0;
     if (n < now_talk->last_tile) now_talk->last_tile=0;
     if (n < now_talk->interior) now_talk->interior = 0;
     int best=-1;
@@ -2388,7 +2469,7 @@ int ds4_session_ctx(ds4_session *s) { return s->ctx; }
 int ds4_session_common_prefix(ds4_session *s, const ds4_tokens *p) { VISIT(s); int i = 0; while (i < history_n && i < p->len && history[i] == p->v[i]) i++; return i; }
 bool ds4_session_checkpoint_valid(const ds4_session *s) { VISIT(s); return history_n > 0; }
 void ds4_session_invalidate(ds4_session *s) { TURN(s);
-    prefix_only(0);now_talk->interior=now_talk->last_tile=now_talk->stopped_at=history_n=said.len=pictures=first_cut=oldest=s->seen=0;
+    prefix_only(0);now_talk->branched_at=now_talk->interior=now_talk->last_tile=now_talk->stopped_at=history_n=said.len=pictures=first_cut=oldest=s->seen=0;
     for(int i=0;i<MARKS;i++)mark[i].at=0;
     s->live=false;next_sure=-1;odds_n=0;
 }

@@ -6,24 +6,26 @@ To start, see the [front page](../README.md). What changed when: [CHANGES.md](CH
 
 ## Speed
 
-Whole agent sessions, 30 December 2026, GPU at 983 to 1,091 MHz:
+Whole agent sessions, 30 December 2026:
 
 | | tok/s |
 | --- | --- |
-| Writing, all of it | 32–33 |
-| Thoughts | 30–31 |
-| Tool calls | 40–41 |
-| Answers to you | 34–39 |
-| Reading 1,000 tokens | 250–270 |
+| Writing, all of it | 38–43 |
+| Thoughts | 35–36 |
+| Tool calls | 45–50 |
+| Answers to you | 41–46 |
+| Reading 1,000 tokens | 253–257 |
 | Reading 12,500 tokens | 276 |
 
-- The GPU's clock decides most of it: 3.0 to 3.3 tok/s per 100 MHz.
+- The GPU's clock decides most of it: 3.0 to 3.6 tok/s per 100 MHz.
 - Long conversations are slower. An earlier version wrote 42.6 tok/s below 15,000 tokens and 33.7 beyond 70,000.
 - Experts that hardly matter are left out. With `--skip-negligible off` it writes about half as fast.
 
 ## Quality
 
-**Real bugs.** One sentence such as a user would write, no test, file or function named, 15 minutes, one try. All eight were fixed with the project's own tests still passing: [markdown-it-py](https://github.com/executablebooks/markdown-it-py), [dulwich](https://github.com/jelmer/dulwich), [more-itertools](https://github.com/more-itertools/more-itertools), [tomlkit](https://github.com/python-poetry/tomlkit), [tinydb](https://github.com/msiemens/tinydb), [pyparsing](https://github.com/pyparsing/pyparsing) and two in [sqlglot](https://github.com/tobymao/sqlglot). The unquantized model on a server also fixes all eight.
+**Real bugs.** One sentence such as a user would write, no test, file or function named, 15 minutes, one try. All fifteen were fixed with the project's own tests still passing: three in [sqlglot](https://github.com/tobymao/sqlglot), two each in [dulwich](https://github.com/jelmer/dulwich), [tinydb](https://github.com/msiemens/tinydb) and [pyparsing](https://github.com/pyparsing/pyparsing), one each in [markdown-it-py](https://github.com/executablebooks/markdown-it-py), [more-itertools](https://github.com/more-itertools/more-itertools), [tomlkit](https://github.com/python-poetry/tomlkit), [pygments](https://github.com/pygments/pygments), [peewee](https://github.com/coleifer/peewee) and [marked](https://github.com/markedjs/marked). The unquantized model on a server also fixes all fifteen.
+
+**It does not ask.** When a report can mean two things, it guesses, sometimes for minutes. Say what you expect.
 
 **Distance to the full model,** on 1,836 tokens the full model wrote itself, in nats per token:
 
@@ -150,7 +152,7 @@ make deepseek-setup
 | --- | --- |
 | `engine.m`, `kernels.metal` | the engine and its GPU code |
 | `one_thread.c` | runs the threads of antirez's programs as tasks on one thread |
-| `ds4_agent.c`, `ds4_server.c`, `ds4_cli.c`, … | antirez/ds4 at `c9f4f1ed` with the options above |
+| `ds4_agent.c`, `ds4_server.c`, `ds4_cli.c`, … | antirez/ds4 at `18495dcc` with the options above |
 | `ds4_batch.h`, `hands.c`, `names.py`, `sheet.py`, `look.js`, `says.sh`, `values.py`, `values.mjs` | `--batch on` |
 | `trash_rm.c` | the `rm` that moves files to the Trash |
 | `setup.py`, `MANIFEST` | the files of the model, their sizes and SHA-256 |

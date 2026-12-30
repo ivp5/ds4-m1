@@ -6,9 +6,9 @@ The model's experts take 137 GB at 2 bits a weight. The engine keeps the ones in
 
 | On an M1 Max with 64 GB | |
 | --- | --- |
-| Writes | **32–33 tok/s** in agent sessions |
+| Writes | **38–43 tok/s** in agent sessions |
 | Reads | **250–280 tok/s** |
-| Real bugs fixed from a one-sentence report | **8 of 8**, in 1.5 to 15 minutes each |
+| Real bugs fixed from a one-sentence report | **15 of 15**, in 1.5 to 15 minutes each |
 | Endless loops it leaves by itself | **9 of 10** recorded ones |
 | Context | **200,000 tokens** |
 
@@ -70,6 +70,7 @@ make deepseek-setup
 
 ## Good to know
 
+- Say what you expect. When a report can mean two things, it guesses instead of asking.
 - Built for one machine. Nothing but an M1 Max with 64 GB has been measured.
 - Close other large programs: they take the memory the experts need.
 - Run the agent or the server, not both at once.
@@ -79,7 +80,7 @@ make deepseek-setup
 
 ## The rest of this repository
 
-Everything outside `m1max/` is [antirez/ds4](https://github.com/antirez/ds4) at `c9f4f1ed`, unchanged. Presets for DeepSeek V4.1 Flash 1017 and Tencent Hy4-flash are on the branch [1017-hy4](https://github.com/ivp5/ds4-m1/tree/1017-hy4).
+Everything outside `m1max/` is [antirez/ds4](https://github.com/antirez/ds4) at `18495dcc`, unchanged. Presets for DeepSeek V4.1 Flash 1017 and Tencent Hy4-flash are on the branch [1017-hy4](https://github.com/ivp5/ds4-m1/tree/1017-hy4).
 
 <details>
 <summary>The README of antirez/ds4</summary>

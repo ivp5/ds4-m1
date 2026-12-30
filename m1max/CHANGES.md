@@ -4,6 +4,10 @@ To update: `git pull`, then `make deepseek-setup`. Only new or changed model fil
 
 ## 30 December 2026
 
+- **Speed, measured again:** whole agent sessions write 38–43 tok/s. Choosing the next token takes a tenth of the time it took, and missing experts are asked for earlier.
+- **Corrections learned anew,** with those experts missing that are missing in use. New file: 114 MB.
+- **`--batch on`:** thoughts are no longer cut short, a script caught in an endless loop is ended after 15 seconds, and nothing keeps running after you quit. Larger projects start some 20 seconds sooner.
+- antirez/ds4 at `18495dcc`.
 - **Fixed, please update:** in versions since 29 December the draft model overwrote experts in memory. Writing was a quarter slower, and long thoughts could go astray.
 - **Low memory:** the engine really gives memory back now, waits up to 15 minutes and keeps your conversation. Before, it could stall or quit.
 - **Closer to the full model:** 0.10 nats per token away, 0.14 before; 0.08 with the memory to itself. New files: 155 MB.

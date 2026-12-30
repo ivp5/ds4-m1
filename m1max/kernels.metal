@@ -3142,6 +3142,76 @@ kernel void whole_columns(constant llms_q4g_args & a [[buffer(0)]], device const
         simdgroup_store(v,dst+(tq*32+j*8)*R+r0+rq*32+i*8,R,ulong2(0,0),true);
     }
 }
+
+template<int W, bool Direct, bool Divide>
+kernel void live_columns(constant llms_q4g_ks_args &a [[buffer(0)]],
+        device const uchar *src [[buffer(1)]], device float *dst [[buffer(3)]],
+        device const half *xt [[buffer(7)]], threadgroup half *ws [[threadgroup(0)]],
+        uint3 tg [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]],
+        ushort sg [[simdgroup_index_in_threadgroup]]) {
+    constexpr int span=W==128?2:1, ncol=W/span, J=ncol/16, lanes=2*span, loads=4/lanes;
+    const int R=a.R, K=a.K, nb=K/32, S=Divide?a.S:1;
+    const int lo=(nb*int(tg.y))/S, hi=(nb*(int(tg.y)+1))/S;
+    const int r0=tg.x*64, wr=tid/lanes, wc=(tid%lanes)*loads;
+    device const uchar *line=src+(ulong)(r0+wr)*(K/2+nb);
+    device const uint *codes=(device const uint *)line+wc;
+    const int panel=sg/4, rq=(sg>>1)&1, tq=sg&1;
+    xt+=(ulong)tg.z*span*K*64;
+    threadgroup half *xs=ws+64*40;
+    simdgroup_float8x8 c[4][J];
+    for(int i=0;i<4;i++)for(int j=0;j<J;j++) c[i][j]=simdgroup_float8x8(0.f);
+    uint next[loads]; half scale=0;
+    if(lo<hi){
+        for(int u=0;u<loads;u++)next[u]=codes[4*lo+u];
+        scale=llms_q4s_dec(line[K/2+lo]);
+    }
+    for(int k=lo;k<hi;k++){
+        for(int u=0;u<loads;u++){
+            threadgroup half *p=ws+wr*40+(wc+u)*8;
+            half2 v[4];
+            for(int j=0;j<4;j++)v[j]=(as_type<half2>(((next[u]>>(4*j))&0x000f000fu)|0x64006400u)-half2(1032.h))*scale;
+            *(threadgroup half4*)p=half4(v[0].x,v[1].x,v[2].x,v[3].x);
+            *(threadgroup half4*)(p+4)=half4(v[0].y,v[1].y,v[2].y,v[3].y);
+        }
+        if(!Direct){
+            const int xr=(tid%128)/4,xc=(tid%4)*(ncol/4);
+            device const half *x=xt+((ulong)panel*K+32*k+xr)*64+xc;
+            threadgroup half *t=xs+(panel*32+xr)*ncol+xc;
+            for(int i=0;i<ncol/4;i+=4)*(threadgroup half4*)(t+i)=*(device const half4*)(x+i);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if(k+1<hi){
+            for(int u=0;u<loads;u++)next[u]=codes[4*(k+1)+u];
+            scale=llms_q4s_dec(line[K/2+k+1]);
+        }
+        for(int kk=0;kk<32;kk+=8){
+            simdgroup_half8x8 A[4],B[J];
+            for(int i=0;i<4;i++)simdgroup_load(A[i],ws+(32*rq+8*i)*40+kk,40);
+            for(int j=0;j<J;j++){
+                const int y=8*(tq*J+j);
+                if(Direct)simdgroup_load(B[j],xt+((ulong)panel*K+k*32+kk)*64+y,64);
+                else simdgroup_load(B[j],xs+(panel*32+kk)*ncol+y,ncol);
+            }
+            for(int i=0;i<4;i++)for(int j=0;j<J;j++)simdgroup_multiply_accumulate(c[i][j],A[i],B[j],c[i][j]);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    dst+=((ulong)(tg.z*span+panel)*S+tg.y)*64*R;
+    for(int i=0;i<4;i++)for(int j=0;j<J;j++){
+        simdgroup_float8x8 v=c[i][j];
+        if(!Divide){
+            v.thread_elements()[0]=rounded_bf(v.thread_elements()[0]);
+            v.thread_elements()[1]=rounded_bf(v.thread_elements()[1]);
+        }
+        simdgroup_store(v,dst+8*(tq*J+j)*R+r0+rq*32+i*8,R,ulong2(0,0),true);
+    }
+}
+typedef decltype(live_columns<16,false,false>) live_columns_fn;
+template [[host_name("thin_16_0_0")]] kernel live_columns_fn live_columns<16,false,false>;
+template [[host_name("thin_16_0_1")]] kernel live_columns_fn live_columns<16,false,true>;
+template [[host_name("thin_32_0_0")]] kernel live_columns_fn live_columns<32,false,false>;
+template [[host_name("thin_32_0_1")]] kernel live_columns_fn live_columns<32,false,true>;
+
 template<short NR0, short KC, short S>
 static inline void llms_q4l_mv_rsg_impl(constant ds4_metal_args_mul_mv & args, device const char * src0, device const char * src1, device char * dst,
                                         uint3 tgpig, ushort tiisg, ushort sgitg) {
@@ -7797,6 +7867,13 @@ kernel void block_peaks(constant uint &n [[buffer(0)]], constant uint *own [[buf
     peaks[(ulong)t.y * g + t.x] = best >> 31 ? best ^ 0x80000000u : ~best;
 }
 
+kernel void block_rows(constant uint &stride [[buffer(0)]], device const uint *score [[buffer(1)]],
+        device const uint *list [[buffer(2)]], device uint *compact [[buffer(3)]], uint2 t [[thread_position_in_grid]]) {
+    const uint b = list[t.y * 2048 + (t.x >> 3)], i = b * 8 + (t.x & 7);
+    device uint *out = compact + t.y * 18432;
+    out[t.x] = i < stride ? score[t.y * stride + i] : 0xFFFFFFFFu;
+    if (!(t.x & 7)) out[16384 + (t.x >> 3)] = b;
+}
 kernel void block_scores(constant ds4_metal_args_glm_indexer_score_one *args [[buffer(0)]], device const half *query [[buffer(1)]], device const float *weights [[buffer(2)]],
         device const half *cache [[buffer(3)]], device float *scores [[buffer(4)]], device const uint *list [[buffer(5)]], threadgroup float *dots [[threadgroup(0)]],
         uint2 tg [[threadgroup_position_in_grid]], ushort lane [[thread_index_in_simdgroup]]) {
@@ -9416,7 +9493,7 @@ kernel void mix_next(constant uint &what [[buffer(0)]], device const float4 *blo
     bool on[6]; if (what == 2) for (int j = 0; j < 6; j++) { const int e = picked[row * 6 + j]; on[j] = e >= 0 && e < 384 && there[e] != 0; }
     float4 r[4]; float s1 = 0, sf = 0; int m = 0;
     for (uint i = t; i < 1280; i += n, m++) {
-        float4 v = block[i], s = 0; if (what == 2) { for (int j = 0; j < 6; j++) if (on[j]) s += tails[j * 1280 + i]; v = s * sizes[2560 + i] + v * sizes[1280 + i]; } else { if (what == 1) for (int j = 0; j < 16; j++) s += far[j] * u[j * 1280 + i]; v = (v + s) * sizes[i]; }
+        float4 v = block[i], s = 0; if (what == 2) { for (int j = 0; j < 6; j++) if (on[j]) s += tails[j * 1280 + i]; v = s * sizes[2560 + i] + v * sizes[1280 + i]; } else { if (what == 1) for (int j = 0; j < 16; j++) s += far[j] * u[j * 1280 + i]; v = (v + s) * sizes[i] + sizes[3840 + i]; }
         const float4 r0 = from[i], r1 = from[1280 + i], r2 = from[2560 + i], r3 = from[3840 + i]; float4 mix = 0;
         for (int d = 0; d < 4; d++) { float4 a = v * post[d]; a += comb[d] * r0; a += comb[d + 4] * r1; a += comb[d + 8] * r2; a += comb[d + 12] * r3; a = llms_bf16r4(a); to[d * 1280 + i] = a; sf += dot(a, a); mix += a * pre[d]; }
         r[m] = llms_bf16r4(mix); s1 += dot(r[m], r[m]);
@@ -9430,7 +9507,7 @@ kernel void mix_next(constant uint &what [[buffer(0)]], device const float4 *blo
 kernel void sum_ready(device const int *picked [[buffer(0)]], device const ulong *there [[buffer(1)]], device const float4 *tails [[buffer(2)]], device const float4 *shared_one [[buffer(3)]], device float4 *block [[buffer(4)]], device const float4 *sizes [[buffer(5)]], uint2 i [[thread_position_in_grid]]) {
     const uint at = i.y * 1280 + i.x; float4 s = 0; for (int j = 0; j < 6; j++) { const int e = picked[i.y * 6 + j]; if (e >= 0 && e < 384 && there[e] != 0) s += tails[(i.y * 6 + j) * 1280 + i.x]; } block[at] = s * sizes[2560 + i.x] + shared_one[at] * sizes[1280 + i.x];
 }
-kernel void sized(device float4 *block [[buffer(0)]], device const float4 *sizes [[buffer(1)]], uint2 i [[thread_position_in_grid]]) { block[i.y * 1280 + i.x] *= sizes[i.x]; }
+kernel void sized(device float4 *block [[buffer(0)]], device const float4 *sizes [[buffer(1)]], uint2 i [[thread_position_in_grid]]) { block[i.y * 1280 + i.x] = block[i.y * 1280 + i.x] * sizes[i.x] + sizes[3840 + i.x]; }
 
 kernel void low_ready(constant uint &taught [[buffer(0)]], device float4 *x [[buffer(1)]], device const float4 *weight [[buffer(2)]], device half4 *h [[buffer(3)]], device const float *far [[buffer(4)]], device const float4 *u [[buffer(5)]], threadgroup float *part [[threadgroup(0)]],
         uint row [[threadgroup_position_in_grid]], uint t [[thread_index_in_threadgroup]], ushort sg [[simdgroup_index_in_threadgroup]], ushort sgs [[simdgroups_per_threadgroup]]) {

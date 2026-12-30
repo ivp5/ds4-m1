@@ -5920,7 +5920,7 @@ static int agent_worker_sync_tokens(agent_worker *w, const ds4_tokens *tokens,
  * by Flash and Pro; agent_kv_load_path() checks the model id, so switching
  * model families rebuilds this cache instead of restoring incompatible KV. */
 
-#define AGENT_READ_AS 1
+#define AGENT_READ_AS 2
 static char *agent_sysprompt_stored(agent_worker *w, int read_as);
 static bool agent_worker_reset_to_sysprompt(agent_worker *w, char *err, size_t err_len) {
     if (w->mixed_weights) ds4_session_invalidate(w->session);
@@ -11712,7 +11712,7 @@ static int worker_run_turn(agent_worker *w, const char *user_text) {
         int generated = 0;
         int compaction_lookahead = 0;
         bool rescued_call = false;
-        batch_state = batch_held_n = sent_n = batch_thought_n = 0;
+        batch_state = batch_held_n = batch_thought_n = 0;
         if (batch_lead[0]) {
             agent_stream_text(&stream, batch_lead, strlen(batch_lead), false);
             agent_trace(w, "its thought is begun: %s", batch_lead);
@@ -11826,17 +11826,6 @@ static int worker_run_turn(agent_worker *w, const char *user_text) {
                 size_t text_len = 0;
                 char *text = ds4_token_text(w->engine, token, &text_len);
                 batch_thought_n += stream.in_think;
-                if (batch_on && stream.in_think && !(ripe_since > 0) && batch_said_look(text, text_len)) {
-                    free(text);
-                    ds4_tokens shut = {0};
-                    ds4_tokens_push(&shut, agent_special_token_id(w->engine, "</think>"));
-                    const int bad = agent_worker_rewind(w, block_start + ti, err, sizeof(err)) != 0 || worker_accept_generated_tokens(w, &shut, &generated, t0, &stream, err, sizeof(err)) != 0;
-                    ds4_tokens_free(&shut);
-                    agent_trace(w, "it has said what it looks at"); inside("A THOUGHT IS CUT SHORT", "It has said what it looks at, so the look comes now:\n%s", sent_);
-                    if (bad) { agent_dsml_parser_free(&dsml); agent_set_error(w, err); return 1; }
-                    restart_sampling = true;
-                    break;
-                }
                 if (cfg->edit_upto &&
                     agent_edit_upto_forcer_should_replace(&upto_forcer,
                                                            &dsml,
