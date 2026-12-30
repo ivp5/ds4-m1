@@ -35,7 +35,7 @@ Whole agent sessions, 30 December 2026, GPU at 983 to 1,091 MHz:
 
 **Long texts.** Six code words hidden in 165,600 tokens came back, all six and in order.
 
-**A weak spot.** With thinking off, asked something unrelated in the middle of a long session, it followed an unusual rule in 93 of 130 questions; the full model did in 107. Saying the question twice helps both: 114 with an earlier version, 126 with the full model.
+**A weak spot.** With thinking off, asked something unrelated in the middle of a long session, it followed an unusual rule in 93 of 130 questions; the full model did in 107. Saying the question twice helps both: 114 with an earlier version, 126 with the full model. With thinking on there is no gap: 112 of 118 here, 122 of 130 there.
 
 ## Loops
 

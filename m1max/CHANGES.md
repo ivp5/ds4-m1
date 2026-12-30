@@ -4,18 +4,15 @@ To update: `git pull`, then `make deepseek-setup`. Only new or changed model fil
 
 ## 30 December 2026
 
-- **Your own words are read in full,** also in the middle of long work. It followed an unusual instruction in 93 of 130 test questions, 70 before. A message takes about a second longer to read.
-- **Reading and writing follow the same rules again:** 22 experts that belong to the first token of a conversation were open to every token that was read. The agent reads its system prompt anew at the first start, once.
-- Fixed: after many short requests in a row the engine could quit.
-- Fixed: a broken character at the end of an answer that is cut off at its limit (server).
-- **Long conversations:** beyond 16,384 tokens four layers look only where layer 20 points, as the model's configuration says. Versions since 28 December searched everything.
-- **Memory is really given back** when other programs need it. Before, 10.6 GiB could stay, and the engine stalled while it waited for room it held itself.
-- **Low memory:** it waits up to 15 minutes and keeps your conversation.
-- **Closer to the full model:** 0.10 nats per token away, 0.14 before. With the memory to itself 0.08, and about an eighth slower than before. New files: 155 MB.
-- **Less is read twice:** when you change your last message, the answer starts after 0.5 s, 9.3 s before.
-- **antirez's newest agent:** `/connect`, `/local` and `--api`.
 - **Fixed, please update:** in versions since 29 December the draft model overwrote experts in memory. Writing was a quarter slower, and long thoughts could go astray.
-- Fixed: with several conversations a long read could hang.
+- **Low memory:** the engine really gives memory back now, waits up to 15 minutes and keeps your conversation. Before, it could stall or quit.
+- **Closer to the full model:** 0.10 nats per token away, 0.14 before; 0.08 with the memory to itself. New files: 155 MB.
+- **Your own words are read in full,** also in the middle of long work. It follows an unusual instruction in 93 of 130 test questions, 70 before. A message takes about a second longer to read.
+- **Long conversations:** beyond 16,384 tokens four layers look only where layer 20 points, as the model's configuration says. Versions since 28 December searched everything.
+- **Less is read twice:** a changed last message is answered after about a second, 9.3 s before. From the fourth question about the same text on, only the question is read.
+- **antirez's newest agent:** `/connect`, `/local` and `--api`.
+- Fixed: 22 experts that belong to the first token of a conversation were open to every token that was read. The agent reads its system prompt anew at the first start, once.
+- Fixed: the engine could quit after many short requests in a row, a long read could hang with several conversations, and a cut answer could end in a broken character.
 
 ## 29 December 2026
 
