@@ -18,6 +18,9 @@ hands: hands.c
 trash/rm: trash_rm.c
 	mkdir -p trash && $(CC) -O2 -w -o $@ $<
 
+# ds4-agent can go on with a remote model (--api, /connect): libcurl comes with macOS
+ds4_agent.o: CFLAGS += -DDS4_AGENT_CURL
+ds4-agent: LDLIBS += -lcurl
 # antirez's programs are written with threads; here these are tasks on one thread
 ds4_agent.o ds4_web.o ds4_server.o ds4_cli.o linenoise.o: CFLAGS += -include one_thread.h
 %.o: %.c $(NEEDS)

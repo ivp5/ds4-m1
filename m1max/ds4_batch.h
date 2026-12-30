@@ -8,6 +8,7 @@ void *memmem(const void *, size_t, const void *, size_t);
 #define SHUT_ "</" BATCH_MARK ">"
 #define BATCH_SHELL ">#!/bin/bash\n"
 enum { BATCH_ROOM = 1 << 22, BATCH_HEAD = 7000, BATCH_TAIL = 3000, BATCH_LONG = 90, BATCH_STILL = 6, BATCH_PLACE = 90 };
+static bool batch_checked;
 static bool batch_on, batch_small, batch_done, batch_unseen, batch_stopped;
 static int batch_state, batch_held_n, batch_run_n, batch_ask_n, batch_looked, batch_got_n, batch_mark = -1;
 static pid_t batch_child;
@@ -15,8 +16,10 @@ static long batch_log_at, batch_log_was;
 static char batch_held[64], batch_dir[PATH_MAX], batch_lib[PATH_MAX], batch_bin[PATH_MAX], batch_out[PATH_MAX + 32], batch_said_file[PATH_MAX + 32], batch_log_file[PATH_MAX + 32];
 static char batch_got[BATCH_ROOM], batch_note[BATCH_ROOM + 8192], batch_script[1 << 20], batch_all[(1 << 20) + 4096], batch_said[1 << 16], batch_his[1 << 16];
 static double mend_took; static bool mend_ok, batch_bad; static int mend_all_ran;
+enum { SIDES = 4 }; static char side_name[SIDES][PATH_MAX], side_src[SIDES][1 << 20], side_new[SIDES][(1 << 20) + 4096]; static size_t side_n[SIDES], side_z[SIDES]; static int sides;
+static char batch_lead[1200]; static int batch_thought_n;
 static char near_run[2000], near_said[400], mend_since[900];
-static char ripe_run[sizeof batch_all], ripe_whole[sizeof batch_all], ripe_script[1 << 16], ripe_id[64][300]; static int ripe_ids, ripe_n, ripe_at; static long ripe_log; static char ripe_file[PATH_MAX]; static float ripe_sure;
+static char ripe_run[sizeof batch_all], ripe_whole[sizeof batch_all], ripe_script[1 << 16], ripe_id[64][300]; static int ripe_ids, ripe_at; static long ripe_log; static double ripe_since, ripe_spent; static bool ripe_new;
 static const char batch_call[] = "<" BATCH_MARK " calls>\n<" BATCH_MARK " invoke name=\"bash\">\n<" BATCH_MARK " parameter name=\"command\" string=\"true\">",
                   batch_over[] = "</" BATCH_MARK " parameter>\n</" BATCH_MARK " invoke>\n</" BATCH_MARK " calls>";
 static const char batch_text[] =
@@ -30,6 +33,7 @@ static const char batch_text[] =
     "read FILE 120-180              these lines\n"
     "search TEXT [PATH]             where a text or a regular expression stands, with the function around it\n"
     "trail FILE...                  which functions of these files the last failing test went through (pytest, unittest, deno test)\n"
+    "trail FILE NAME                the lines of such a function that ran, and behind | what they held, what each part of a condition gave and which piece of a pattern took which letters (pytest, unittest, deno test, node --test)\n"
     "edit FILE <<'EOF'              one or more blocks: <<<<<<< SEARCH, the old lines word for word, =======, the new lines, >>>>>>> REPLACE; then EOF. The old lines of a block stand in the file exactly once\n"
     "edit FILE Cart.add <<'EOF'     a whole function, method or class by its name gets the lines up to EOF in its place\n"
     "insert FILE 12 <<'EOF'         put the lines up to EOF behind line 12; 0 is the top of the file, end its end, a name the place behind that function\n"
@@ -185,7 +189,7 @@ static bool batch_start(bool trash) {
     if (access(at, X_OK)) { fprintf(stderr, "ds4-agent: %s is missing (make builds it); --batch needs it\n", at); return false; }
     snprintf(home, sizeof home, "%s/.ds4", h); mkdir(home, 0755); snprintf(batch_dir, sizeof batch_dir, "%s/hands.%d", home, getpid()); mkdir(batch_dir, 0755); snprintf(batch_bin, sizeof batch_bin, "%s/bin", batch_dir); mkdir(batch_bin, 0755);
     snprintf(batch_said_file, sizeof batch_said_file, "%s/said", batch_dir); snprintf(batch_log_file, sizeof batch_log_file, "%s/log", batch_dir); snprintf(batch_out, sizeof batch_out, "%s/v", batch_dir); mkdir(batch_out, 0755);
-    static const char *const names[] = {"read", "search", "edit", "insert", "replace", "write", "finish", "undo", "view", "place", "old", "changed", "others", "left", "glance", "trail", "rm", "mv"};
+    static const char *const names[] = {"read", "search", "edit", "insert", "replace", "write", "finish", "undo", "view", "place", "old", "changed", "others", "left", "glance", "trail", "used", "suspects", "births", "rm", "mv"};
     for (size_t i = 0; i < sizeof names / sizeof *names - (trash ? 0 : 2); i++) { static char to[PATH_MAX + 64]; snprintf(to, sizeof to, "%s/%s", batch_bin, names[i]); symlink(at, to); }
     static char py[PATH_MAX * 2], from[PATH_MAX + 64]; snprintf(py, sizeof py, "%s/py", batch_dir); mkdir(py, 0755); snprintf(from, sizeof from, "%s/values.py", batch_lib); if (!access(from, R_OK)) { static char all[PATH_MAX * 4]; const char *had = getenv("PYTHONPATH"); snprintf(all, sizeof all, "%s%s%s", py, had && *had ? ":" : "", had && *had ? had : ""); strlcat(py, "/sitecustomize.py", sizeof py); symlink(from, py); setenv("PYTHONPATH", all, 1); }
     atexit(batch_leave); return true;
@@ -203,11 +207,11 @@ static void batch_project(agent_worker *w) {
     batch_tell(w, "system", s); agent_trace(w, "the project as it is now: %d bytes", batch_got_n);
 }
 static void batch_before(agent_worker *w, const char *his) {
-    snprintf(batch_his, sizeof batch_his, "%s", his ? his : ""); batch_ask_n++; mend_n = 0; ripe_run[0] = ripe_file[0] = 0; ripe_n = 0; batch_looked = 0; batch_done = batch_unseen = false; suite_ran = own_ran = own_test = false; batch_log_was = batch_size(batch_log_file);
+    snprintf(batch_his, sizeof batch_his, "%s", his ? his : ""); batch_ask_n++; mend_n = 0; ripe_run[0] = 0; ripe_new = false; ripe_since = 0; batch_lead[0] = 0; batch_looked = 0; batch_done = batch_unseen = false; suite_ran = own_ran = own_test = false; batch_log_was = batch_size(batch_log_file);
     static char p[PATH_MAX + 8]; snprintf(p, sizeof p, "%s/others", batch_bin); char *q[] = {p, NULL};
     if (batch_ask(q)) { snprintf(batch_note, sizeof batch_note, "The user has changed these files himself since you saw them. They hold what stands here, and that is what counts now:\n%s", batch_got); batch_tell(w, "system", batch_note); }
 }
-static int mend_numbers(agent_worker *w, const char *text, const char *begins, int most, int *num, float *p, int cap);
+static int mend_numbers(agent_worker *w, const char *text, const char *begins, int most, int *num, float *p, int cap); static int mend_sync(agent_worker *w, char *err, size_t cap); static bool mend_on(agent_worker *w);
 static char mend_own[14000], mend_gave[1 << 16], mend_why[1200]; static void batch_own_step(agent_worker *w);
 static void batch_glance(agent_worker *w) {
     static char p_[PATH_MAX + 8], r_[PATH_MAX + 8], ask[1 << 16], note[1 << 16], name[48][300], range[32]; static int num[20]; static float p[20]; int n = 0, k = 0, z = 0, y = 0, shown = 0; const double t0 = now_sec(); snprintf(p_, sizeof p_, "%s/glance", batch_bin); snprintf(r_, sizeof r_, "%s/read", batch_bin);
@@ -235,14 +239,15 @@ static bool batch_names_run(const char *his, char *cmd, size_t cap) {
     if (loose && !mark && from > line && from[-1] != '$' && !(from - line > 1 && from[-2] == ':')) { const char *q = after; while (q < end && *q == ' ') q++; const size_t n = strcspn(q, " \n"); if (q < end && *q != '-' && *q != '"' && !memchr(q, '/', n) && !memchr(q, '.', n) && !memchr(q, ':', n) && strncmp(q, "test", 4)) return false; }
     while (from < end && isspace((unsigned char)*from)) from++; while (end > from && strchr(" .,;:", end[-1]) && !(end - from > 3 && !strncmp(end - 3, "...", 3))) end--; if (end - from < 6 || (size_t)(end - from) >= cap) return false; snprintf(cmd, cap, "%.*s", (int)(end - from), from); return true;
 }
-static int batch_first(agent_worker *w) {
-    static char cmd[4000], own[sizeof mend_own], gave[sizeof mend_gave], why[sizeof mend_why]; if (!batch_names_run(batch_his, cmd, sizeof cmd)) return 0; agent_publishf(w, "$ %s\n", cmd); mend_own[0] = 0; mend_ok = false; char *note = batch_step(w, cmd); const bool more = mend_own[0] != 0, bad = batch_bad; if (more) memcpy(own, mend_own, sizeof own), memcpy(gave, mend_gave, sizeof gave), memcpy(why, mend_why, sizeof why);
-    snprintf(mend_own, sizeof mend_own, "%s\n", cmd); snprintf(mend_gave, sizeof mend_gave, "%s", note); snprintf(mend_why, sizeof mend_why, "First the run he names."); free(note); batch_own_step(w); if (more) memcpy(mend_own, own, sizeof own), memcpy(mend_gave, gave, sizeof gave), memcpy(mend_why, why, sizeof why), batch_own_step(w); return mend_ok ? 2 : bad ? 1 : 0;
+static int batch_first(agent_worker *w, const char *test) {
+    static char cmd[4000], own[sizeof mend_own], gave[sizeof mend_gave], why[sizeof mend_why]; if (test) snprintf(cmd, sizeof cmd, "%s", test); else if (!batch_names_run(batch_his, cmd, sizeof cmd)) return 0; batch_checked = test != NULL; agent_publishf(w, "$ %s\n", cmd); mend_own[0] = 0; mend_ok = false; char *note = batch_step(w, cmd); const bool more = mend_own[0] != 0, bad = batch_bad; char err[200]; if (more) memcpy(own, mend_own, sizeof own), memcpy(gave, mend_gave, sizeof gave), memcpy(why, mend_why, sizeof why);
+    snprintf(mend_own, sizeof mend_own, "%s\n", cmd); snprintf(mend_gave, sizeof mend_gave, "%s", note); snprintf(mend_why, sizeof mend_why, test ? "Does it fail as he says?" : "First the run he names."); free(note); batch_own_step(w); if (more) memcpy(mend_own, own, sizeof own), memcpy(mend_gave, gave, sizeof gave), memcpy(mend_why, why, sizeof why), batch_own_step(w); if (!mend_ok && bad && ripe_new && ripe_run[0] && !batch_stopped && !mend_sync(w, err, sizeof err)) mend_ok = mend_on(w); return mend_ok ? 2 : bad ? 1 : 0;
 }
+static void batch_check(agent_worker *w);
 static void batch_behind(agent_worker *w) {
-    const int first = batch_first(w); if (first == 2 || batch_small) return;     static char p[PATH_MAX + 8], n[16]; snprintf(p, sizeof p, "%s/place", batch_bin); snprintf(n, sizeof n, "%d", BATCH_PLACE); char *q[] = {p, batch_his, n, NULL}; batch_run_n++;
+    const int first = batch_first(w, NULL); if (first || batch_small) return;     static char p[PATH_MAX + 8], n[16]; snprintf(p, sizeof p, "%s/place", batch_bin); snprintf(n, sizeof n, "%d", BATCH_PLACE); char *q[] = {p, batch_his, n, NULL}; batch_run_n++;
     if (batch_ask(q)) { snprintf(batch_note, sizeof batch_note, "What his words name, as it stands now:\n%s", batch_got); batch_tell(w, "system", batch_note); agent_trace(w, "places laid down: %d characters", batch_got_n); }
-    if (!first) batch_glance(w);
+    if (!first) batch_glance(w), batch_check(w);
 }
 static void batch_plain(char *s, size_t cap) {
     size_t n = strlen(s); while (n && isspace((unsigned char)s[n - 1])) n--; char *f = NULL; for (char *p = s; (p = strstr(p, "finish \"")); p++) if (p == s || strchr("\n;&|({ \t", p[-1])) f = p + 8;
@@ -273,15 +278,23 @@ static void batch_label(void) {
 }
 
 static char mend_src[1 << 20], mend_whole[(1 << 20) + 4096], mend_text[260000], mend_new[4000], mend_got[BATCH_ROOM], mend_name[PATH_MAX]; static int mend_at[20000]; static uint64_t mend_dice = 2912;
+static int mend_sync(agent_worker *w, char *err, size_t cap) {
+    const uint64_t at = ds4_session_rows_read(w->session);
+    const double began = now_sec();
+    int rc = ds4_session_sync(w->session, &w->transcript, err, cap);
+    agent_trace(w, "prefill side prompt=%d suffix=%llu rc=%d %.3f ms", w->transcript.len,
+        (unsigned long long)(ds4_session_rows_read(w->session)-at), rc, (now_sec()-began)*1000.);
+    return rc;
+}
 static void mend_reads(agent_worker *w, char *text, int upto) {
-    char err[200]; const int keep = w->transcript.len; const char c = text[upto]; text[upto] = 0; ds4_chat_append_message(w->engine, &w->transcript, "user", text); text[upto] = c; (void)ds4_session_sync(w->session, &w->transcript, err, sizeof err); w->transcript.len = keep;
+    char err[200]; const int keep = w->transcript.len; const char c = text[upto]; text[upto] = 0; ds4_chat_append_message(w->engine, &w->transcript, "user", text); text[upto] = c; (void)mend_sync(w, err, sizeof err); w->transcript.len = keep;
 }
 static void mend_told(const char *what, const char *text, const char *answer) { if (!inside_) return; const size_t n = strlen(text); if (n < 1800) inside(what, "%s\n-> %s", text, answer); else inside(what, "%.*s\n[... %zu characters ...]\n%s\n-> %s", 500, text, n - 1500, text + n - 1000, answer); }
 static void mend_opens(agent_worker *w, const char *with) { ds4_chat_append_assistant_prefix(w->engine, &w->transcript, DS4_THINK_NONE); ds4_tokenize_text(w->engine, with, &w->transcript); }
 static int mend_numbers(agent_worker *w, const char *text, const char *begins, int most, int *num, float *p, int cap) {
     static ds4_token_score top[20]; char err[200]; int n = 0; const int keep = w->transcript.len;
     ds4_chat_append_message(w->engine, &w->transcript, "user", text); mend_opens(w, begins);
-    if (!ds4_session_sync(w->session, &w->transcript, err, sizeof err)) for (int i = 0, k = ds4_session_top_logprobs(w->session, top, 20); i < k; i++) {
+    if (!mend_sync(w, err, sizeof err)) for (int i = 0, k = ds4_session_top_logprobs(w->session, top, 20); i < k; i++) {
         size_t len = 0; char *x = ds4_token_text(w->engine, top[i].id, &len); int v = 0, d = 0; for (size_t j = 0; j < len && d < 4; j++) if (isdigit((unsigned char)x[j])) v = 10 * v + x[j] - '0', d++; free(x);
         if (!d || v < 1 || v > most) continue; int j = 0; while (j < n && num[j] != v) j++; if (j == n) { if (n == cap) continue; num[n] = v; p[n++] = 0; } p[j] += expf(top[i].logprob);
     }
@@ -291,7 +304,7 @@ static int mend_numbers(agent_worker *w, const char *text, const char *begins, i
 }
 static float mend_yes(agent_worker *w, const char *text) {
     static ds4_token_score top[20]; char err[200]; float yes = 0, no = 0; const int keep = w->transcript.len; ds4_chat_append_message(w->engine, &w->transcript, "user", text); mend_opens(w, "The answer is");
-    if (!ds4_session_sync(w->session, &w->transcript, err, sizeof err)) for (int i = 0, k = ds4_session_top_logprobs(w->session, top, 20); i < k; i++) { size_t len = 0; char *x = ds4_token_text(w->engine, top[i].id, &len); size_t j = 0; while (j < len && !isalpha((unsigned char)x[j])) j++; if (len - j >= 3 && !strncasecmp(x + j, "yes", 3)) yes += expf(top[i].logprob); else if (len - j == 2 && !strncasecmp(x + j, "no", 2)) no += expf(top[i].logprob); free(x); }
+    if (!mend_sync(w, err, sizeof err)) for (int i = 0, k = ds4_session_top_logprobs(w->session, top, 20); i < k; i++) { size_t len = 0; char *x = ds4_token_text(w->engine, top[i].id, &len); size_t j = 0; while (j < len && !isalpha((unsigned char)x[j])) j++; if (len - j == 3 && !strncasecmp(x + j, "yes", 3)) yes += expf(top[i].logprob); else if (len - j == 2 && !strncasecmp(x + j, "no", 2)) no += expf(top[i].logprob); free(x); }
     w->transcript.len = keep; const float p = yes + no > 1e-6f ? yes / (yes + no) : -1; if (inside_) { static char s[80]; snprintf(s, sizeof s, "yes %.3f, no %.3f", yes, no); mend_told("ASKED ON THE SIDE, yes or no", text, s); } return p;
 }
 static int mend_which(agent_worker *w, char *text, int body, const char *name, int most, int *num, float *p, int cap) {
@@ -303,11 +316,22 @@ static int mend_which(agent_worker *w, char *text, int body, const char *name, i
     for (int i = 1; i < n; i++) for (int j = i; j && p[j] > p[j - 1]; j--) { const float x = p[j]; p[j] = p[j - 1]; p[j - 1] = x; const int y = num[j]; num[j] = num[j - 1]; num[j - 1] = y; }
     return n;
 }
+static char ran_list[60][400]; static int ran_files; static struct { float v; bool used, line_stage, plus; char path[320], line[1600]; } other_[160]; static bool other_same(const char *had, const char *begins) { for (; *begins; begins++) { if (isspace((unsigned char)*begins)) continue; while (isspace((unsigned char)*had)) had++; if (*had++ != *begins) return false; } return true; } static int other_n; static bool other_on, other_line; static float other_sum; static char way_[PATH_MAX], line_[1600];
+static bool line_there(const char *s, int n) {
+    while (n && (*s == ' ' || *s == '\t')) s++, n--; if (!n || memchr(s, '\n', (size_t)n)) return true; for (const char *l = mend_src; *l; l += strcspn(l, "\n"), l += *l == '\n') { l += strspn(l, " \t"); if (!strncmp(l, s, (size_t)n)) return true; } return false;
+}
 static bool mend_says(agent_worker *w, const char *text, const char *opens, float heat, int most, bool one_line) {
-    char err[200]; int n = 0, line = 0; bool any = false, end = false; const int keep = w->transcript.len; mend_new[0] = 0; ds4_chat_append_message(w->engine, &w->transcript, "user", text); mend_opens(w, opens);
-    if (!ds4_session_sync(w->session, &w->transcript, err, sizeof err)) for (int words = 0; words < most && !end;) {
-        static int out[64]; const int first = heat > 0 ? ds4_session_sample(w->session, heat, 0, 1.f, .05f, &mend_dice) : ds4_session_argmax(w->session); if (ds4_token_is_stop(w->engine, first)) break;
-        const int got = ds4_session_eval_speculative(w->session, first, most - words, ds4_token_eos(w->engine), heat, 0, 1.f, .05f, &mend_dice, out, 64, err, sizeof err); if (got < 1) break; words += got;
+    char err[200]; int n = 0, line = 0; bool any = false, end = false; const int keep = w->transcript.len; mend_new[0] = 0; ds4_chat_append_message(w->engine, &w->transcript, "user", text);
+    mend_opens(w, opens);
+    if (!mend_sync(w, err, sizeof err)) for (int words = 0; words < most && !end;) {
+        static int out[64]; int first = heat > 0 ? ds4_session_sample(w->session, heat, 0, 1.f, .05f, &mend_dice) : ds4_session_argmax(w->session); if (ds4_token_is_stop(w->engine, first)) break; const bool path_ = other_on && !other_line && ran_files;
+        if (path_) { static ds4_token_score all[20]; const int k = ds4_session_top_logprobs(w->session, all, 20); bool fits = false; for (int i = 0; i < k && !fits; i++) { size_t len = 0; char *x = ds4_token_text(w->engine, all[i].id, &len); static char now_[PATH_MAX]; snprintf(now_, sizeof now_, "%.300s%.*s%.*s", way_, n, mend_new, (int)len, x); const char *q = now_ + strspn(now_, " "); const size_t z = strcspn(q, "\n"); free(x); for (int f = 0; f < ran_files && !fits; f++) fits = z && !strncmp(ran_list[f], q, z) && (!q[z] || !ran_list[f][z]); if (fits) first = all[i].id; } }
+        const bool line_now = other_on && other_line && mend_src[0] && !memchr(mend_new, '\n', (size_t)n);
+        if (line_now) { static ds4_token_score all[20]; const int k = ds4_session_top_logprobs(w->session, all, 20); for (int i = 0; i < k; i++) { size_t len = 0; char *x = ds4_token_text(w->engine, all[i].id, &len); static char now_[3400]; const int z = snprintf(now_, sizeof now_, "%s%.*s%.*s", line_, n < 1500 ? n : 1500, mend_new, (int)(len < 200 ? len : 200), x); free(x); if (z > 0 && z < (int)sizeof now_ && line_there(now_, z)) { first = all[i].id; break; } } }
+        const char *goes_ = other_on && other_line ? memchr(mend_new, '\n', (size_t)n) : NULL; const bool plus_ = goes_ && memmem(goes_, (size_t)(mend_new + n - goes_), "\n+", 2);
+        if (other_on && (!goes_ || plus_)) { static ds4_token_score top[5]; const int k = ds4_session_top_logprobs(w->session, top, 5); float lp = -8; int taken = 0; for (int i = 0; i < k; i++) if (top[i].id == first) lp = top[i].logprob; for (int i = 0; i < k && taken < 2; i++) { if (top[i].id == first || ds4_token_is_stop(w->engine, top[i].id) || other_n == 160) continue; size_t len = 0; char *x = ds4_token_text(w->engine, top[i].id, &len); size_t j = 0; while (j < len && isspace((unsigned char)x[j])) j++; if (j < len && n < 1200) { const int l = (int)len; snprintf(other_[other_n].path, sizeof other_[0].path, "%.300s%.*s%.*s", way_, other_line ? 0 : n, mend_new, other_line ? 0 : l, x); snprintf(other_[other_n].line, sizeof other_[0].line, "%s%.*s%.*s", line_, other_line ? n : 0, mend_new, other_line ? l : 0, x); bool real_ = other_line && (plus_ || !mend_src[0] || line_there(other_[other_n].line, (int)strlen(other_[other_n].line))); for (int f = 0; f < ran_files && !real_ && !other_line; f++) real_ = !strncmp(ran_list[f], other_[other_n].path, strlen(other_[other_n].path)); if (real_) other_[other_n].v = other_sum + top[i].logprob, other_[other_n].line_stage = other_line, other_[other_n].plus = plus_, other_[other_n++].used = false, taken++; } free(x); } other_sum += lp; }
+        const int got = ds4_session_eval_speculative(w->session, first, path_ || line_now ? 1 : most - words, ds4_token_eos(w->engine), heat, 0, 1.f, .05f, &mend_dice, out, 64, err, sizeof err); if (got < 1) break; words += got;
+        if (other_on && other_line && !goes_) goes_ = memchr(mend_new, '\n', (size_t)n); if (other_on && other_line && goes_ && !plus_) { int gone_ = 1; for (const char *q = goes_; q < mend_new + n; q++) gone_ += *q == '\n' && q + 1 < mend_new + n && q[1] == '-'; if (gone_ > 9) { n = 0; mend_new[0] = 0; break; } }
         for (int i = 0; i < got && !end; i++) {
             if (ds4_token_is_stop(w->engine, out[i])) { end = true; break; } size_t len = 0; char *x = ds4_token_text(w->engine, out[i], &len);
             for (size_t j = 0; j < len && !end; j++) { if (one_line && x[j] == '\n') { end = any; continue; } if (one_line && !any && isspace((unsigned char)x[j])) continue; any = true; if (n < (int)sizeof mend_new - 1) mend_new[n++] = x[j]; if (!one_line && x[j] == '\n') { if (n - line > 3 && !strncmp(mend_new + line, "```", 3)) n = line, end = true; line = n; } } free(x);
@@ -316,7 +340,7 @@ static bool mend_says(agent_worker *w, const char *text, const char *opens, floa
     w->transcript.len = keep; if (!one_line && n - line >= 3 && !strncmp(mend_new + line, "```", 3)) n = line; while (n && isspace((unsigned char)mend_new[n - 1])) n--; mend_new[n] = 0; return n && strncmp(mend_new, "```", 3);
 }
 static bool mend_put(const char *name, const char *s, size_t n) { FILE *f = fopen(name, "w"); if (!f) return false; const bool ok = fwrite(s, 1, n, f) == n; return !fclose(f) && ok; }
-static bool mend_bare;
+static int fit_line; static bool mend_bare, mend_strict;
 static size_t mend_fits(int lines, int nth) {
     static struct { char kind; const char *s; int n, deep; } d[60]; static int full[20000]; int m = 0, old = 0, change = 0, f = 0; size_t z = 0;
     for (const char *p = mend_new, *e; *p && m < 60; p = *e ? e + 1 : e) {
@@ -329,7 +353,7 @@ static size_t mend_fits(int lines, int nth) {
     if (!old || !change) return 0; for (int i = 0; i < lines; i++) { const char *s = mend_src + mend_at[i]; if (strspn(s, " \t\r") < strcspn(s, "\n")) full[f++] = i; }
     for (int a = 0; a + old <= f; a++) {
         bool same = true; for (int i = 0, j = 0; i < m && same; i++) if (d[i].kind != '+') { const char *s = mend_src + mend_at[full[a + j++]]; s += strspn(s, " \t"); size_t n = strcspn(s, "\n"); while (n && isspace((unsigned char)s[n - 1])) n--; same = (int)n == d[i].n && !memcmp(s, d[i].s, n); }
-        if (!same || nth-- > 0) continue; int first = 0; while (d[first].kind == '+') first++; const int shift = (int)strspn(mend_src + mend_at[full[a]], " \t") - d[first].deep; int j = 0, last = full[a];
+        if (!same || nth-- > 0) continue; fit_line = full[a] + 1; int first = 0; while (d[first].kind == '+') first++; const int shift = (int)strspn(mend_src + mend_at[full[a]], " \t") - d[first].deep; int j = 0, last = full[a];
         #define LAY(p_, n_) do { const size_t q_ = (size_t)(n_); if (z + q_ >= sizeof mend_whole) return 0; memcpy(mend_whole + z, p_, q_); z += q_; } while (0)
         LAY(mend_src, mend_at[last]);
         for (int i = 0; i < m; i++) {
@@ -342,7 +366,8 @@ static size_t mend_fits(int lines, int nth) {
     }
     return 0;
 }
-static size_t mend_one(int lines) { size_t z = mend_fits(lines, 0); if (z) return z; mend_bare = true; z = mend_fits(lines, 1) ? 0 : mend_fits(lines, 0); mend_bare = false; return z; }
+static bool (*mend_seen)(int);
+static size_t mend_one(int lines) { size_t z = mend_fits(lines, 0); if (z && mend_seen && !mend_seen(fit_line)) { for (int n = 1; n < 40; n++) { if (!mend_fits(lines, n)) break; if (mend_seen(fit_line)) return mend_fits(lines, n); } z = mend_fits(lines, 0); } if (z || mend_strict) return z; mend_bare = true; z = mend_fits(lines, 1) ? 0 : mend_fits(lines, 0); mend_bare = false; return z; }
 static size_t mend_fit(int lines) {
     static char src_[sizeof mend_src], new_[sizeof mend_new]; static int at_[20000]; int n = 0; static int from_[24], to_[24]; int a = 0; bool change = false;
     for (int i = 0; ; ) { const char *p = mend_new + i; const int l = (int)strcspn(p, "\n"); const char *g = p + strspn(p, " \t"); const bool cut = !strncmp(p, "@@", 2) || (l - (g - p) == 3 && !strncmp(g, "...", 3)), end = !*p; if (cut || end) { if (change && n < 24) from_[n] = a, to_[n++] = i; change = false; a = i + l + (p[l] == '\n'); } else change = change || (*p == '+' && strncmp(p, "+++", 3)) || (*p == '-' && strncmp(p, "---", 3)); if (end) break; i += l + (p[l] == '\n'); }
@@ -354,21 +379,23 @@ static void mend_plain(void) { int q = 0; for (int i = 0; i < batch_got_n; i++) 
 static void mend_reason(agent_worker *w, int body, const char *what) {
     mend_since[0] = 0; snprintf(mend_text + body, sizeof mend_text - (size_t)body, "With this change in %.300s the run passes:\n\n%.1300s\n\nWhy had it failed, and what does the change do? One sentence, no code.", mend_name, what); if (mend_says(w, mend_text, "", 0, 120, true)) snprintf(mend_since, sizeof mend_since, "%.880s ", mend_new);
 }
-static bool mend_official(agent_worker *w, size_t z) {
+static bool mend_official(agent_worker *w, size_t z, bool begins, bool ends, const char *refuted) {
     const size_t n = strlen(mend_src); size_t a = 0, b = 0; while (a < n && a < z && mend_src[a] == mend_whole[a]) a++; while (a && mend_src[a - 1] != '\n') a--; while (b < n - a && b < z - a && mend_src[n - 1 - b] == mend_whole[z - 1 - b]) b++; while (b && mend_src[n - b - 1] != '\n') b--;
-    int first = 1; for (size_t i = 0; i < a; i++) first += mend_whole[i] == '\n'; int last = first; for (size_t i = a; i + b < z; i++) last += mend_whole[i] == '\n'; snprintf(mend_why, sizeof mend_why, "%s%s line %d of %.300s, look at the place and run the same once more.", mend_since, mend_since[0] ? "I change" : "The fault is there: I change", first, mend_name);
+    int first = 1; for (size_t i = 0; i < a; i++) first += mend_whole[i] == '\n'; int last = first; for (size_t i = a; i + b < z; i++) last += mend_whole[i] == '\n'; static int m_, g_n; static char gave[2000]; if (begins) m_ = g_n = 0, snprintf(mend_why, sizeof mend_why, "%s%s", refuted ? "" : mend_since, refuted ? "It may be this: I change" : mend_since[0] ? "I change" : "The fault is there: I change"); { const size_t y = strlen(mend_why); snprintf(mend_why + y, sizeof mend_why - y, "%s line %d of %.200s%s", begins ? "" : " and", first, mend_name, !ends ? "" : refuted ? " and run the same once more." : ", look at the place and run the same once more."); }
     for (int c = 0; c < 12; c++) { const size_t k = n - b - a; const char *q = k ? memmem(mend_src, n, mend_src + a, k) : NULL; if (q && !memmem(q + 1, n - (size_t)(q + 1 - mend_src), mend_src + a, k)) break; if (a) { a--; while (a && mend_src[a - 1] != '\n') a--; } if (b) { const char *e = memchr(mend_src + n - b, '\n', b); b -= e ? (size_t)(e - (mend_src + n - b)) + 1 : b; } }
-    size_t o = n - b - a, k = z - b - a; while (o && mend_src[a + o - 1] == '\n') o--; while (k && mend_whole[a + k - 1] == '\n') k--; if (o + k > 8000) return false; static char gave[2000]; mend_plain(); batch_squeeze(); snprintf(gave, sizeof gave, "%s", batch_got + (batch_got_n > 1900 ? batch_got_n - 1900 : 0));
-    const char *mark = strpbrk(mend_name, " '\"()&;$") ? "'" : ""; int m = snprintf(mend_own, sizeof mend_own, "edit %s%s%s <<'EOF'\n<<<<<<< SEARCH\n%.*s\n=======\n%.*s\n>>>>>>> REPLACE\nEOF\nread %s%s%s %d-%d\n", mark, mend_name, mark, (int)o, mend_src + a, (int)k, mend_whole + a, mark, mend_name, mark, first > 4 ? first - 4 : 1, last + 3);
-    mend_put(mend_name, mend_src, n); static char run_[sizeof mend_own + 80]; snprintf(run_, sizeof run_, "read() { \"$HANDS_BIN/read\" \"$@\"; }\n%s", mend_own); char *e[] = {"/bin/bash", "-c", run_, NULL}; batch_exec(w, e, true); mend_plain();     static char now_[sizeof mend_whole]; FILE *f = fopen(mend_name, "r"); const size_t g = f ? fread(now_, 1, sizeof now_, f) : 0; if (f) fclose(f); if (g != z || memcmp(now_, mend_whole, z)) mend_put(mend_name, mend_whole, z);
-    snprintf(mend_gave, sizeof mend_gave, "%.3000s%s%s", batch_got, batch_got_n && batch_got[batch_got_n - 1] != '\n' ? "\n" : "", gave); m += snprintf(mend_own + m, sizeof mend_own - (size_t)m, "%.3000s", batch_script); if (near_run[0]) { const size_t g_ = strlen(mend_gave); snprintf(mend_own + m, sizeof mend_own - (size_t)m, "%s%s", batch_script[strlen(batch_script) - 1] == '\n' ? "" : "\n", near_run); snprintf(mend_gave + g_, sizeof mend_gave - g_, "%s%s\n", g_ && mend_gave[g_ - 1] == '\n' ? "" : "\n", near_said); near_run[0] = 0; } mend_since[0] = 0; return true;
+    size_t o = n - b - a, k = z - b - a; while (o && mend_src[a + o - 1] == '\n') o--; while (k && mend_whole[a + k - 1] == '\n') k--; if (o + k > 8000 || (size_t)(begins ? 0 : m_) + o + k + 3400 > sizeof mend_own) return false; if (begins && refuted) snprintf(gave, sizeof gave, "%s", refuted), near_run[0] = 0; else if (begins) mend_plain(), batch_squeeze(), snprintf(gave, sizeof gave, "%s", batch_got + (batch_got_n > 1900 ? batch_got_n - 1900 : 0));
+    const char *mark = strpbrk(mend_name, " '\"()&;$") ? "'" : ""; const int from_ = m_; m_ += snprintf(mend_own + m_, sizeof mend_own - (size_t)m_, "edit %s%s%s <<'EOF'\n<<<<<<< SEARCH\n%.*s\n=======\n%.*s\n>>>>>>> REPLACE\nEOF\n", mark, mend_name, mark, (int)o, mend_src + a, (int)k, mend_whole + a);
+    if (refuted) g_n += snprintf(mend_gave + g_n, sizeof mend_gave - (size_t)g_n, "%s: line %d changed\n", mend_name, first); else {
+    m_ += snprintf(mend_own + m_, sizeof mend_own - (size_t)m_, "read %s%s%s %d-%d\n", mark, mend_name, mark, first > 4 ? first - 4 : 1, last + 3);
+    mend_put(mend_name, mend_src, n); static char run_[sizeof mend_own + 80]; snprintf(run_, sizeof run_, "read() { \"$HANDS_BIN/read\" \"$@\"; }\n%s", mend_own + from_); char *e[] = {"/bin/bash", "-c", run_, NULL}; batch_exec(w, e, true); mend_plain();     static char now_[sizeof mend_whole]; FILE *f = fopen(mend_name, "r"); const size_t g = f ? fread(now_, 1, sizeof now_, f) : 0; if (f) fclose(f); if (g != z || memcmp(now_, mend_whole, z)) mend_put(mend_name, mend_whole, z);
+    g_n += snprintf(mend_gave + g_n, sizeof mend_gave - (size_t)g_n, "%.3000s%s", batch_got, batch_got_n && batch_got[batch_got_n - 1] != '\n' ? "\n" : ""); } if (!ends) return true; snprintf(mend_gave + g_n, sizeof mend_gave - (size_t)g_n, "%s", gave); m_ += snprintf(mend_own + m_, sizeof mend_own - (size_t)m_, "%.3000s", batch_script); if (near_run[0]) { const size_t g_ = strlen(mend_gave); snprintf(mend_own + m_, sizeof mend_own - (size_t)m_, "%s%s", batch_script[strlen(batch_script) - 1] == '\n' ? "" : "\n", near_run); snprintf(mend_gave + g_, sizeof mend_gave - g_, "%s%s\n", g_ && mend_gave[g_ - 1] == '\n' ? "" : "\n", near_said); near_run[0] = 0; } mend_since[0] = 0; return true;
 }
 static void batch_own_step(agent_worker *w) {
     if (!mend_own[0]) return; ds4_tokens *t = &w->transcript; ds4_chat_append_assistant_prefix(w->engine, t, DS4_THINK_HIGH); ds4_tokenize_text(w->engine, mend_why, t); ds4_tokenize_rendered_chat(w->engine, "</think>\n\n" OPEN_, t); ds4_tokenize_text(w->engine, mend_own, t); ds4_tokenize_rendered_chat(w->engine, SHUT_, t); ds4_tokens_push(t, ds4_token_eos(w->engine));
     ds4_chat_append_message(w->engine, t, "tool", mend_gave); inside("ITS NEXT STEP, WRITTEN FOR IT FROM A GLANCE", "%s\n%s\n---- which prints\n%s", mend_why, mend_own, mend_gave); mend_own[0] = 0;
 }
 static const char *mend_fence(void) { const char *e = strrchr(mend_name, '.'); return e && !strcmp(e, ".py") ? "```python\n" : e && !strcmp(e, ".js") ? "```javascript\n" : e && !strcmp(e, ".ts") ? "```typescript\n" : "```\n"; }
-static uint8_t mend_went[20000]; static float mend_heat[20000]; static int mend_went_n; static char mend_trail[PATH_MAX];
+static uint8_t mend_went[20000]; static float mend_heat[20000]; static int mend_went_n; static char mend_trail[PATH_MAX], mend_origin[PATH_MAX];
 static const char *mend_next(const char *p, int *line, float *heat) {
     char *q; const long n = strtol(p, &q, 10); if (q == p) return NULL; *line = (int)n; *heat = 1; if (*q == ':') *heat = 1 / sqrtf(1 + (float)strtol(q + 1, &q, 10)); return q;
 }
@@ -385,38 +412,47 @@ static void mend_deno(const char *cov) {
     pclose(c); fclose(o);
 }
 static char mend_id[64][300]; static int mend_ids;
+enum { DENO, PYTEST, UNITTEST, SWIFT, CARGO, GO, NODE, VITEST, JEST, SUITES }; static const struct { const char *run, *only; bool rest; } SUITE[SUITES] = {[DENO] = {"deno test", " --filter '/^%s$/'", true}, [PYTEST] = {"pytest", " -q '%s'", false}, [UNITTEST] = {"-m unittest", " -q '%s'", false}, [SWIFT] = {"swift test", " --filter '%s'", true}, [CARGO] = {"cargo test", " '%s'", false}, [GO] = {"go test", " -run '^%s$'", true}, [NODE] = {"node --test", " --test-name-pattern='^%s$'", true}, [VITEST] = {"vitest", " -t '%s'", true}, [JEST] = {"jest", " -t '%s'", true}};
+static int mend_suite(const char *all, const char **behind) { const char *s = strstr(all, "\n#=#\n"); if (!s) s = all; for (int i = 0; i < SUITES; i++) { const char *t = strstr(s, SUITE[i].run); if (t) { *behind = t + strlen(SUITE[i].run); return i; } } return -1; }
 static int mend_failed(const char *all, const char *got) {
-    const char *s = strstr(all, "\n#=#\n"); if (!s) s = all; mend_ids = 0; const bool deno = strstr(s, "deno test") != NULL, py = !deno && strstr(s, "pytest") != NULL; if (!deno && !py && !strstr(s, "-m unittest")) return -1;
-    for (const char *p = got, *e; *p && mend_ids < 64; p = *e ? e + 1 : e) { e = p + strcspn(p, "\n"); const char *a = p, *b = NULL; char *to = mend_id[mend_ids];
-        if (deno) { b = strstr(p, " ... FAILED"); if (!b) break; if (b > e || isspace((unsigned char)*p)) continue; }
-        else if (py) { if (!strncmp(p, "SUBFAILED(", 10)) { for (a = e; a > p + 10 && (a[-1] != ' ' || a[-2] != ')'); a--); } else if (!strncmp(p, "FAILED ", 7)) a = p + 7; else if (!strncmp(p, "ERROR ", 6)) a = p + 6; else continue; b = a + strcspn(a, " [\n"); }
-        else { if ((strncmp(p, "FAIL: ", 6) && strncmp(p, "ERROR: ", 7)) || memmem(p, (size_t)(e - p), "_FailedTest", 11)) continue;     a = memchr(p, '(', (size_t)(e - p)); b = a ? memchr(a, ')', (size_t)(e - a)) : NULL; if (!b) continue; a++; }
-        if (b - a < 1 || b - a > 200) continue; snprintf(to, sizeof mend_id[0], "%.*s", (int)(b - a), a); size_t k = strlen(to); if (strchr(to, '\'') && !deno) continue;
-        if (!deno && !py) { const char *name = p + strcspn(p, " ") + 1; const size_t l = strcspn(name, " "); if (l < 90 && (k < l || strncmp(to + k - l, name, l))) snprintf(to + k, sizeof mend_id[0] - k, ".%.*s", (int)l, name); }
+    const char *behind; const int kind = mend_suite(all, &behind); mend_ids = 0; if (kind < 0) return -1; static char swift_[300];
+    for (const char *p = got, *e; *p && mend_ids < 64; p = *e ? e + 1 : e) { e = p + strcspn(p, "\n"); const char *a = p, *b = NULL; char *to = mend_id[mend_ids]; const size_t n = (size_t)(e - p);
+        if (kind == DENO) { b = strstr(p, " ... FAILED"); if (!b) break; if (b > e || isspace((unsigned char)*p)) continue; }
+        else if (kind == PYTEST) { if (!strncmp(p, "SUBFAILED(", 10)) { for (a = e; a > p + 10 && (a[-1] != ' ' || a[-2] != ')'); a--); } else if (!strncmp(p, "FAILED ", 7)) a = p + 7; else if (!strncmp(p, "ERROR ", 6)) a = p + 6; else continue; b = a + strcspn(a, " [\n"); }
+        else if (kind == UNITTEST) { if ((strncmp(p, "FAIL: ", 6) && strncmp(p, "ERROR: ", 7)) || memmem(p, n, "_FailedTest", 11)) continue;     a = memchr(p, '(', n); b = a ? memchr(a, ')', (size_t)(e - a)) : NULL; if (!b) continue; a++; }
+        else if (kind == SWIFT) {
+            const char *c = memmem(p, n, "Test Case '", 11), *f = memmem(p, n, "' failed", 8); if (c && f && f > c) { c += 11; if (!strncmp(c, "-[", 2)) c += 2, f--; int l = 0; for (const char *q = c; q < f && l < 290; q++) if (*q == '.' && memchr(q, ' ', (size_t)(f - q))) l = 0; else swift_[l++] = *q == ' ' || *q == '.' ? '/' : *q; swift_[l] = 0; a = swift_; b = swift_ + l; }
+            else { const char *t = memmem(p, n, " Test ", 6); f = memmem(p, n, "() failed after", 15); if (!t || !f || f < t) continue; a = t + 6; b = f; } }
+        else if (kind == CARGO) { b = memmem(p, n, " ... FAILED", 11); if (strncmp(p, "test ", 5) || !b) continue; a = p + 5; }
+        else if (kind == GO) { if (strncmp(p, "--- FAIL: ", 10)) continue; a = p + 10; b = a + strcspn(a, " (\n"); }
+        else { static const char *const cross[] = {"\xe2\x9c\x96 ", "\xe2\x97\x8f ", "\xc3\x97 ", "not ok ", " FAIL ", NULL}; const char *q = p; while (*q == ' ') q++; bool is = false; for (const char *const *c = cross; *c && !is; c++) if (!strncmp(q, **c == ' ' ? *c + 1 : *c, strlen(*c) - (**c == ' '))) is = true, a = q + strlen(*c) - (**c == ' '); if (!is) continue; for (const char *c = a; c < e; c++) if (!strncmp(c, " > ", 3)) a = c + 3; else if (!strncmp(c, " \xe2\x80\xba ", 5)) a = c + 5; else if (!strncmp(c, " - ", 3) && *q == 'n') a = c + 3; for (b = e; b > a && b[-1] == ' '; b--); if (b > a && b[-1] == ')') { const char *c = b - 1; while (c > a && *c != '(') c--; if (c > a + 1 && c[-1] == ' ' && isdigit((unsigned char)c[1]) && (strstr(c, "ms)") == b - 3 || strstr(c, "s)") == b - 2)) b = c - 1; } if (b > a && b[-1] == ':') continue; }
+        if (b - a < 1 || b - a > 200) continue; snprintf(to, sizeof mend_id[0], "%.*s", (int)(b - a), a); size_t k = strlen(to); if (strchr(to, '\'') && kind != DENO && kind < NODE) continue;
+        if (kind == UNITTEST) { const char *name = p + strcspn(p, " ") + 1; const size_t l = strcspn(name, " "); if (l < 90 && (k < l || strncmp(to + k - l, name, l))) snprintf(to + k, sizeof mend_id[0] - k, ".%.*s", (int)l, name); }
         bool twice = false; for (int i = 0; i < mend_ids; i++) twice = twice || !strcmp(mend_id[i], to); mend_ids += !twice; }
     return mend_ids;
 }
 static const char *mend_narrow(const char *all) {
-    static char out[sizeof batch_all]; const char *s = strstr(all, "\n#=#\n"), *t; if (!s) s = all; const bool deno = (t = strstr(s, "deno test")) != NULL, py = !deno && (t = strstr(s, "pytest")) != NULL; if (!mend_ids || (!deno && !py && !(t = strstr(s, "-m unittest"))) || strstr(t, "--filter")) return NULL;
-    const char *rest = t + (deno ? 9 : py ? 6 : 11); size_t z = (size_t)(rest - all); if (z + 8192 > sizeof out) return NULL; memcpy(out, all, z); char id[300]; snprintf(id, sizeof id, "%s", mend_id[0]); for (char *c = id; deno && *c; c++) if (!isalnum((unsigned char)*c) && *c != ' ' && !(*c & 128)) *c = '.';
-    snprintf(out + z, sizeof out - z, deno ? " --filter '/^%s$/'%s" : " -q '%s'%s", id, deno ? rest : rest + strcspn(rest, "\n")); return out;
+    static char out[sizeof batch_all]; const char *rest; const int kind = mend_suite(all, &rest); if (!mend_ids || kind < 0 || strstr(rest, "--filter") || (kind >= GO && (strstr(rest, "-run ") || strstr(rest, "--test-name-pattern")))) return NULL;
+    size_t z = (size_t)(rest - all); if (z + 8192 > sizeof out) return NULL; memcpy(out, all, z); char id[300]; snprintf(id, sizeof id, "%s", mend_id[0]); for (char *c = id; (kind == DENO || kind >= NODE) && *c; c++) if (!isalnum((unsigned char)*c) && *c != ' ' && !(*c & 128)) *c = '.';
+    z += (size_t)snprintf(out + z, sizeof out - z, SUITE[kind].only, id); snprintf(out + z, sizeof out - z, "%s", SUITE[kind].rest ? rest : rest + strcspn(rest, "\n")); return out;
 }
 static bool mend_fewer(agent_worker *w, char *const whole[]) {
     static char was[64][300]; const int n = mend_ids; memcpy(was, mend_id, sizeof was); if (batch_passes(w, whole) == 0) { mend_ids = 0; return true; } const int k = mend_failed(whole[2], batch_got); bool less = k > 0 && k < n; for (int i = 0; i < k && less; i++) { bool old = false; for (int j = 0; j < n; j++) old = old || !strcmp(was[j], mend_id[i]); less = old; } if (!less) memcpy(mend_id, was, sizeof was), mend_ids = n; return less;
 }
+static void side_put(bool new_) { for (int i = 0; i < sides; i++) mend_put(side_name[i], new_ ? side_new[i] : side_src[i], new_ ? side_z[i] : side_n[i]); }
 static bool mend_neighbours(agent_worker *w, char *const again[], char *const whole[], size_t size, size_t z) {
     static char out[sizeof batch_all], name[300], now_[64][300], id_[64][300]; near_run[0] = near_said[0] = 0; const char *s = strstr(whole[2], "\n#=#\n"), *t; if (!s) s = whole[2]; if (!mend_ids || (!strstr(s, " -k ") && !strstr(s, "::"))) return true; if (!(s = strstr(again[2], "\n#=#\n"))) s = again[2]; const bool py = (t = strstr(s, "pytest")) != NULL; if (!py && !(t = strstr(s, "-m unittest"))) return true;
     snprintf(name, sizeof name, "%s", mend_id[0]); if (py) { char *c = strstr(name, "::"); if (!c) return true; *c = 0; } else for (int i = 0; i < 2; i++) { char *c = strrchr(name, '.'); if (!c) return true; *c = 0; }
     const char *rest = t + (py ? 6 : 11); const size_t n = (size_t)(rest - again[2]); if (n + 8192 > sizeof out) return true; memcpy(out, again[2], n); snprintf(out + n, sizeof out - n, " -q '%s'%s", name, rest + strcspn(rest, "\n")); char *q[] = {again[0], again[1], out, NULL}; const int ids = mend_ids; memcpy(id_, mend_id, sizeof id_);
     const double took_ = mend_took; mend_took = 8; const int rc_ = batch_passes(w, q); bool good = rc_ == 0; if (rc_ == 124) { mend_took = took_; memcpy(mend_id, id_, sizeof id_); mend_ids = ids; return true; }
     if (good) { mend_plain(); int e = batch_got_n; while (e && isspace((unsigned char)batch_got[e - 1])) e--; int a = e; while (a && batch_got[a - 1] != '\n') a--; snprintf(near_said, sizeof near_said, "%.*s", e - a, batch_got + a); const char *l = out + n; while (l > out && l[-1] != '\n') l--; const char *p = strstr(l, "PYTHONPATH=$HANDS/py:"); if (p) snprintf(near_run, sizeof near_run, "%.*sPYTHONPATH=%.*s", (int)(p - l), l, (int)strcspn(p + 21, "\n"), p + 21); else snprintf(near_run, sizeof near_run, "%.*s", (int)strcspn(l, "\n"), l); }
-    if (!good) { const int k = mend_failed(out, batch_got); memcpy(now_, mend_id, sizeof now_); good = true; if (k > 0) { mend_put(mend_name, mend_src, size); batch_passes(w, q); const int b = mend_failed(out, batch_got); mend_put(mend_name, mend_whole, z); for (int i = 0; i < k; i++) { bool old = false; for (int j = 0; j < b; j++) old = old || !strcmp(now_[i], mend_id[j]); good = good && old; } } }
+    if (!good) { const int k = mend_failed(out, batch_got); memcpy(now_, mend_id, sizeof now_); good = true; if (k > 0) { if (sides) side_put(false); else mend_put(mend_name, mend_src, size); batch_passes(w, q); const int b = mend_failed(out, batch_got); if (sides) side_put(true); else mend_put(mend_name, mend_whole, z); for (int i = 0; i < k; i++) { bool old = false; for (int j = 0; j < b; j++) old = old || !strcmp(now_[i], mend_id[j]); good = good && old; } } }
     mend_took = took_; memcpy(mend_id, id_, sizeof id_); mend_ids = ids; if (!good) near_run[0] = 0, inside("TRIED", "the named test passes, but another one of %s fails that had passed", name); return good;
 }
 static int mend_where(agent_worker *w, char *const again[], char *const whole[], char *names, size_t cap) {
     static char here[PATH_MAX], l[1 << 18], cov[PATH_MAX]; size_t z = 0; names[0] = 0; snprintf(mend_trail, sizeof mend_trail, "%s/went", batch_dir); unlink(mend_trail); const bool deno = strstr(batch_script, "deno ") != NULL; if (!(deno || strstr(batch_script, "py")) || !realpath(".", here)) return 0; const size_t h = strlen(here); char *q[] = {again[0], again[1], again[2], NULL};
     if (deno) { snprintf(cov, sizeof cov, "%s/ran%d", batch_dir, mend_n); setenv("DENO_COVERAGE_DIR", cov, 1); } else if (whole && mend_took < 8) q[2] = whole[2], setenv("HANDS_TEST", mend_id[0], 1);
-    setenv("HANDS_LINES", mend_trail, 1); setenv("HANDS_TRIAL", "1", 1); batch_exec(w, q, true); unsetenv("HANDS_LINES"); unsetenv("HANDS_TRIAL"); unsetenv("HANDS_TEST"); unsetenv("DENO_COVERAGE_DIR"); if (deno) mend_deno(cov); FILE *f = fopen(mend_trail, "r"); if (!f) return 0;
+    snprintf(mend_origin, sizeof mend_origin, "%s/origin", batch_dir); unlink(mend_origin); setenv("HANDS_ORIGIN", mend_origin, 1); setenv("HANDS_LINES", mend_trail, 1); setenv("HANDS_TRIAL", "1", 1); batch_exec(w, q, true); unsetenv("HANDS_LINES"); unsetenv("HANDS_ORIGIN"); unsetenv("HANDS_TRIAL"); unsetenv("HANDS_TEST"); unsetenv("DENO_COVERAGE_DIR"); if (deno) mend_deno(cov); FILE *f = fopen(mend_trail, "r"); if (!f) return 0;
     int files = 0; mend_all_ran = 0; for (int pass = 0; pass < 2 && files < 40; pass++) { rewind(f); const size_t was = z; int more = 0;
         while (fgets(l, sizeof l, f)) { char *t = strchr(l, '\t'); if (!t || t[1] != "FM"[pass] || strncmp(l, here, h) || l[h] != '/') continue; t[1] = 0; const char *r = l + h, *p = strstr(names, r + 1); if (p && (p == names || p[-1] == '\n')) continue; *t = 0; if (strstr(r, "/test") || strstr(r, "_test.") || strstr(r, ".test.") || strstr(r, "/spec") || strstr(r, "/conftest.")) continue; float most = 0, h1; int n1; for (p = t + 2; (p = mend_next(p, &n1, &h1)); ) { if (h1 > most) most = h1; mend_all_ran += !pass; } z += (size_t)snprintf(names + z, cap - z, "%s\t%.3f\n", r + 1, pass ? .5f : most); more++; if (z >= cap) return (int)(names[z = was] = 0, z); }
         if (pass && files + more > 40) names[z = was] = 0; else files += more; }
@@ -429,9 +465,6 @@ static void mend_ran(void) {
 static bool mend_called(int from, int to, const char *what) {
     if (!mend_went_n) return true; if (!strncmp(what, "class ", 6) && to - from > 40) return false; for (int l = from; l <= to; l++) if (mend_went[l] & 2) return true; return false;
 }
-static bool mend_shows(int l, int from) {
-    if (!mend_went_n || l == from || mend_went[l] & 2) return true; const char *s = mend_src + mend_at[l - 1]; s += strspn(s, " \t"); return !strncmp(s, "else:", 5) || !strncmp(s, "try:", 4) || !strncmp(s, "except", 6) || !strncmp(s, "finally:", 8) || (*s && strchr(")]}", *s));
-}
 static bool mend_tells(const char *s, size_t l) {
     static const char *const word[] = {"FAIL", "fail", "Traceback", "File \"", "expected", "Expected", "got", "Got", "actual", "Actual", "Assert", "E  ", "error", "not ok", "Values there", "\xe2\x9c", "\xc3\x97", NULL}; while (l && (*s == ' ' || *s == '\t')) s++, l--; for (const char *const *w = word; *w; w++) if (l >= strlen(*w) && !strncmp(s, *w, strlen(*w))) return true;
     size_t k = 0; while (k < l && (isalnum((unsigned char)s[k]) || s[k] == '.' || s[k] == '_')) k++; return k > 5 && (!strncmp(s + k - 5, "Error", 5) || (k > 9 && !strncmp(s + k - 9, "Exception", 9))) && (k == l || s[k] == ':' || s[k] == ' ');
@@ -442,7 +475,8 @@ static const char *mend_telling(const char *s, int n) {
 }
 static char mend_tale[2][2200], mend_first[1000]; static int tale_n;
 static void mend_short(const char *s, int n, char *to, size_t cap) {
-    size_t z = 0; to[0] = 0; for (const char *p = s, *e; p < s + n; p = e + 1) { e = memchr(p, '\n', (size_t)(s + n - p)); if (!e) e = s + n; const size_t l = (size_t)(e - p) < 200 ? (size_t)(e - p) : 200; if (mend_tells(p, l) && z + l + 2 < cap) { memcpy(to + z, p, l); z += l; to[z++] = '\n'; to[z] = 0; } }
+    size_t z = 0; int both = 0; to[0] = 0; for (const char *p = s, *e; p < s + n; p = e + 1) { e = memchr(p, '\n', (size_t)(s + n - p)); if (!e) e = s + n; size_t l = (size_t)(e - p) < 300 ? (size_t)(e - p) : 300; if (both) both--; if (memmem(p, l, "strictly", 8) || memmem(p, l, "deep-equal", 10) || memmem(p, l, "expected", 8)) both = 12; if (!(mend_tells(p, l) || (both && l > 2 && (*p == '+' || *p == '-') && p[1] == ' ')) || z + l + 2 >= cap) continue;
+        for (size_t i = 0; i < l; i++) { if (p[i] == '(' || !strncmp(p + i, " in ", 4)) { size_t j = i + (p[i] == '(' ? 1 : 4); const size_t d = j; while (j < l && (isdigit((unsigned char)p[j]) || p[j] == '.')) j++; if (j > d && j < l && (p[j] == 's' || !strncmp(p + j, "ms", 2))) { i = j + (p[j] == 'm') + (p[i] == '('); continue; } } to[z++] = p[i]; } to[z++] = '\n'; to[z] = 0; }
 }
 static void mend_failing(const char *what, bool fresh) {
     static char now_[1000]; mend_plain(); mend_short(batch_got, batch_got_n, now_, sizeof now_); if (fresh) { tale_n = 0; snprintf(mend_first, sizeof mend_first, "%s", now_); return; }
@@ -450,138 +484,217 @@ static void mend_failing(const char *what, bool fresh) {
 }
 static void mend_nowhere(void) { snprintf(mend_tale[tale_n++ & 1], sizeof mend_tale[0], "This fits no place of %.300s, such lines do not stand there:\n%.900s\n\n", mend_name, mend_new); }
 static const char *mend_so_far(void) { static char out[4600]; snprintf(out, sizeof out, "%s%s", tale_n > 1 ? mend_tale[tale_n & 1] : "", tale_n ? mend_tale[(tale_n - 1) & 1] : ""); return out; }
-static void mend_map(char list[][400], const int *num, const float *p, int k) {
-    static char t_[PATH_MAX + 8]; snprintf(t_, sizeof t_, "%s/trail", batch_bin); char *o[5] = {t_}; int n = 1; for (int i = 0; i < k && n < 4; i++) if (!i || p[i] > .06f) o[n++] = list[num[i] - 1]; o[n] = NULL; if (!batch_ask(o)) return;
-    int y = snprintf(mend_own, sizeof mend_own, "trail"); for (int i = 1; i < n; i++) y += snprintf(mend_own + y, sizeof mend_own - (size_t)y, " %s", o[i]); snprintf(mend_own + y, sizeof mend_own - (size_t)y, "\n"); snprintf(mend_gave, sizeof mend_gave, "%.6000s", batch_got); snprintf(mend_why, sizeof mend_why, "Which functions does the failing test go through?");
-}
-static char mend_dream[6000], force_file[PATH_MAX]; static int mend_dreams, force_from[16], force_to[16], force_n; static bool force_all;
-static bool mend_long(const char *name, int most) { FILE *f = fopen(name, "r"); int n = 0, c; while (f && n <= most && (c = getc_unlocked(f)) != EOF) n += c == '\n'; if (f) fclose(f); return n > most; }
-static char dream_file[400];
+static char mend_dream[6000], dream_file[400], mend_shown[1 << 16]; static struct { char file[400]; int a, b; bool table; } place_[24]; static int places;
 static void mend_dreamt(const char *s, const char *said) {
-    size_t z = 0; int n = 0; for (const char *p = said; *p && z < 700 && n < 10;) { while (*p && !isalpha((unsigned char)*p) && *p != '_') p++; const char *q = p; bool joint = false; for (; isalnum((unsigned char)*p) || *p == '_'; p++) joint = joint || (p > q && (*p == '_' || (isupper((unsigned char)*p) && islower((unsigned char)p[-1])))); if (!strncmp(q, "test_", 5)) q += 5; size_t l = (size_t)(p - q); if (!joint || p <= q || l < 6 || l > 60 || !strncmp(q, "assert", 6) || !strncmp(q, "Assert", 6) || (l > 5 && !strncmp(p - 5, "Error", 5)) || memmem(mend_dream, z, q, l)) continue; memcpy(mend_dream + z, q, l); z += l; mend_dream[z++] = ' '; n++; }
-    dream_file[0] = 0; for (const char *l = s; *l; l += strcspn(l, "\n"), l += *l == '\n') if (!strncmp(l, "+++ ", 4) || !strncmp(l, "--- ", 4)) { const char *f = l + 4; if (!strncmp(f, "a/", 2) || !strncmp(f, "b/", 2)) f += 2; snprintf(dream_file, sizeof dream_file, "%.*s", (int)strcspn(f, " \t\r\n"), f); }
-    z += (size_t)snprintf(mend_dream + z, sizeof mend_dream - z, "\n%.2600s\n", s); for (const char *p = s; *p && z < sizeof mend_dream - 80; p++) { const char c = *p; if (c == '_' || !isalnum((unsigned char)c) || (isupper((unsigned char)c) && p > s && islower((unsigned char)p[-1]))) mend_dream[z++] = ' '; if (isalnum((unsigned char)c)) mend_dream[z++] = c; } mend_dream[z] = 0; mend_dreams = 1;
+    size_t z = 0; int n = 0; const char *t = mend_ids ? mend_id[0] : ""; for (const char *p = t; *p; p++) if (((*p == ':' || *p == '.' || *p == '/') && p[1] && !strchr(p, ' ')) && strpbrk(p + 1, ":./") == NULL) t = p + 1; if (!strncmp(t, "test_", 5)) t += 5;
+    #define PARTS(s_, n_) for (const char *p = s_; p < (s_) + (n_) && z < sizeof mend_dream - 80; p++) { const char c = *p; if (c == '_' || !isalnum((unsigned char)c) || (isupper((unsigned char)c) && p > (s_) && islower((unsigned char)p[-1]))) mend_dream[z++] = ' '; if (isalnum((unsigned char)c)) mend_dream[z++] = c; } mend_dream[z++] = ' '
+    PARTS(t, strlen(t)); mend_dream[z++] = '\n';
+    for (const char *p = said; *p && z < 900 && n < 10;) { while (*p && !isalpha((unsigned char)*p) && *p != '_') p++; const char *q = p; bool joint = false; for (; isalnum((unsigned char)*p) || *p == '_'; p++) joint = joint || (p > q && (*p == '_' || (isupper((unsigned char)*p) && islower((unsigned char)p[-1])))); if (!strncmp(q, "test_", 5)) q += 5; size_t l = (size_t)(p - q); if (!joint || p <= q || l < 6 || l > 60 || !strncmp(q, "assert", 6) || !strncmp(q, "Assert", 6) || (l > 5 && !strncmp(p - 5, "Error", 5)) || memmem(mend_dream, z, q, l)) continue; memcpy(mend_dream + z, q, l); z += l; mend_dream[z++] = ' '; n++; }
+    dream_file[0] = 0; for (const char *l = s; *l; l += strcspn(l, "\n"), l += *l == '\n') { const size_t k = strcspn(l, "\n"); if (!strncmp(l, "+++ ", 4) || !strncmp(l, "--- ", 4)) { const char *f = l + 4; if (!strncmp(f, "a/", 2) || !strncmp(f, "b/", 2)) f += 2; snprintf(dream_file, sizeof dream_file, "%.*s", (int)strcspn(f, " \t\r\n"), f); } else if (z + k + 2 < 3600) memcpy(mend_dream + z, l, k), z += k, mend_dream[z++] = '\n'; }
+    PARTS(s, strlen(s)); mend_dream[z] = 0;
+    #undef PARTS
 }
-static bool mend_sought(char list[][400], int files, int least) {
-    static char g_[PATH_MAX + 8], file_[12][400]; snprintf(g_, sizeof g_, "%s/glance", batch_bin); char *q[] = {g_, mend_dream, NULL, NULL}; int n = 0; force_n = 0; if (mend_dreams < least || !batch_ask(q)) return false; for (int i = 0; i < files && !n; i++) if (dream_file[0] && !strcmp(dream_file, list[i])) snprintf(file_[n++], sizeof file_[0], "%s", list[i]); dream_file[0] = 0;
-    for (char *s = strtok(batch_got, "\n"); s && n < 12; s = strtok(NULL, "\n")) for (int i = 0; i < files; i++) if (!strcmp(s, list[i]) && !(n && !strcmp(file_[0], s))) { snprintf(file_[n++], sizeof file_[0], "%s", s); break; }
-    static char kept[PATH_MAX]; snprintf(kept, sizeof kept, "%s", mend_name);
-    for (int i = 0; i < n && !force_n; i++) { snprintf(mend_name, sizeof mend_name, "%s", file_[i]); mend_ran(); q[2] = file_[i]; setenv("HANDS_TOP", "4", 1); const bool told = batch_ask(q); unsetenv("HANDS_TOP"); if (told) for (char *s = strtok(batch_got, "\n"); s && force_n < 4; s = strtok(NULL, "\n")) { const char *h = strchr(s, ' '); if (h && sscanf(s, "%d-%d", force_from + force_n, force_to + force_n) == 2 && strncmp(h + 1, "class ", 6) && force_to[force_n] - force_from[force_n] < 160 && mend_called(force_from[force_n], force_to[force_n], h + 1)) force_n++; } if (!force_n) continue; snprintf(force_file, sizeof force_file, "%s", file_[i]);
-        static int a_[256], b_[256]; int m = 0, total = 0, left = 0; for (int j = 0; j < force_n; j++) total += force_to[j] - force_from[j] + 1; setenv("HANDS_ALL", "1", 1); const bool all_ = batch_ask(q); unsetenv("HANDS_ALL");
-        if (all_) for (char *s = strtok(batch_got, "\n"); s && m < 256; s = strtok(NULL, "\n")) { const char *h = strchr(s, ' '); if (!h || sscanf(s, "%d-%d", a_ + m, b_ + m) != 2 || !mend_called(a_[m], b_[m], h + 1)) continue; bool in = false; for (int j = 0; j < force_n; j++) in = in || (a_[m] <= force_to[j] && b_[m] >= force_from[j]); if (!in) m++; }
-        for (left = m; left && force_n < 16;) { int near = -1, far_ = 1 << 30; for (int j = 0; j < m; j++) { if (!a_[j]) continue; const int d = abs(a_[j] - force_from[0]); if (d < far_) far_ = d, near = j; } if (near < 0) break; const int n_ = b_[near] - a_[near] + 1; if (total + n_ > 120) break; total += n_; int j = force_n++; for (; j && force_from[j - 1] > a_[near]; j--) force_from[j] = force_from[j - 1], force_to[j] = force_to[j - 1]; force_from[j] = a_[near]; force_to[j] = b_[near]; a_[near] = 0; left--; }
-        force_all = !left || !mend_long(file_[i], 220); }
-    snprintf(mend_name, sizeof mend_name, "%s", kept); mend_ran(); return force_n > 0;
+static char seen_in[PATH_MAX]; static bool mend_is_seen(int l) { for (int i = 0; i < places; i++) if (!strcmp(place_[i].file, seen_in) && l >= place_[i].a && l <= place_[i].b) return true; return false; }
+static int mend_place(const char *f, int a, int b, bool table) { if (places == 24) return 0; int j = places++; while (j && strcmp(place_[j - 1].file, f) && !table) { bool there = false; for (int i = 0; i < j - 1; i++) there = there || (!strcmp(place_[i].file, f) && !place_[i].table); if (!there) break; place_[j] = place_[j - 1]; j--; } for (; j && !strcmp(place_[j - 1].file, f) && place_[j - 1].table == table && place_[j - 1].a > a; j--) place_[j] = place_[j - 1]; snprintf(place_[j].file, sizeof place_[0].file, "%s", f); place_[j].a = a; place_[j].b = b; place_[j].table = table; return b - a + 1; }
+static bool mend_sought(char list[][400], int files) {
+    static char ask_[3][PATH_MAX + 12], file_[12][400], span_[600]; static int a_[256], b_[256]; static const char *const say[] = {"glance", "used", "suspects"}; for (int i = 0; i < 3; i++) snprintf(ask_[i], sizeof ask_[0], "%s/%s", batch_bin, say[i]); char *q[70] = {ask_[2], mend_dream}; int n = 2, total = 0, more = 0, fs = 0; places = 0;
+    #define SPANS(...) for (char *s = strtok(batch_got, "\n"); s; s = strtok(NULL, "\n")) { const bool sure_ = *s == '!'; s += sure_; const char *h = strchr(s, ' '); int a, b; if (h && sscanf(s, "%d-%d", &a, &b) == 2) { h++; __VA_ARGS__; } }
+    #define FREE_(f_) bool in = false; for (int j = 0; j < places; j++) in = in || (!strcmp(place_[j].file, f_) && a <= place_[j].b && b >= place_[j].a)
+    if (files) { for (int pass = 0; pass < 2; pass++) for (int i = 0; i < files && n < 68; i++) if ((dream_file[0] && !strcmp(dream_file, list[i])) == !pass) q[n++] = list[i]; q[n] = NULL; if (!batch_ask(q)) return false; SPANS(FREE_(h); if (!in && (!places || total + b - a < (sure_ ? 330 : 150))) total += mend_place(h, a, b, false)) }
+    else { q[0] = ask_[0]; q[2] = NULL; if (!batch_ask(q)) return false; if (dream_file[0] && !access(dream_file, R_OK)) snprintf(file_[fs++], sizeof file_[0], "%s", dream_file); for (char *s = strtok(batch_got, "\n"); s && fs < 6; s = strtok(NULL, "\n")) if (!fs || strcmp(file_[0], s)) snprintf(file_[fs++], sizeof file_[0], "%s", s);
+        for (int i = 0; i < fs && total < 90; i++) { q[2] = file_[i]; q[3] = NULL; setenv("HANDS_TOP", "4", 1); const bool told = batch_ask(q); unsetenv("HANDS_TOP"); if (told) SPANS(FREE_(file_[i]); if (!in && strncmp(h, "class ", 6) && b - a < 160 && (!places || total + b - a < 150)) total += mend_place(file_[i], a, b, false)) } }
+    if (!places) return false; { static char first_[400]; snprintf(first_, sizeof first_, "%s", place_[0].file); const int at = place_[0].a; int m = 0; snprintf(mend_name, sizeof mend_name, "%s", first_); mend_ran(); q[0] = ask_[0]; q[2] = first_; q[3] = NULL; setenv("HANDS_ALL", "1", 1); const bool all_ = files && batch_ask(q); unsetenv("HANDS_ALL");
+        if (all_) SPANS(FREE_(first_); if (!in && m < 256 && mend_called(a, b, h)) a_[m] = a, b_[m++] = b)
+        while (places < 16) { int near = -1; for (int j = 0; j < m; j++) if (a_[j] && (near < 0 || abs(a_[j] - at) < abs(a_[near] - at))) near = j; if (near < 0 || abs(a_[near] - at) > 60 || total + b_[near] - a_[near] + 1 > 170) break; total += mend_place(first_, a_[near], b_[near], false); a_[near] = 0; } }
+    for (int i = 0, own_ = places, j; i < own_; i = j) { int z = 0; static char it[400]; snprintf(it, sizeof it, "%s", place_[i].file); for (j = i; j < own_ && !strcmp(place_[j].file, it); j++) if (z < 560) z += snprintf(span_ + z, sizeof span_ - (size_t)z, "%s%d-%d", z ? "," : "", place_[j].a, place_[j].b);
+        char *u[64] = {ask_[1], mend_dream, it, span_}; int k = 4; for (int x = 0; x < files && k < 62; x++) if (strcmp(list[x], it)) u[k++] = list[x]; u[k] = NULL; if (batch_ask(u)) for (char *s = strtok(batch_got, "\n"); s && more < 60; s = strtok(NULL, "\n")) { static char f_[400]; int a, b; if (sscanf(s, "%d-%d %399[^\n]", &a, &b, f_) != 3 || b - a > 59) continue; FREE_(f_); if (!in) more += mend_place(f_, a, b, true); } }
+    #undef FREE_
+    #undef SPANS
+    return true;
+}
+static int mend_load(const char *path) {
+    FILE *f = fopen(path, "r"); if (!f) return 0; const size_t size = fread(mend_src, 1, sizeof mend_src - 1, f); fclose(f); mend_src[size] = 0; if (!size || size > sizeof mend_src - 2 || memchr(mend_src, 0, size)) return 0; int all = 0; for (size_t i = 0; i < size && all < 19999; all++) { mend_at[all] = (int)i; i += strcspn(mend_src + i, "\n") + 1; } return all;
+}
+static bool mend_home(char *path, size_t cap) {
+    static char g_[PATH_MAX + 8], kept_[sizeof mend_new], file_[16][400]; int n = 0; snprintf(g_, sizeof g_, "%s/glance", batch_bin); snprintf(kept_, sizeof kept_, "%s", mend_new); char *q[] = {g_, kept_, NULL}; if (!batch_ask(q)) return false; for (char *s = strtok(batch_got, "\n"); s && n < 16; s = strtok(NULL, "\n")) snprintf(file_[n++], sizeof file_[0], "%s", s);
+    bool found = false; mend_strict = true; for (int i = 0; i < n && !found; i++) { const int all = mend_load(file_[i]); snprintf(mend_new, sizeof mend_new, "%s", kept_); if (all && mend_fit(all)) snprintf(path, cap, "%s", file_[i]), found = true; } mend_strict = false; snprintf(mend_new, sizeof mend_new, "%s", kept_); return found;
 }
 static bool batch_mend(agent_worker *w, char *const again[], char *const whole[]) {
     static char list[60][400]; static float list_heat[60]; int files = 0, named = -1, many = 0, num[20], tries = 0, line = 0; float p[20], by[20]; const double t0 = now_sec(); mend_n++; mend_own[0] = 0; ds4_read_quickly(true);
     memcpy(mend_got, batch_got, (size_t)batch_got_n + 1); const int got_n = batch_got_n; const bool stopped = batch_stopped; bool ok = false; FILE *f; static char names_[1 << 16], one_[BATCH_ROOM]; const char *fails = mend_got; int fails_n = got_n;
     #define BACK (memcpy(batch_got, mend_got, (size_t)got_n + 1), batch_got_n = got_n, batch_stopped = stopped)
     if (whole) { setenv("HANDS_TRIAL", "1", 1); const int rc = batch_passes(w, again); unsetenv("HANDS_TRIAL"); mend_plain(); memcpy(one_, batch_got, (size_t)batch_got_n + 1); fails = one_; fails_n = batch_got_n; BACK; if (!rc) return false; }
-    const char *said = mend_telling(fails, fails_n); if (!force_n) tale_n = mend_dreams = 0, mend_dream[0] = 0; mend_short(fails, fails_n, mend_first, sizeof mend_first);
-    const int trail = force_n ? 1 : mend_where(w, again, whole, names_, sizeof names_); if (force_n) snprintf(names_, sizeof names_, "%s\n", force_file); BACK; if (!trail) { if (!(f = popen("(git ls-files -co --exclude-standard 2>/dev/null || find . -type f -not -path '*/.*' | sed 's,^\\./,,') | grep -E '\\.(py|js|ts|mjs|cjs|jsx|tsx|rb|go|rs|php|swift|sh|c|m)$' | grep -Eiv '(^|/)(node_modules|dist|build|vendor|docs?)/|test|spec' | head -n 300", "r"))) return false; names_[fread(names_, 1, sizeof names_ - 1, f)] = 0; pclose(f); }
+    const char *said = mend_telling(fails, fails_n); tale_n = 0; mend_short(fails, fails_n, mend_first, sizeof mend_first);
+    const int trail = mend_where(w, again, whole, names_, sizeof names_); BACK; if (!trail) { if (!(f = popen("(git ls-files -co --exclude-standard 2>/dev/null || find . -type f -not -path '*/.*' | sed 's,^\\./,,') | grep -E '\\.(py|js|ts|mjs|cjs|jsx|tsx|rb|go|rs|php|swift|sh|c|m)$' | grep -Eiv '(^|/)(node_modules|dist|build|vendor|docs?)/|test|spec' | head -n 300", "r"))) return false; names_[fread(names_, 1, sizeof names_ - 1, f)] = 0; pclose(f); }
     for (char *s = strtok(names_, "\n"); s; s = strtok(NULL, "\n")) { char *h = strchr(s, '\t'); float heat = 1; if (h) *h = 0, heat = strtof(h + 1, NULL); if (strlen(s) > 398) continue; const char *b = strrchr(s, '/'); b = b ? b + 1 : s; char stem[200]; snprintf(stem, sizeof stem, "%.*s", (int)strcspn(b, "."), b); const bool there = strstr(fails, b) || (strlen(stem) > 3 && (strstr(fails, stem) || strstr(batch_script, stem))); if (there && many < files && files < 60) { memmove(list + many + 1, list + many, sizeof list[0] * (size_t)(files - many)); memmove(list_heat + many + 1, list_heat + many, sizeof list_heat[0] * (size_t)(files - many)); list_heat[many] = heat; strcpy(list[many++], s); files++; } else if (files < 60) { many += there; list_heat[files] = heat; strcpy(list[files++], s); } }
-    if (!files) return false; bool dreamt = false;
-    if (trail && !force_n && !batch_stopped && (files > 1 || mend_long(list[0], 420))) {
-        int n = snprintf(mend_text, sizeof mend_text, "A run fails. What it prints:\n\n%s\n\nIt went through these source files:\n", said); for (int i = 0; i < files && i < 30; i++) n += snprintf(mend_text + n, sizeof mend_text - (size_t)n, "%s\n", list[i]);
-        snprintf(mend_text + n, sizeof mend_text - (size_t)n, "\nThe test is right, the fault is in one of these files. You have not seen their code yet. Write the smallest change you expect to mend this, as a diff. Its first line is '+++ ' and the one of these files it belongs in; then imagine how the lines read that go and those that come, with the head of the function they stand in.");
-        if (mend_says(w, mend_text, "```diff\n", 0, 130, false)) { inside("TRIED", "what it expects, without having seen the code; only to search with:\n%s", mend_new); mend_dreamt(mend_new, said);
-            if (mend_sought(list, files, 1)) { static char first_[400]; const float heat_ = list_heat[0]; snprintf(first_, sizeof first_, "%s", list[0]); agent_trace(w, "a glance: what it expects leads to %s %d-%d and %d more, %.1f s", force_file, force_from[0], force_to[0], force_n - 1, now_sec() - t0); BACK; const bool good = batch_mend(w, again, whole); force_n = 0; mend_dreams = 0; mend_dream[0] = 0; if (good || batch_stopped) return good; dreamt = true; if (force_all && files == 1) return false; snprintf(list[0], sizeof list[0], "%s", first_); list_heat[0] = heat_; } }
-    }
-    if (files == 1 || (many == 1 && !trail)) named = 0;
-    if (named < 0) { int n = snprintf(mend_text, sizeof mend_text, trail ? "A run fails. What it prints:\n\n%s\n\nThe source files it went through:\n" : "A run fails. What it prints:\n\n%s\n\nThe source files:\n", said); for (int i = 0; i < files; i++) n += snprintf(mend_text + n, sizeof mend_text - (size_t)n, "%d %s\n", i + 1, list[i]); snprintf(mend_text + n, sizeof mend_text - (size_t)n, "\nIn which of them does the fault lie? Answer with its number and nothing else."); const int k = mend_numbers(w, mend_text, "Number ", files, num, p, 20); for (int i = 0; i < k; i++) by[i] = list_heat[num[i] - 1] * (num[i] <= many ? 3 : 1); if (k) mend_weigh(num, p, k, by); if (!k || p[0] < (dreamt ? .8f : trail ? .5f : .3f)) { agent_trace(w, "a glance: of %d files %s %.2f, %.1f s: too unsure", files, k ? list[num[0] - 1] : "none", k ? p[0] : 0, now_sec() - t0); if (trail && k && !dreamt) mend_map(list, num, p, k); BACK; return false; }     named = num[0] - 1; if (dreamt && force_all && !strcmp(list[named], force_file)) return false; agent_trace(w, "a glance: of %d files %s %.2f, %.1f s", files, list[named], p[0], now_sec() - t0); }
-    snprintf(mend_name, sizeof mend_name, "%s", list[named]); snprintf(ripe_file, sizeof ripe_file, "%s", mend_name); ripe_sure = files > 1 && (trail || many != 1) ? p[0] : 1; if (!(f = fopen(mend_name, "r"))) return false; const size_t size = fread(mend_src, 1, sizeof mend_src - 1, f); fclose(f); mend_src[size] = 0; if (size > sizeof mend_src - 2 || memchr(mend_src, 0, size)) return false;
-    mend_ran();
-    static int shown_[900], from[256], to[256]; int all = 0, lines = 0, parts = 1, n = 0; for (size_t i = 0; i < size && all < 19999; all++) { mend_at[all] = (int)i; i += strcspn(mend_src + i, "\n") + 1; } from[0] = 1; to[0] = all;
-    const bool cut = force_n && all > 220;
-    if (cut) { memcpy(from, force_from, sizeof force_from); memcpy(to, force_to, sizeof force_to); parts = force_n; } else if (all > 420) {
-        static char gl[PATH_MAX + 8]; static int f_[256], t_[256]; snprintf(gl, sizeof gl, "%s/glance", batch_bin); char *g[] = {gl, batch_his, mend_name, NULL}; int d = 0, much = 0; n = snprintf(mend_text, sizeof mend_text, "What %s defines:\n", mend_name);
-        if (mend_went_n) setenv("HANDS_ALL", "1", 1); const bool told = batch_ask(g); unsetenv("HANDS_ALL"); if (told) for (char *s = strtok(batch_got, "\n"); s && d < 256; s = strtok(NULL, "\n")) { const char *h = strchr(s, ' '); if (!h || sscanf(s, "%d-%d", f_ + d, t_ + d) != 2 || !mend_called(f_[d], t_[d], h + 1)) continue; d++; n += snprintf(mend_text + n, sizeof mend_text - (size_t)n, "%d %.72s\n", d, h + 1); }
-        for (int i = 0, last = 0; i < d; i++) for (int l = f_[i]; l <= t_[i]; l++) if (l > last) much += mend_shows(l, f_[i]), last = l;
-        if (mend_went_n && d && much <= 420) { memcpy(from, f_, sizeof f_); memcpy(to, t_, sizeof t_); parts = d; agent_trace(w, "a glance at %s, %d lines, %d of them ran, in %d things, %.1f s", mend_name, all, mend_went_n, d, now_sec() - t0); } else if (dreamt) { BACK; return false; } else {
-        snprintf(mend_text + n, sizeof mend_text - (size_t)n, "\nA run fails. What it prints:\n\n%s\n\nIn which of them does the fault lie? Answer with its number and nothing else.", said); const int k = d > 1 ? mend_numbers(w, mend_text, "Number ", d, num, p, 20) : 0; parts = much = 0; if (mend_went_n && k) { for (int i = 0; i < k; i++) { by[i] = 0; for (int l = f_[num[i] - 1]; l <= t_[num[i] - 1]; l++) if (mend_went[l] & 2 && mend_heat[l] > by[i]) by[i] = mend_heat[l]; } mend_weigh(num, p, k, by); if (p[0] < .2f) { static char it_[1][400]; static const int first_ = 1; static const float all_ = 1; snprintf(it_[0], sizeof it_[0], "%s", mend_name); agent_trace(w, "a glance at %s: %d things, the first %.2f, %.1f s: too unsure", mend_name, d, p[0], now_sec() - t0); mend_map(it_, &first_, &all_, 1); BACK; return false; } }
-        for (int i = 0; i < d; i++) if (t_[i] - f_[i] < 5) f_[i] = f_[i] > 6 ? f_[i] - 6 : 1, t_[i] = t_[i] + 6 < all ? t_[i] + 6 : all;
-        for (int c = 0; c < k && parts < 5; c++) if (p[c] > (parts < 2 ? .04f : .1f) && much + t_[num[c] - 1] - f_[num[c] - 1] < 300) { bool twice = false; for (int i = 0; i < parts; i++) twice = twice || (f_[num[c] - 1] <= to[i] && t_[num[c] - 1] >= from[i]); if (twice) continue; int at = parts++; for (; at && from[at - 1] > f_[num[c] - 1]; at--) from[at] = from[at - 1], to[at] = to[at - 1]; from[at] = f_[num[c] - 1]; to[at] = t_[num[c] - 1]; much += to[at] - from[at] + 1; }
-        agent_trace(w, "a glance at %s, %d lines, %d of them ran, %d things: %d of these, %d lines, the first %.2f, %.1f s", mend_name, all, mend_went_n, d, parts, much, k ? p[0] : 0, now_sec() - t0); }
-        memcpy(batch_got, mend_got, (size_t)got_n + 1); batch_got_n = got_n; if (!parts) return false;
-    }
-    n = snprintf(mend_text, sizeof mend_text, cut ? "Out of the file %s what may hold the fault, its lines numbered here from 1 on:\n\n" : all <= 420 ? "The file %s:\n\n" : mend_went_n ? "Out of the file %s the lines this run went through, numbered here from 1 on ('...' stands for those it did not reach):\n\n" : "Out of the file %s what may hold the fault, its lines numbered here from 1 on:\n\n", mend_name);
-    static int at_[256], end_[256], ran_[256]; int last = 0; for (int c = 0; c < parts; c++) { bool gap = c > 0; at_[c] = lines + 1; for (int l = from[c]; l <= to[c] && lines < 899; l++) { if (l <= last) continue; if (all > 420 && !cut && !mend_shows(l, from[c])) { gap = true; continue; } if (gap) n += snprintf(mend_text + n, sizeof mend_text - (size_t)n, "...\n"); gap = false; const char *s = mend_src + mend_at[l - 1]; shown_[lines++] = l - 1; last = l; n += snprintf(mend_text + n, sizeof mend_text - (size_t)n, "%d %.*s\n", lines, (int)strcspn(s, "\n"), s); } end_[c] = lines; ran_[c] = 0; for (int l = from[c]; l <= to[c]; l++) ran_[c] += (mend_went[l] & 2) != 0; }
-    if (batch_small && mend_n == 1 && all <= 420 && batch_size(batch_log_file) == batch_log_was) n = 0;
+    if (!files) return false; if (files == 1 || (many == 1 && !trail)) named = 0;
+    if (named < 0) { int n = snprintf(mend_text, sizeof mend_text, trail ? "A run fails. What it prints:\n\n%s\n\nThe source files it went through:\n" : "A run fails. What it prints:\n\n%s\n\nThe source files:\n", said); for (int i = 0; i < files; i++) n += snprintf(mend_text + n, sizeof mend_text - (size_t)n, "%d %s\n", i + 1, list[i]); snprintf(mend_text + n, sizeof mend_text - (size_t)n, "\nIn which of them does the fault lie? Answer with its number and nothing else."); const int k = mend_numbers(w, mend_text, "Number ", files, num, p, 20); for (int i = 0; i < k; i++) by[i] = list_heat[num[i] - 1] * (num[i] <= many ? 3 : 1); if (k) mend_weigh(num, p, k, by); agent_trace(w, "a glance: of %d files %s %.2f, %.1f s", files, k ? list[num[0] - 1] : "none", k ? p[0] : 0, now_sec() - t0); if (!k || p[0] < (trail ? .5f : .3f)) { BACK; return false; } named = num[0] - 1; }
+    snprintf(mend_name, sizeof mend_name, "%s", list[named]); const int lines = mend_load(mend_name); if (!lines || lines > 420) { ripe_new = lines > 420; BACK; return false; }     const size_t size = strlen(mend_src); mend_ran();
+    int n = snprintf(mend_text, sizeof mend_text, "The file %s:\n\n", mend_name); for (int l = 1; l <= lines; l++) { const char *s = mend_src + mend_at[l - 1]; n += snprintf(mend_text + n, sizeof mend_text - (size_t)n, "%d %.*s\n", l, (int)strcspn(s, "\n"), s); }
+    if (mend_n == 1 && batch_size(batch_log_file) == batch_log_was) n = 0;
     n += snprintf(mend_text + n, sizeof mend_text - (size_t)n, "%sWhat a failing run prints:\n\n%s\n\n", n ? "\n" : "", said); const int body = n; mend_reads(w, mend_text, body);
-    int k = 0; bool sure = false, asked = false, away = false;
     static struct { int line; float heat, odds; } plan[48]; static uint64_t had[12]; static char what[1400]; int plans = 0;
     #define PLAN(l_, h_, o_) (plan[plans].line = l_, plan[plans].heat = h_, plan[plans++].odds = o_)
-    #define LINE(l_, c_) do { const int l1 = l_; bool have = l1 < 1 || l1 > lines || plans > 30 || (mend_went_n && !mend_went[shown_[l1 - 1] + 1]); for (int j = 0; j < plans; j++) have = have || plan[j].line == l1; if (!have) PLAN(l1, 0, p[c_]); } while (0)
-    if (all > 420 || cut) PLAN(0, 0, 1);
+    #define LINE(l_, c_) do { const int l1 = l_; bool have = l1 < 1 || l1 > lines || plans > 30 || (mend_went_n && !mend_went[l1]); for (int j = 0; j < plans; j++) have = have || plan[j].line == l1; if (!have) PLAN(l1, 0, p[c_]); } while (0)
+    const int k = mend_which(w, mend_text, body, mend_name, lines, num, p, 20); if (mend_went_n && k) { for (int i = 0; i < k; i++) by[i] = !mend_went[num[i]] ? .05f : mend_went[num[i]] & 2 ? mend_heat[num[i]] : .5f; mend_weigh(num, p, k, by); }
+    agent_trace(w, "a glance at %s, %d lines: %d %.2f, %d %.2f, %.1f s", mend_name, lines, k ? num[0] : 0, k ? p[0] : 0, k > 1 ? num[1] : 0, k > 1 ? p[1] : 0, now_sec() - t0);
+    bool bare[2] = {false, false}; for (int c = 0; c < 2 && c < k; c++) { int said_ = 0; for (const char *s = mend_src + mend_at[num[c] - 1]; *s && *s != '\n'; s++) said_ += isalnum((unsigned char)*s) != 0; bare[c] = said_ < 6; }
+    for (int c = 0; c < 2 && c < k && p[c] >= .03f; c++) if (bare[c]) { LINE(num[c] - 1, c); LINE(num[c] + 1, c); } else LINE(num[c], c);
+    PLAN(0, 0, 1); if (k) { LINE(num[0] - 1, 0); LINE(num[0] + 1, 0); }
+    if (k && !bare[0]) { const char *a = mend_src + mend_at[num[0] - 1]; a += strspn(a, " \t"); const size_t an = strcspn(a, "\n"); int twins = 0; for (int l = 1; l <= lines && twins < 3 && an > 9; l++) { const char *b = mend_src + mend_at[l - 1]; b += strspn(b, " \t"); if (l != num[0] && strcspn(b, "\n") == an && !strncmp(a, b, an)) { LINE(l, 0); twins++; } } }
+    PLAN(0, 1, 1); PLAN(0, 1, 1); if (k > 1 && p[1] >= .03f) { LINE(num[1] - 1, 1); LINE(num[1] + 1, 1); } for (int c = 2; c < 4 && c < k && p[c] >= .03f; c++) LINE(num[c], c);
+    for (int c = 0; c < 2 && c < k; c++) if (p[c] >= .15f && !bare[c]) PLAN(num[c], 1, p[c]); PLAN(0, 1, 1); PLAN(0, 1, 1);
     setenv("HANDS_TRIAL", "1", 1); const double t1 = now_sec();
-    for (int turn = 0; (turn < plans || !asked) && !ok; turn++) {
-        if (turn == plans) { asked = true;
-            k = cut ? 0 : mend_which(w, mend_text, body, mend_name, lines, num, p, 20); if (mend_went_n && k) { for (int i = 0; i < k; i++) { const int l = shown_[num[i] - 1] + 1; by[i] = !mend_went[l] ? .05f : mend_went[l] & 2 ? mend_heat[l] : .5f; } mend_weigh(num, p, k, by); }
-            agent_trace(w, "a glance at %s, %d lines: %d %.2f, %d %.2f, %.1f s", mend_name, lines, k ? num[0] : 0, k ? p[0] : 0, k > 1 ? num[1] : 0, k > 1 ? p[1] : 0, now_sec() - t0);
-            float sure_ = 0; for (int i = 0; i < k; i++) if (abs(num[i] - num[0]) <= 2) sure_ += p[i]; sure = !cut && (all <= 420 || sure_ >= .75f); if (!sure && !force_n) mend_n = 9;
-            bool bare[2] = {false, false}; if (!sure) { int pick_[6], picks = 0; if (parts > 1) for (int i = 0; i < 6; i++) { int b = -1; for (int c = 0; c < parts; c++) if (ran_[c] > 0 && end_[c] > at_[c] && (b < 0 || ran_[c] > ran_[b])) b = c; if (b < 0) break; ran_[b] = 0; pick_[picks++] = b; PLAN(-1 - b, 0, 1); }
-            PLAN(0, 0, 1); for (int i = 0; i < picks; i++) PLAN(-1 - pick_[i], 1, 1); for (int i = 0; i < 6; i++) PLAN(0, 1, 1); } else {
-            for (int c = 0; c < 2 && c < k; c++) { int said_ = 0; for (const char *s = mend_src + mend_at[shown_[num[c] - 1]]; *s && *s != '\n'; s++) said_ += isalnum((unsigned char)*s) != 0; bare[c] = said_ < 6; }
-            for (int c = 0; c < 2 && c < k && p[c] >= .03f; c++) if (bare[c]) { LINE(num[c] - 1, c); LINE(num[c] + 1, c); } else LINE(num[c], c);
-            PLAN(0, 0, 1); if (k) { LINE(num[0] - 1, 0); LINE(num[0] + 1, 0); }
-            if (k && !bare[0]) { const char *a = mend_src + mend_at[shown_[num[0] - 1]]; a += strspn(a, " \t"); const size_t an = strcspn(a, "\n"); int twins = 0; for (int l = 1; l <= lines && twins < 3 && an > 9; l++) { const char *b = mend_src + mend_at[shown_[l - 1]]; b += strspn(b, " \t"); if (l != num[0] && strcspn(b, "\n") == an && !strncmp(a, b, an)) { LINE(l, 0); twins++; } } }
-            PLAN(0, 1, 1); PLAN(0, 1, 1); if (k > 1 && p[1] >= .03f) { LINE(num[1] - 1, 1); LINE(num[1] + 1, 1); } for (int c = 2; c < 4 && c < k && p[c] >= .03f; c++) LINE(num[c], c);
-            for (int c = 0; c < 2 && c < k; c++) if (p[c] >= .15f && !bare[c]) PLAN(num[c], 1, p[c]); PLAN(0, 1, 1); PLAN(0, 1, 1); }
-        if (turn == plans) break; }
-        static int told_; if (!turn) told_ = 0; const float heat = plan[turn].line <= 0 && plan[turn].heat <= 0 ? 0 : plan[turn].line == 0 && tale_n != told_ ? 0 : plan[turn].heat; if (now_sec() - t1 > (mend_all_ran && mend_all_ran <= 150 ? 40 : cut ? 20 : all > 420 ? 24 : 18) || tries == 12) break;     size_t z = 0; if (plan[turn].line <= 0) told_ = tale_n;
+    for (int turn = 0, told_ = 0; turn < plans && !ok; turn++) {
+        const float heat = !plan[turn].line && tale_n != told_ ? 0 : plan[turn].heat; if (now_sec() - t1 > 18 || tries == 12) break; size_t z = 0; if (!plan[turn].line) told_ = tale_n;
         if ((line = plan[turn].line) > 0) {
-            const int real = shown_[line - 1] + 1, at = mend_at[real - 1]; const char *old = mend_src + at; const int len = (int)strcspn(old, "\n"), in = (int)strspn(old, " \t"); if (in >= len) continue;
+            const int at = mend_at[line - 1]; const char *old = mend_src + at; const int len = (int)strcspn(old, "\n"), in = (int)strspn(old, " \t"); if (in >= len) continue;
             snprintf(mend_text + body, sizeof mend_text - (size_t)body, "Line %d of %s is wrong:\n%.*s\nWrite the corrected line, only this one line of code, no number, no fence, no explanation.", line, mend_name, len, old); if (!mend_says(w, mend_text, mend_fence(), heat, 90, true) || strlen(mend_new) > 590) continue;
-            z = (size_t)snprintf(mend_whole, sizeof mend_whole, "%.*s%.*s%s%s", at, mend_src, in, old, mend_new, old + len); snprintf(what, sizeof what, "%d- %.*s\n%d+ %.*s%s", real, len > 300 ? 300 : len, old, real, in, old, mend_new);
+            z = (size_t)snprintf(mend_whole, sizeof mend_whole, "%.*s%.*s%s%s", at, mend_src, in, old, mend_new, old + len); snprintf(what, sizeof what, "%d- %.*s\n%d+ %.*s%s", line, len > 300 ? 300 : len, old, line, in, old, mend_new);
         } else {
-            static char there_[200]; there_[0] = 0; if (line < 0) snprintf(there_, sizeof there_, "Suppose the fault lies in the lines %d to %d. ", at_[-1 - line], end_[-1 - line]);
-            snprintf(mend_text + body, sizeof mend_text - (size_t)body, "%s%sWrite the smallest change that mends %s, as a diff: '-' in front of a line that goes, '+' in front of a line that comes, and one unchanged line before and one behind them with a space in front, so that the place is certain. A line that is missing is only put in. No line numbers, no file names, no explanation.", mend_so_far(), there_, mend_name);
-            if (!mend_says(w, mend_text, "```diff\n", heat, 200, false) || !(z = mend_fit(all))) { inside("TRIED", "a change that fits no place of %s:\n%s", mend_name, mend_new); const size_t l_ = strlen(mend_dream); snprintf(mend_dream + l_, sizeof mend_dream - l_, "%.1500s\n", mend_new); mend_dreams++; mend_nowhere(); if (!asked && !force_n && trail && mend_sought(list, files, 1)) { if (strcmp(force_file, mend_name)) { away = true; break; } force_n = 0; } continue; }     snprintf(what, sizeof what, "%s", mend_new);
+            snprintf(mend_text + body, sizeof mend_text - (size_t)body, "%sWrite the smallest change that mends %s, as a diff: '-' in front of a line that goes, '+' in front of a line that comes, and one unchanged line before and one behind them with a space in front, so that the place is certain. A line that is missing is only put in. No line numbers, no file names, no explanation.", mend_so_far(), mend_name);
+            if (!mend_says(w, mend_text, "```diff\n", heat, 200, false) || !(z = mend_fit(lines))) { inside("TRIED", "a change that fits no place of %s:\n%s", mend_name, mend_new); mend_nowhere(); continue; } snprintf(what, sizeof what, "%s", mend_new);
         }
         if (z == size && !memcmp(mend_whole, mend_src, size)) continue; uint64_t h = 14695981039346656037ull; for (size_t i = 0; i < z; i++) h = (h ^ (uint8_t)mend_whole[i]) * 1099511628211ull; bool was = false; for (int i = 0; i < tries; i++) was = was || had[i] == h; if (was) continue; had[tries++] = h;
         if (!mend_put(mend_name, mend_whole, z)) break; ok = batch_passes(w, again) == 0 && (!whole || (mend_neighbours(w, again, whole, size, z) && mend_fewer(w, whole))); if (!ok) mend_put(mend_name, mend_src, size), mend_failing(what, false);
         inside("TRIED", "%s, version %d%s\n%s\n%s", mend_name, tries, heat > 0 ? ", drawn" : ", the likeliest", what, ok ? "the same run passes: it stays" : "the same run still fails: taken back"); if (batch_stopped) break;
-        if (ok) { unsetenv("HANDS_TRIAL"); if (whole && mend_ids) agent_publishf(w, "%s\n%s\nthat test passes now, %d other%s still fail%s\n", mend_name, what, mend_ids, mend_ids == 1 ? "" : "s", mend_ids == 1 ? "s" : ""); else agent_publishf(w, "%s\n%s\nthe same run passes now\n", mend_name, what); mend_n = 0; mend_reason(w, body, what); if (!mend_official(w, z)) { mend_put(mend_name, mend_src, size); ok = false; break; } }
+        if (ok) { unsetenv("HANDS_TRIAL"); if (whole && mend_ids) agent_publishf(w, "%s\n%s\nthat test passes now, %d other%s still fail%s\n", mend_name, what, mend_ids, mend_ids == 1 ? "" : "s", mend_ids == 1 ? "s" : ""); else agent_publishf(w, "%s\n%s\nthe same run passes now\n", mend_name, what); mend_n = 0; mend_reason(w, body, what); if (!mend_official(w, z, true, true, NULL)) { mend_put(mend_name, mend_src, size); ok = false; break; } }
     }
     #undef LINE
     #undef PLAN
-    unsetenv("HANDS_TRIAL");
-    if (!ok && !batch_stopped && (away || (!force_n && trail && mend_sought(list, files, 2)))) { agent_trace(w, "what it wrote stands nowhere in %s, but %s has such words at %d-%d, %.1f s", mend_name, force_file, force_from[0], force_to[0], now_sec() - t0); BACK; ok = batch_mend(w, again, whole); force_n = 0; return ok; }
-    if (!ok && mend_went_n && (all > 420 || force_n) && !batch_stopped) {
-        static int take[8]; int t_n = 0, total = 0; static char r_[PATH_MAX + 8], range[32], note[1 << 16]; snprintf(r_, sizeof r_, "%s/read", batch_bin); int y = 0, g = 0;
-        static int ran_[256]; for (int i = 0; i < parts; i++) { ran_[i] = 0; for (int l = from[i]; l <= to[i]; l++) ran_[i] += (mend_went[l] & 2) != 0; }
-        for (int pass = 0; pass < 2; pass++) for (int c = 0; c < (pass ? parts : k) && t_n < 8; c++) { int i = 0; if (pass) { for (int j = 1; j < parts; j++) if (ran_[j] > ran_[i]) i = j; if (ran_[i] < 1) break; ran_[i] = 0; } else { if (p[c] < .04f || num[c] < 1 || num[c] > lines) continue; const int l = shown_[num[c] - 1] + 1; for (i = 0; i < parts && (l < from[i] || l > to[i]); i++); if (i == parts) continue; } const int n_ = to[i] - from[i] + 1; bool had_ = false; for (int j = 0; j < t_n; j++) had_ = had_ || take[j] == i; if (had_ || total + n_ > (pass ? 160 : 240)) continue; int j = t_n++; for (; j && take[j - 1] > i; j--) take[j] = take[j - 1]; take[j] = i; total += n_; }
-        for (int i = 0; i < t_n; i++) { snprintf(range, sizeof range, "%d-%d", from[take[i]], to[take[i]]); char *o[] = {r_, mend_name, range, NULL}; if (batch_ask(o) && g + batch_got_n < (int)sizeof note - 400) { g += snprintf(note + g, sizeof note - (size_t)g, "%s", batch_got); y += snprintf(mend_own + y, sizeof mend_own - (size_t)y, "read %s %s\n", mend_name, range); } }
-        if (y) snprintf(mend_gave, sizeof mend_gave, "%s", note), snprintf(mend_why, sizeof mend_why, "This is what the failing run goes through in %.300s.", mend_name);
-    }
-    mend_ok = ok; agent_trace(w, "%s after %d tries, %.1f s", ok ? "mended" : "not mended", tries, now_sec() - t0); BACK; return ok;
+    unsetenv("HANDS_TRIAL"); mend_ok = ok; agent_trace(w, "%s after %d tries, %.1f s", ok ? "mended" : "not mended", tries, now_sec() - t0); BACK; return ok;
     #undef BACK
 }
-static bool mend_ripe(agent_worker *w) {
-    static char script_[1 << 16], got_[BATCH_ROOM], path[PATH_MAX], real[PATH_MAX], here[PATH_MAX], what[1400]; static uint64_t had[24]; static int had_n, had_at; if (had_at != ripe_log + batch_ask_n) had_n = 0, had_at = (int)ripe_log + batch_ask_n; const double t0 = now_sec(); const int got_n = batch_got_n; const bool stopped = batch_stopped; memcpy(got_, batch_got, (size_t)got_n + 1); char *part[] = {"/bin/bash", "-c", ripe_run, NULL}, *whole[] = {"/bin/bash", "-c", ripe_whole, NULL}; bool ok = false; int tries = 0;
-    ripe_at = batch_run_n; ripe_n++; mend_own[0] = 0; memcpy(mend_id, ripe_id, sizeof mend_id); mend_ids = ripe_ids; if (!getcwd(here, sizeof here)) return false; setenv("HANDS_TRIAL", "1", 1);
-    const bool sure = ripe_file[0] && ripe_sure >= .75f; int told_ = -1;
-    for (int draw = 0; draw < 5 && !ok && !batch_stopped && now_sec() - t0 < 18; draw++) {
-        const float heat = tale_n != told_ ? 0 : 1; told_ = tale_n; const char *other = draw > 1 ? "The place itself was wrong so far: take another one of those you have seen. " : ""; const int n0 = sure ? snprintf(mend_text, sizeof mend_text, "%sEnough is known now. %sWrite the smallest change of %.300s that makes the failing run pass, as a diff:", mend_so_far(), other, ripe_file) : snprintf(mend_text, sizeof mend_text, "%sEnough is known now. %sWrite the smallest change that makes the failing run pass, as a diff. Its first line is '+++' and the path of the one file it changes, no test; then", mend_so_far(), other);
-        snprintf(mend_text + n0, sizeof mend_text - (size_t)n0, " '-' in front of a line that goes, '+' in front of a line that comes, and one or two unchanged lines before and behind them with a space in front, so that the place is certain. No line numbers, no explanation.");
-        if (!mend_says(w, mend_text, sure ? "```diff\n" : "```diff\n+++", heat, 220, false)) continue; const char *s = mend_new, *e = NULL; snprintf(path, sizeof path, "%s", ripe_file);
-        if (!sure) { while (*s == ' ') s++; while (!strncmp(s, "../", 3)) s += 3; if (!strncmp(s, "./", 2) || !strncmp(s, "b/", 2) || !strncmp(s, "a/", 2)) s += 2; const size_t n = strcspn(s, " \t\r\n"); snprintf(path, sizeof path, "%.*s", (int)n, s); e = strchr(s, '\n'); if (!e || !realpath(path, real) || strncmp(real, here, strlen(here)) || strcasestr(path, "test") || strcasestr(path, "spec")) { inside("TRIED", "a change of '%s', which is no file to change here", path); continue; } }
-        FILE *f = fopen(path, "r"); if (!f) continue; const size_t size = fread(mend_src, 1, sizeof mend_src - 1, f); fclose(f); mend_src[size] = 0; if (size > sizeof mend_src - 2 || memchr(mend_src, 0, size)) continue; snprintf(mend_name, sizeof mend_name, "%s", path); if (e) memmove(mend_new, e + 1, strlen(e + 1) + 1); int all = 0; for (size_t i = 0; i < size && all < 19999; all++) { mend_at[all] = (int)i; i += strcspn(mend_src + i, "\n") + 1; }
-        const size_t z = mend_fit(all); if (!z || (z == size && !memcmp(mend_whole, mend_src, size))) { inside("TRIED", "a change that fits no place of %s:\n%s", mend_name, mend_new); if (!z) mend_nowhere(); continue; } snprintf(what, sizeof what, "%s", mend_new);
-        uint64_t h = 14695981039346656037ull; for (size_t i = 0; i < z; i++) h = (h ^ (uint8_t)mend_whole[i]) * 1099511628211ull; bool was = false; for (int i = 0; i < had_n; i++) was = was || had[i] == h; if (was) continue; if (had_n < 24) had[had_n++] = h; tries++;
-        if (!mend_put(mend_name, mend_whole, z)) break; ok = batch_passes(w, part) == 0 && (!ripe_whole[0] || (mend_neighbours(w, part, whole, size, z) && mend_fewer(w, whole))); if (!ok) mend_put(mend_name, mend_src, size), mend_failing(what, false);
-        inside("TRIED", "%s, with what it has found out in front, version %d\n%s\n%s", mend_name, tries, what, ok ? "the run passes: it stays" : "the run still fails: taken back"); if (!ok) continue;
-        unsetenv("HANDS_TRIAL"); agent_publishf(w, "%s\n%s\n%s\n", mend_name, what, ripe_whole[0] && mend_ids ? "that test passes now, others still fail" : "the same run passes now"); snprintf(script_, sizeof script_, "%s", batch_script); snprintf(batch_script, sizeof batch_script, "%s", ripe_script); mend_reason(w, 0, what); if (!mend_official(w, z)) { mend_put(mend_name, mend_src, size); ok = false; } snprintf(batch_script, sizeof batch_script, "%s", script_); mend_n = 0; ripe_run[0] = 0;
+
+static void mend_births(char list[][400], int files) {
+    if (!strstr(ripe_run, "deno ")) return; static char ask[2][PATH_MAX + 12], spans[60][4000]; char *o[122]; int n = 0; for (int i = 0; i < 2; i++) snprintf(ask[i], sizeof ask[0], "%s/%s", batch_bin, i ? "births" : "glance"); o[n++] = ask[1];
+    for (int f = 0; f < files && f < 48; f++) { const char *e = strrchr(list[f], '.'); if (!e || (strcmp(e, ".ts") && strcmp(e, ".js") && strcmp(e, ".mjs") && strcmp(e, ".mts") && strcmp(e, ".cjs"))) continue; snprintf(mend_name, sizeof mend_name, "%s", list[f]); mend_ran(); char *q[] = {ask[0], "x", list[f], NULL}; setenv("HANDS_ALL", "1", 1); const bool told = batch_ask(q); unsetenv("HANDS_ALL"); if (!told) continue; int z = 0; spans[f][0] = 0;
+        for (char *s = strtok(batch_got, "\n"); s; s = strtok(NULL, "\n")) { const char *h = strchr(s, ' '); int a, b; if (!h || sscanf(s, "%d-%d", &a, &b) != 2 || strstr(h, " class ") || strstr(h, " interface ") || strstr(h, " type ") || z > 3900 || !mend_called(a, b, h + 1)) continue; z += snprintf(spans[f] + z, sizeof spans[0] - (size_t)z, "%s%d-%d", z ? "," : "", a, b); }
+        if (z) o[n++] = list[f], o[n++] = spans[f]; }
+    o[n] = NULL; if (n > 1) (void)batch_ask(o);
+}
+static void mend_begin(agent_worker *w) {
+    static char list[60][400], names_[1 << 16], note[1 << 16], said[1900], r_[PATH_MAX + 8], range[400]; static float heat_[60]; int files = 0, g = 0, y = 0, n; const double t0 = now_sec(); char *part[] = {"/bin/bash", "-c", ripe_run, NULL}, *whole[] = {"/bin/bash", "-c", ripe_whole, NULL}; ds4_read_quickly(true); memcpy(mend_id, ripe_id, sizeof mend_id); mend_ids = ripe_ids;
+    if (ripe_whole[0]) { setenv("HANDS_TRIAL", "1", 1); const int rc = batch_passes(w, part); unsetenv("HANDS_TRIAL"); if (!rc) { ripe_run[0] = 0; return; } }     mend_plain();
+    { static char to_[PATH_MAX]; snprintf(to_, sizeof to_, "%s/said_run", batch_dir); mend_put(to_, batch_got, (size_t)batch_got_n); } snprintf(said, sizeof said, "%s", mend_telling(batch_got, batch_got_n)); mend_short(batch_got, batch_got_n, mend_first, sizeof mend_first); tale_n = 0;
+    if (mend_where(w, part, ripe_whole[0] ? whole : NULL, names_, sizeof names_)) for (char *s = strtok(names_, "\n"); s && files < 60; s = strtok(NULL, "\n")) { char *h = strchr(s, '\t'); if (h) *h = 0; if (strlen(s) < 399) heat_[files] = h ? strtof(h + 1, NULL) : 1, strcpy(list[files++], s); }
+    ran_files = files; memcpy(ran_list, list, sizeof ran_list); mend_births(list, files);
+    n = snprintf(mend_text, sizeof mend_text, "The test is right, the fault lies in the project. You have not seen the code yet.%s", files ? " The failing run went through these source files:\n" : ""); for (int i = 0; i < files && i < 30; i++) n += snprintf(mend_text + n, sizeof mend_text - (size_t)n, "%s\n", list[i]);
+    snprintf(mend_text + n, sizeof mend_text - (size_t)n, "\nWrite the smallest change you expect to mend this, as a diff. Its first line is '+++ ' and the %s it belongs in; then imagine how the lines read that go and those that come, with the head of the function they stand in.", files ? "one of these files" : "source file"); places = 0;
+    if (mend_says(w, mend_text, "```diff\n", 0, 130, false)) { inside("TRIED", "what it expects, without having seen the code; only to search with:\n%s", mend_new); mend_dreamt(mend_new, said); mend_sought(list, files); }
+    snprintf(r_, sizeof r_, "%s/again", batch_dir); { FILE *f = fopen(r_, "w"); if (f) fprintf(f, "# %s\n%s\n", ripe_whole[0] && ripe_ids ? ripe_id[0] : "", ripe_run), fclose(f); }
+    snprintf(r_, sizeof r_, "%s/trail", batch_bin); mend_own[0] = 0;
+    if (places) { char *o[50] = {r_}; static char at_[24][400]; int n_ = 1, m_ = 0; y = snprintf(mend_own, sizeof mend_own, "trail");
+        for (int i = 0, j; i < places; i = j) { int k = 0; for (j = i; j < places && place_[j].table == place_[i].table && !strcmp(place_[j].file, place_[i].file); j++) if (k < 380) k += snprintf(at_[m_] + k, sizeof at_[0] - (size_t)k, "%s%d-%d", k ? "," : "", place_[j].a, place_[j].b); if (place_[i].table || !files) continue; o[n_++] = place_[i].file; o[n_++] = at_[m_]; y += snprintf(mend_own + y, sizeof mend_own - (size_t)y, " %s %s", place_[i].file, at_[m_++]); }
+        o[n_] = NULL; y += snprintf(mend_own + y, sizeof mend_own - (size_t)y, "\n"); if (n_ == 1 || !batch_ask(o)) y = 0; else { FILE *f = fopen(mend_origin, "r"); if (f) { while (fgets(said, sizeof said, f)) if (strncmp(said, "PLACE\t", 6) && strncmp(said, "TIME\t", 5)) g += snprintf(note + g, sizeof note - (size_t)g, "%s", said); fclose(f); }
+            g += snprintf(note + g, sizeof note - (size_t)g, "%.*s", (int)sizeof note - 3000, batch_got); }
+        snprintf(r_, sizeof r_, "%s/read", batch_bin); for (int i = 0; i < places; i++) if (place_[i].table || !files) { snprintf(range, sizeof range, "%d-%d", place_[i].a, place_[i].b); char *t[] = {r_, place_[i].file, range, NULL}; if (batch_ask(t) && g + batch_got_n < (int)sizeof note - 400) g += snprintf(note + g, sizeof note - (size_t)g, "%s", batch_got), y += snprintf(mend_own + y, sizeof mend_own - (size_t)y, "read %s %s\n", place_[i].file, range); } }
+    if (!places && files) { char *o[5] = {r_}; int k = 1; for (; k < 4 && k <= files; k++) { int b = -1; for (int i = 0; i < files; i++) if (heat_[i] >= 0 && (b < 0 || heat_[i] > heat_[b])) b = i; heat_[b] = -1; o[k] = list[b]; } o[k] = NULL; if (batch_ask(o)) { g = snprintf(note, sizeof note, "%.6000s", batch_got); y = snprintf(mend_own, sizeof mend_own, "trail"); for (int i = 1; i < k; i++) y += snprintf(mend_own + y, sizeof mend_own - (size_t)y, " %s", o[i]); snprintf(mend_own + y, sizeof mend_own - (size_t)y, "\n"); } }
+    snprintf(mend_shown, sizeof mend_shown, "%s", y ? note : ""); if (y) snprintf(mend_gave, sizeof mend_gave, "%s", note), snprintf(mend_why, sizeof mend_why, places ? "Where does the failing run go? First what it uses there." : "Which functions does the failing test go through?");
+    agent_trace(w, "a failing run: %d files, what it expects leads to %s %d-%d and %d more, %.1f s", files, places ? place_[0].file : "nothing", places ? place_[0].a : 0, places ? place_[0].b : 0, places ? places - 1 : 0, now_sec() - t0); batch_own_step(w);
+}
+static bool batch_wants_run(void) {
+    static char cmd[4000], rest[sizeof batch_his]; if (!batch_names_run(batch_his, cmd, sizeof cmd)) return false; const char *at = strstr(batch_his, cmd); if (!at) return false; snprintf(rest, sizeof rest, "%.*s %s", (int)(at - batch_his), batch_his, at + strlen(cmd)); int words = 0; for (const char *p = rest; *p; ) { while (*p && !isalnum((unsigned char)*p)) p++; if (*p) words++; while (isalnum((unsigned char)*p) || *p == '\'') p++; }
+    static const char *const more[] = {" add", "also", "refactor", "rename", "write", "document", "update", "as well", "commit", "explain", "besides", "too.", "auch", "schreib", NULL}; for (const char *const *m = more; *m; m++) if (strcasestr(rest, *m)) return false; return words <= 30;
+}
+
+struct attempted {
+    long log;
+    int request, count;
+    size_t end[65];
+    char bytes[BATCH_ROOM];
+};
+static struct attempted scripts_seen, edits_seen;
+static bool attempted(struct attempted *a, int limit, long log, int n, const char *const *s) {
+    if (a->log!=log || a->request!=batch_ask_n) a->count=0, a->log=log, a->request=batch_ask_n;
+    size_t size=0, len[2+2*SIDES];
+    for (int j=0;j<n;j++) size+=(len[j]=strlen(s[j])+1);
+    for (int i=0;i<a->count;i++) {
+        size_t p=a->end[i];
+        if (a->end[i+1]-p!=size) continue;
+        int j=0;
+        for (;j<n;j++) { if (memcmp(a->bytes+p,s[j],len[j])) break; p+=len[j]; }
+        if (j==n) return true;
     }
-    unsetenv("HANDS_TRIAL"); agent_trace(w, "asked again when ripe: %s after %d tries, %.1f s", ok ? "mended" : "not mended", tries, now_sec() - t0); memcpy(batch_got, got_, (size_t)got_n + 1); batch_got_n = got_n; batch_stopped = stopped; return ok;
+    size_t p=a->end[a->count];
+    if (a->count<limit && size<=sizeof a->bytes-p) {
+        for (int j=0;j<n;j++) { memcpy(a->bytes+p,s[j],len[j]); p+=len[j]; }
+        a->end[++a->count]=p;
+    }
+    return false;
+}
+static bool repeated_edit(void) {
+    const char *fields[2+2*SIDES]={ripe_run,ripe_whole};
+    for (int i=0;i<sides;i++) fields[2+2*i]=side_name[i], fields[3+2*i]=side_new[i];
+    return attempted(&edits_seen,64,ripe_log,2+2*sides,fields);
+}
+static bool mend_ripe(agent_worker *w, bool first) {
+    static char script_[1 << 16], path[PATH_MAX], real[PATH_MAX], here[PATH_MAX], what[1400], so[1300], said_[sizeof mend_new + 8], why_[900], where_[900], unfit[400]; why_[0] = unfit[0] = 0; const double t0 = now_sec(); char *part[] = {"/bin/bash", "-c", ripe_run, NULL}, *whole[] = {"/bin/bash", "-c", ripe_whole, NULL}; bool ok = false, again_ = false, turned = false; int tries = 0, others = 0;
+    ripe_at = batch_run_n; mend_own[0] = 0; memcpy(mend_id, ripe_id, sizeof mend_id); mend_ids = ripe_ids; if (!getcwd(here, sizeof here)) return false; snprintf(script_, sizeof script_, "%s", batch_script); snprintf(batch_script, sizeof batch_script, "%s", ripe_script);
+    bool copied = false; for (int draw = 0; draw < 2 && !copied && !ok && !batch_stopped && !worker_should_interrupt(w); draw++) {
+        snprintf(mend_text, sizeof mend_text, "%sThe test is right. Say in one sentence what goes wrong and in which function, as far as you can tell by now; then write the smallest change that makes the failing run pass, as a diff: '+++ ' and the path of the file, no test; then the line that goes, word for word as it stands there, behind '-', and behind '+' each line that comes in its place, with its indentation. Lines that are only added come with the line in front of them, once behind '-' and once behind '+'. Where another place has to change with it, the next part begins with '@@', in another file with '+++ ' and its path. No line numbers, no explanation.", unfit);
+        static char opens[PATH_MAX + 3200], says_[700]; if (!again_) { way_[0] = line_[0] = 0, other_n = 0, other_sum = 0; snprintf(says_, sizeof says_, "%s", mend_says(w, mend_text, "What goes wrong: ", 0, 70, true) ? "What goes wrong: " : ""); if (says_[0]) { const size_t k = strlen(says_); snprintf(says_ + k, sizeof says_ - k - 2, "%s", mend_new); strlcat(says_, "\n\n", sizeof says_); } }     other_on = true; other_line = false; if (!line_[0]) { snprintf(opens, sizeof opens, "%s```diff\n+++ %s", says_, way_); if (!mend_says(w, mend_text, opens, 0, 60, true)) { other_on = false; break; } { const size_t k = strlen(way_); snprintf(way_ + k, sizeof way_ - k, "%s", mend_new); } } snprintf(mend_new, sizeof mend_new, "%s", way_); mend_new[strcspn(mend_new, " \t\r")] = 0; for (const char *p = mend_new; p; p = strchr(p, '/') ? strchr(p, '/') + 1 : NULL) if (*p != '.' && *p != '/' && !access(p, R_OK)) { memmove(mend_new, p, strlen(p) + 1); break; }     snprintf(way_, sizeof way_, "%s", mend_new); snprintf(opens, sizeof opens, "%s```diff\n+++ %.1000s\n-%s", says_, mend_new, line_);
+        other_line = true; if (!mend_load(way_)) mend_src[0] = 0; const bool told_ = mend_says(w, mend_text, opens, 0, 320, false); other_on = false; if (!told_) break; snprintf(said_, sizeof said_, "%s%s", strstr(opens, "```diff\n") + 8, mend_new); snprintf(what, sizeof what, "%.1300s", said_); inside("ASKED FOR THE CHANGE IT CAN NAME BY NOW", "%s%s", says_, said_); sides = 0; bool fits = true, nowhere = false;
+        #define HEAD(p_) (!strncmp(p_, "+++ ", 4) || (!strncmp(p_, "--- ", 4) && !strncmp((p_) + strcspn(p_, "\n") + 1, "+++ ", 4)))
+        #define OURS(p_) (*(p_) && realpath(p_, real) && !strncmp(real, here, strlen(here)) && !strcasestr(p_, "test") && !strcasestr(p_, "spec"))
+        for (const char *p = said_; fits && *p && sides < SIDES;) {
+            path[0] = 0; if (!strncmp(p, "--- ", 4) && HEAD(p)) p += strcspn(p, "\n") + 1;
+            if (!strncmp(p, "+++", 3)) { const char *s = p + 3; s += strspn(s, " "); while (!strncmp(s, "../", 3)) s += 3; if (!strncmp(s, "./", 2) || !strncmp(s, "b/", 2) || !strncmp(s, "a/", 2)) s += 2; snprintf(path, sizeof path, "%.*s", (int)strcspn(s, " \t\r\n"), s); p += strcspn(p, "\n"); p += *p == '\n'; }
+            const char *q = p; while (*q && !HEAD(q)) q += strcspn(q, "\n"), q += *q == '\n'; if (q == p) { fits = false; break; }
+            snprintf(mend_new, sizeof mend_new, "%.*s", (int)(q - p), p); snprintf(seen_in, sizeof seen_in, "%s", path); mend_seen = mend_is_seen; int all = OURS(path) ? mend_load(path) : 0; if (!all || !mend_fit(all)) { if (!mend_home(path, sizeof path) || !OURS(path)) { inside("TRIED", "a change of '%s' that fits no place:\n%s", path, mend_new); nowhere = true; fits = false; break; } all = mend_load(path); }
+            for (int i = 0; i < sides; i++) fits = fits && strcmp(side_name[i], path); if (!fits) break; snprintf(mend_name, sizeof mend_name, "%s", path); const size_t size = strlen(mend_src), z = mend_fit(all); if (!z || (z == size && !memcmp(mend_whole, mend_src, size))) { int b = -1; for (int i = 0; i < other_n; i++) if (!other_[i].used && other_[i].plus && !strcmp(other_[i].path, way_) && (b < 0 || other_[i].v > other_[b].v)) b = i; agent_trace(w, "a change that changes nothing%s", b >= 0 && others < 3 && now_sec() - t0 < 14 ? ", so it goes on where it wavered most" : ""); if (b >= 0 && others < 3 && now_sec() - t0 < 14) { others++; other_[b].used = true; snprintf(line_, sizeof line_, "%s", other_[b].line); other_sum = other_[b].v; again_ = turned = true; fits = false; break; } { const char *l = mend_new; while (*l && *l != '-') l += strcspn(l, "\n"), l += *l == '\n'; if (*l) copied = true; if (*l && first) snprintf(batch_lead, sizeof batch_lead, "The place is in %.200s:\n%.*s\nWhat did it give in the failing test, what should it have given, and why did it not? ", mend_name, (int)(strcspn(l + 1, "\n") < 700 ? strcspn(l + 1, "\n") : 700), l + 1); } fits = false; break; }
+            snprintf(side_name[sides], sizeof side_name[0], "%s", path); memcpy(side_src[sides], mend_src, size + 1); memcpy(side_new[sides], mend_whole, z + 1); side_n[sides] = size; side_z[sides++] = z; p = q;
+        }
+        #undef OURS
+        #undef HEAD
+        mend_seen = NULL;
+        if (turned) { turned = false; sides = 0; draw--; continue; }
+        if (!fits || !sides) { sides = 0; if (nowhere) snprintf(unfit, sizeof unfit, "What you wrote before stands nowhere in %.200s: take the lines as they are printed above, there or in another file. ", path[0] ? path : "the project"); continue; } unfit[0] = 0; if (repeated_edit()) {
+            sides = 0; int b = -1; const char *gone_ = strchr(said_, '\n'); gone_ = gone_ ? gone_ + 2 : ""; for (int i = 0; i < other_n; i++) if (!other_[i].used && !other_[i].plus && (other_[i].line_stage ? strcmp(other_[i].path, way_) || !other_same(gone_, other_[i].line) : !other_same(way_, other_[i].path)) && (b < 0 || other_[i].v > other_[b].v)) b = i;     agent_trace(w, "the same change as before%s", b >= 0 && others < 3 && now_sec() - t0 < 14 ? ", so the next likely one" : ""); if (b < 0 || others++ >= 3) break; other_[b].used = true; snprintf(way_, sizeof way_, "%s", other_[b].path); snprintf(line_, sizeof line_, "%s", other_[b].line); other_sum = other_[b].v; again_ = true; draw--; continue; } again_ = false; tries++; tale_n = 0;
+        setenv("HANDS_TRIAL", "1", 1); side_put(true); const bool passes = batch_passes(w, part) == 0; ok = passes && (!ripe_whole[0] || (mend_neighbours(w, part, whole, side_n[0], side_z[0]) && mend_fewer(w, whole))); if (!ok) side_put(false); unsetenv("HANDS_TRIAL"); if (batch_stopped) ok = false;
+        inside("TRIED", "%s%s, with what it has found out in front\n%s\n%s", side_name[0], sides > 1 ? " and more" : "", what, ok ? "the run passes: it stays" : "the run still fails: taken back"); bool same_ = false;
+        if (ok) { agent_publishf(w, "%s\n%s\n%s\n", side_name[0], what, ripe_whole[0] && mend_ids ? "that test passes now, others still fail" : "the same run passes now"); snprintf(mend_name, sizeof mend_name, "%s", side_name[0]); mend_reason(w, 0, what); snprintf(why_, sizeof why_, "%s", mend_since); while (why_[0] && isspace((unsigned char)why_[strlen(why_) - 1])) why_[strlen(why_) - 1] = 0; where_[0] = 0; for (int i = 0; i < sides; i++) { size_t a = 0; int l = 1; while (a < side_n[i] && a < side_z[i] && side_src[i][a] == side_new[i][a]) l += side_src[i][a++] == '\n'; const size_t k = strlen(where_); snprintf(where_ + k, sizeof where_ - k, "%s%.200s line %d", k ? ", " : "", side_name[i], l); } }
+        else { static char now_[1000]; mend_plain(); mend_short(batch_got, batch_got_n, now_, sizeof now_); same_ = !passes && !strcmp(now_, mend_first); if (passes) snprintf(so, sizeof so, "That test passes with it, but others fail now that did not before:\n%.900s\n[exit 1]\n(A change that breaks other tests is taken back: the files are as they were before this step.)", now_); else if (same_) snprintf(so, sizeof so, "It fails as before.\n[exit 1]\n(A change that does not make the run pass is taken back: the files are as they were before this step.)"); else snprintf(so, sizeof so, "With it the run fails in another way:\n%.700s\n[exit 1]\n(A change that does not make the run pass is taken back: the files are as they were before this step, and the run fails as it did at first: %.300s)", now_, mend_first); }
+        const bool kept = ok; for (int i = 0; i < sides && (ok || !kept); i++) { snprintf(mend_name, sizeof mend_name, "%s", side_name[i]); memcpy(mend_src, side_src[i], side_n[i] + 1); memcpy(mend_whole, side_new[i], side_z[i] + 1); const bool good = mend_official(w, side_z[i], !i, i == sides - 1, kept ? NULL : so); if (kept) ok = good; else if (!good) { mend_own[0] = 0; break; } }
+        if (kept && !ok) side_put(false), mend_own[0] = 0; sides = 0; if (ok) {
+            const bool all_pass = !ripe_whole[0] || !mend_ids; mend_n = 0; ripe_run[0] = 0;
+            if (!all_pass) { const char *one = mend_narrow(ripe_whole); if (one) { snprintf(ripe_run, sizeof ripe_run, "%s", one); memcpy(ripe_id, mend_id, sizeof ripe_id); ripe_ids = mend_ids; ripe_new = true; ripe_since = now_sec(); ripe_spent = 0; } }
+            else if (why_[0] && batch_wants_run()) { size_t k = strlen(mend_own); snprintf(batch_said, sizeof batch_said, "%s\n\nChanged: %s. The run you named passes now.", why_, where_); char safe[1400]; size_t s_ = 0; for (const char *c = why_; *c && s_ < sizeof safe - 3; c++) { if (*c == '"' || *c == '`' || *c == '$' || *c == '\\') safe[s_++] = '\\'; safe[s_++] = *c; } safe[s_] = 0; if (k && k + s_ + 120 < sizeof mend_own) snprintf(mend_own + k, sizeof mend_own - k, "%sfinish \"%s\"\n", mend_own[k - 1] == '\n' ? "" : "\n", safe); batch_done = true; batch_unseen = false; }
+            else snprintf(batch_lead, sizeof batch_lead, batch_checked ? "The test of his words passes now. Does the change do all that he asked for, and do the project's own tests still pass? " : "The run he named passes now, and no other test of it broke. ");
+        }
+        batch_own_step(w); if (ok) ripe_log = batch_size(batch_log_file); else if (same_) break;
+    }
+    if (first && !ok && !batch_lead[0] && strstr(mend_shown, "\n     | ")) snprintf(batch_lead, sizeof batch_lead, "Going from the top through what the lines held behind |, the first value that is not what it has to be is ");
+    snprintf(batch_script, sizeof batch_script, "%s", script_); ripe_spent += now_sec() - t0; agent_trace(w, "asked for the change: %s after %d tries, %.1f s", ok ? "mended" : "not mended", tries, now_sec() - t0); return ok;
+}
+static bool mend_on(agent_worker *w) {
+    static char got_[BATCH_ROOM]; const int got_n = batch_got_n; const bool stopped = batch_stopped; char err[200]; bool ok = false; memcpy(got_, batch_got, (size_t)got_n + 1);
+    for (int round = 0; round < 8 && !batch_stopped && !worker_should_interrupt(w); round++) {
+        const bool first = ripe_new; if (ripe_new) { ripe_new = false; mend_begin(w); if (mend_sync(w, err, sizeof err)) ripe_run[0] = 0; } if (!ripe_run[0]) break; ok = mend_ripe(w, first); if (!ok || !ripe_new) break; if (mend_sync(w, err, sizeof err)) break; }
+    memcpy(batch_got, got_, (size_t)got_n + 1); batch_got_n = got_n; batch_stopped = stopped; return ok;
+}
+static void batch_check(agent_worker *w) {
+    static const char *const PY[] = {".venv/bin/python", "venv/bin/python", "python3", "python3.13", "python3.12", "python3.11", "python3.10", NULL}; static char cmd[1200], at[PATH_MAX + 40], told[1500], text_[6000]; const char *py = NULL; told[0] = 0; if (access("pyproject.toml", R_OK) && access("setup.py", R_OK) && access("setup.cfg", R_OK)) return;
+    const double t0 = now_sec(); const float p = mend_yes(w, "Does he describe something that this code does wrong, or does not do yet, and that a short test of its functions can show? One word: yes or no."); agent_trace(w, "a complaint that a test can show: %.2f", p); if (p < .6f) return;
+    for (const char *const *q = PY; *q && !py; q++) { snprintf(cmd, sizeof cmd, "%s -c 'import pytest' >/dev/null 2>&1", *q); if (!system(cmd)) py = *q; } if (!py) return;
+    snprintf(at, sizeof at, "%s/check", batch_dir); mkdir(at, 0700); snprintf(at, sizeof at, "%s/check/test_his_words.py", batch_dir); snprintf(cmd, sizeof cmd, "PYTHONPATH=.:src %s -m pytest -q --rootdir . -p no:cacheprovider \"$HANDS/check/test_his_words.py\"", py); char *run[] = {"/bin/bash", "-c", cmd, NULL}; bool good = false;
+    for (int draw = 0; draw < 2 && !good && !worker_should_interrupt(w); draw++) {
+        snprintf(mend_text, sizeof mend_text, "%sBefore anything is changed, write what he describes as a test for pytest: one function test_..., at most 25 lines, that calls the project's code as somebody from outside does and asserts what he wants, with his own values. It has to fail as the project is now, and to pass when he has what he wants. No comments, no explanation.", told);
+        if (!mend_says(w, mend_text, "```python\n", 0, 480, false)) return; snprintf(text_, sizeof text_, "%s\n", mend_new); inside("HIS WORDS AS A TEST", "%s", text_); if (!mend_put(at, text_, strlen(text_))) return;
+        setenv("HANDS_TRIAL", "1", 1); const int rc = batch_exec(w, run, true); unsetenv("HANDS_TRIAL"); if (batch_stopped) return; mend_plain(); static char gave[1500]; snprintf(gave, sizeof gave, "%.1400s", mend_telling(batch_got, batch_got_n));
+        if (rc == 1 && strstr(batch_got, "FAILED ")) { snprintf(mend_text, sizeof mend_text, "This test, written from his words:\n\n%s\nfails as the project is now:\n\n%s\n\nDoes it fail because of what he describes, and does it ask for nothing he has not said? One word: yes or no.", text_, gave); const float s = mend_yes(w, mend_text); agent_trace(w, "his words as a test: it fails, and rightly so %.2f", s); good = s >= .5f; if (!good) snprintf(told, sizeof told, "This test asks for something else than he does:\n\n%.1300s\n\n", text_); }
+        else { agent_trace(w, "his words as a test: exit %d", rc); snprintf(told, sizeof told, "%s:\n\n%.900s\n\n", rc ? "The test you wrote does not run" : "The test you wrote passes as the project is now, so it does not show what he describes", rc ? gave : text_); }
+    }
+    agent_trace(w, "his words as a test: %s, %.1f s", good ? "taken" : "none", now_sec() - t0); if (!good) return; char err[200];
+    snprintf(mend_own, sizeof mend_own, "mkdir -p \"$HANDS/check\"\ncat > \"$HANDS/check/test_his_words.py\" <<'EOF'\n%sEOF\n", text_); snprintf(mend_gave, sizeof mend_gave, "(nothing printed)\n"); snprintf(mend_why, sizeof mend_why, "Before I change anything I write down what he describes as a test: it has to fail now, and to pass when he has what he wants."); batch_own_step(w); if (!mend_sync(w, err, sizeof err)) (void)batch_first(w, cmd);
 }
 static void batch_after(agent_worker *w) {
-    static uint64_t had[32]; static int had_n; static long had_log; static int had_ask; const long log_ = batch_size(batch_log_file); if (had_log != log_ || had_ask != batch_ask_n) had_n = 0, had_log = log_, had_ask = batch_ask_n;
-    uint64_t h = 14695981039346656037ull; for (const char *p = batch_script; *p; p++) if (!isspace((unsigned char)*p)) h = (h ^ (uint8_t)*p) * 1099511628211ull; bool again = false; for (int i = 0; i < had_n; i++) again = again || had[i] == h; if (!again && had_n < 32) had[had_n++] = h;
-    batch_own_step(w); if (!ripe_run[0] || ripe_n > 3 || batch_run_n <= ripe_at || log_ != ripe_log || batch_stopped || batch_done || worker_should_interrupt(w)) return;
-    char err[200]; if (ds4_session_sync(w->session, &w->transcript, err, sizeof err)) return;
-    const float p = mend_yes(w, "Do you know by now which change makes the failing run pass? One word: yes or no."); agent_trace(w, "does it know the change by now: %.2f", p); if ((p >= .55f || again || batch_run_n - ripe_at >= 6) && mend_ripe(w)) batch_own_step(w);
+    const long log_ = batch_size(batch_log_file); const bool again = attempted(&scripts_seen, 32, log_, 1, (const char *[]){batch_script});
+    batch_own_step(w); if (!ripe_run[0] || (!ripe_new && (again || batch_run_n <= ripe_at)) || log_ != ripe_log || batch_stopped || batch_done || worker_should_interrupt(w)) return;
+    char err[200]; if (mend_sync(w, err, sizeof err)) return;
+    if (!ripe_new) {
+        const float p = batch_thought_n >= 120 ? 1 : mend_yes(w, "Do you know by now which change makes the failing run pass? One word: yes or no."); agent_trace(w, "does it know the change by now: %.2f, %d words of thought", p, batch_thought_n); if ((p < .35f && batch_run_n - ripe_at < 4) || ripe_spent > 10 + .4 * (now_sec() - ripe_since)) return; }
+    (void)mend_on(w);
 }
 static bool mend_may(void) {
     static const char *const no[] = {"edit ", "insert ", "replace ", "write ", "undo", "finish", "rm ", "mv ", "cp ", "git ", "npm i", "pip ", "curl ", "kill ", NULL}; for (const char *q = batch_script, *e; *q; q = *e ? e + 1 : e) { e = q + strcspn(q, "\n"); q += strspn(q, " \t"); for (const char *const *z = no; *z; z++) if (!strncmp(q, *z, strlen(*z))) return false; } return !strstr(batch_script, "<<") && !strstr(batch_script, " > ") && (proved || suite_ran);
@@ -598,7 +711,7 @@ static const char *batch_paths(const char *s) {
 static char *batch_step(agent_worker *w, const char *cmd) {
     snprintf(batch_script, sizeof batch_script, "%s", cmd ? cmd : ""); batch_plain(batch_script, sizeof batch_script); batch_run_n++; unlink(batch_said_file); static char other_[PATH_MAX]; snprintf(other_, sizeof other_, "%s/other", batch_dir); unlink(other_); batch_log_at = batch_size(batch_log_file); const bool has_tried = tried();
     int many = 0; for (const char *p = strstr(batch_script, "read "); p; p = strstr(p + 1, "read ")) many += p == batch_script || strchr(" \n;&(", p[-1]) != NULL;
-    const bool texts = strcasestr(batch_script, ".md") || strcasestr(batch_script, ".txt") || strcasestr(batch_script, ".rst"); const int room = many == 1 ? 24500 : many ? (texts ? 16000 : 11000) : BATCH_HEAD + BATCH_TAIL; static char r_[16]; snprintf(r_, sizeof r_, "%d", room);
+    const int room = many == 1 ? 24500 : many ? 16000 : BATCH_HEAD + BATCH_TAIL; static char r_[16]; snprintf(r_, sizeof r_, "%d", room);
     setenv("HANDS_ROOM", r_, 1); if (has_tried) setenv("HANDS_TRIED", "1", 1); else unsetenv("HANDS_TRIED"); if (ds4_engine_has_vision(w->engine)) setenv("HANDS_SEES", "1", 1); else unsetenv("HANDS_SEES");
     const bool names = batch_runs(batch_script); snprintf(batch_all, sizeof batch_all, "%.*s%s\n%s", (int)sizeof batch_prelude - 2, batch_prelude, names ? "; PS4=$'\\003$ '; set -x" : "", batch_paths(batch_script)); char *q[] = {"/bin/bash", "-c", batch_all, NULL}; const double t0 = now_sec(); static char failed_[PATH_MAX]; snprintf(failed_, sizeof failed_, "%s/failed", batch_dir); unlink(failed_); const int code = batch_exec(w, q, true); const bool failed = code > 0 || (!code && !access(failed_, F_OK)); if (names) batch_label();
     static char seen[1 << 18]; int z = snprintf(seen, sizeof seen, "bash status=done\nexit_status=%d\n<output>\n", code); const int bare = z; int lines = 0, n = 0; bool ours = false;
@@ -610,8 +723,8 @@ static char *batch_step(agent_worker *w, const char *cmd) {
     if (batch_stopped) NOTE("\n[the user has stopped the script]"); else if (code < 0) NOTE("\n[after %d s it still runs, as process group %d, and goes on; what it prints goes to %s; kill -- -%d ends it]", (int)(now_sec() - t0), batch_child, batch_out, batch_child); else if (code) NOTE("\n[exit %d]", code);
     batch_bad = failed; { char *x = strstr(batch_all, "; set -x\n"); if (x) x[6] = '+'; }
     const double took = now_sec() - t0; const int bad_ = failed ? mend_failed(batch_all, batch_got) : -1; const char *one = bad_ > 0 && took < 60 ? mend_narrow(batch_all) : NULL;
-    if (failed && bad_ && !batch_stopped && (took < 8 || one) && strlen(batch_script) < sizeof ripe_script && mend_may()) { snprintf(ripe_run, sizeof ripe_run, "%s", one ? one : batch_all); snprintf(ripe_whole, sizeof ripe_whole, "%s", one ? batch_all : ""); snprintf(ripe_script, sizeof ripe_script, "%s", batch_script); memcpy(ripe_id, mend_id, sizeof ripe_id); ripe_ids = mend_ids; ripe_at = batch_run_n; ripe_log = batch_size(batch_log_file); }
-    mend_took = took; if (failed && bad_ && !batch_stopped && mend_n < 2 && (took < 8 || one) && mend_may())     { char *part[] = {q[0], q[1], (char *)one, NULL}; if (batch_mend(w, one ? part : q, one ? q : NULL) && n > 2300) { static char all_[sizeof batch_note]; memcpy(all_, batch_note, (size_t)n + 1); const char *tells = mend_telling(all_, n); n = snprintf(batch_note, sizeof batch_note, "[... what tells of the failure ...]\n%.1800s\n[exit %d]", tells, code); } ds4_read_quickly(true); }
+    if (failed && bad_ && !batch_stopped && (took < 8 || one) && strlen(batch_script) < sizeof ripe_script && mend_may() && !ripe_since) { snprintf(ripe_run, sizeof ripe_run, "%s", one ? one : batch_all); snprintf(ripe_whole, sizeof ripe_whole, "%s", one ? batch_all : ""); snprintf(ripe_script, sizeof ripe_script, "%s", batch_script); memcpy(ripe_id, mend_id, sizeof ripe_id); ripe_ids = mend_ids; ripe_at = batch_run_n; ripe_log = batch_size(batch_log_file); ripe_since = now_sec(); ripe_spent = 0; ripe_new = !batch_small; }
+    mend_took = took; if (failed && bad_ && !batch_stopped && batch_small && mend_n < 2 && (took < 8 || one) && mend_may())     { char *part[] = {q[0], q[1], (char *)one, NULL}; if (batch_mend(w, one ? part : q, one ? q : NULL) && n > 2300) { static char all_[sizeof batch_note]; memcpy(all_, batch_note, (size_t)n + 1); const char *tells = mend_telling(all_, n); n = snprintf(batch_note, sizeof batch_note, "[... what tells of the failure ...]\n%.1800s\n[exit %d]", tells, code); } ds4_read_quickly(true); }
     if (batch_done && strstr(batch_got, "stand like this already, nothing has changed") && !changed) { batch_done = false; NOTE("\n(finish waits: the files are as they were before this script. What it was to change stood there already.)"); }
     const char *idle = strstr(batch_got, "is up to date.\n"); if (!idle) idle = strstr(batch_got, "Nothing to be done for"); if (!idle) idle = strstr(batch_got, "Ran 0 tests");
     if (batch_done && batch_looked < 2 && idle) { batch_done = false; batch_looked++; NOTE("\n(finish was held back: nothing was run there, so nothing has been shown yet.)"); }

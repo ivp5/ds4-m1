@@ -10125,6 +10125,11 @@ struct server_slot {
     size_t live_text_len;
     int live_text_pos;              /* checkpoint.len at render time; 0 = stale */
 
+    struct { size_t text; int token; uint64_t sign; } past[64];
+    int past_n;
+    char *past_text;
+    size_t past_len;
+
     job *assigned;
     job *running;
     bool busy;
@@ -10575,6 +10580,27 @@ static void thinking_live_clear(server *s, server_slot *slot) {
     visible_live_clear(&slot->thinking_live);
 }
 
+static uint64_t past_sign(const ds4_tokens *t, int at) {
+    uint64_t h = 1469598103934665603ull;
+    for (int i = at > 256 ? at - 256 : 0; i < at; i++) h = (h ^ (uint32_t)t->v[i]) * 1099511628211ull;
+    return h;
+}
+
+static void past_here(server_slot *slot, const char *text, size_t n, int at) {
+    const ds4_tokens *live = ds4_session_tokens(slot->session);
+    if (at < 1 || !live || live->len < at) return;
+    size_t same = 0;
+    while (same < n && same < slot->past_len && text[same] == slot->past_text[same]) same++;
+    while (slot->past_n && (slot->past[slot->past_n - 1].text > same || slot->past[slot->past_n - 1].token >= at)) slot->past_n--;
+    if (slot->past_n == 64) memmove(slot->past + 1, slot->past + 2, 62 * sizeof *slot->past), slot->past_n--;
+    free(slot->past_text);
+    slot->past_text = xstrndup(text, n);
+    slot->past_len = n;
+    slot->past[slot->past_n].text = n;
+    slot->past[slot->past_n].token = at;
+    slot->past[slot->past_n++].sign = past_sign(live, at);
+}
+
 static void thinking_live_remember(server *s, server_slot *slot,
                                    const char *visible_text, const request *req) {
     if (!s || !slot || !visible_text || !visible_text[0]) return;
@@ -10586,6 +10612,7 @@ static void thinking_live_remember(server *s, server_slot *slot,
     slot->thinking_live.images = images;
     slot->thinking_live.live_tokens = ds4_session_pos(slot->session);
     slot->thinking_live.valid = key != NULL;
+    if (!req->image_count) past_here(slot, visible_text, ds4_kvstore_visible_suffix_offset(s->engine, ds4_session_tokens(slot->session), visible_text, strlen(visible_text)), slot->thinking_live.live_tokens);
 }
 
 static void responses_live_remember(server *s, server_slot *slot,
@@ -11487,6 +11514,7 @@ typedef enum {
     REUSE_MEMORY_TOKEN,
     REUSE_THINKING_VISIBLE,
     REUSE_MEMORY_TEXT,
+    REUSE_PAST_INPUT,
 } slot_reuse_kind;
 
 typedef struct {
@@ -11495,6 +11523,29 @@ typedef struct {
     size_t suffix_off;  /* text tiers: byte offset of the new suffix text */
     int matched_ids;    /* tool-output tiers: number of bound call ids */
 } slot_reuse;
+
+static void past_note(server_slot *slot, const request *req, int input_end) {
+    static const struct { const char *text; int tokens; } open[] = {{"<｜Assistant｜><think>", 2}, {"<｜Assistant｜></think>", 2}, {"<｜Assistant｜>", 1}};
+    const char *text = req->prompt_text;
+    if (!text || req->image_count) return;
+    const size_t whole = strlen(text);
+    size_t n = 0;
+    int at = 0;
+    for (int i = 0; i < 3 && !n; i++) {
+        const size_t k = strlen(open[i].text);
+        if (whole > k && !memcmp(text + whole - k, open[i].text, k)) n = whole - k, at = input_end - open[i].tokens;
+    }
+    if (n) past_here(slot, text, n, at);
+}
+
+static int past_place(const server_slot *slot, const char *text, const ds4_tokens *live) {
+    size_t same = 0;
+    while (same < slot->past_len && text[same] && text[same] == slot->past_text[same]) same++;
+    for (int i = slot->past_n - 1; i >= 0; i--)
+        if (slot->past[i].text <= same && !strncmp(text + slot->past[i].text, "<｜", 4) &&
+            slot->past[i].token <= live->len && past_sign(live, slot->past[i].token) == slot->past[i].sign) return i;
+    return -1;
+}
 
 static slot_reuse slot_probe_reuse(server *s, server_slot *slot,
                                           const request *req) {
@@ -11629,9 +11680,19 @@ static slot_reuse slot_probe_reuse(server *s, server_slot *slot,
         return pr;
     }
 
+    if (ptext && !req->image_count && token_image_prefix) {
+        const int k = past_place(slot, ptext, live);
+        if (k >= 0 && slot->past[k].token > common) {
+            pr.kind = REUSE_PAST_INPUT;
+            pr.reuse_tokens = slot->past[k].token;
+            pr.suffix_off = slot->past[k].text;
+            return pr;
+        }
+    }
+
     if (!req->image_count && token_image_prefix && !s->kv.enabled) {
-        pr.reuse_tokens = ds4_session_interior(slot->session, common, req->prompt.len);
-        if (pr.reuse_tokens) pr.kind = REUSE_MEMORY_TOKEN;
+        const int reach = ds4_session_reach(slot->session, common, req->prompt.len);
+        if (reach && (s->slot_count == 1 || reach > live_pos / 2)) pr.kind = REUSE_MEMORY_TOKEN, pr.reuse_tokens = reach;
     }
     return pr;
 }
@@ -13106,6 +13167,19 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
         }
         break;
     }
+    case REUSE_PAST_INPUT: {
+        const ds4_tokens *live = ds4_session_tokens(slot->session);
+        for (int i = 0; i < reuse.reuse_tokens; i++) ds4_tokens_push(&effective_prompt, live->v[i]);
+        ds4_tokenize_rendered_chat(s->engine, j->req.prompt_text + reuse.suffix_off, &effective_prompt);
+        const int further = ds4_session_reach(slot->session, ds4_session_common_prefix(slot->session, &effective_prompt), effective_prompt.len);
+        if (further) cached = further;
+        request_live_state_clear(s, slot);
+        live_materialized = true;
+        thinking_live_continuation = true;
+        cache_source = "past-input";
+        prompt_for_sync = &effective_prompt;
+        break;
+    }
     case REUSE_MEMORY_TOKEN:
         live_materialized = true;
         cache_source = cached == old_pos ? "memory-token" :
@@ -13150,9 +13224,9 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
         }
         return;
     }
-    if (reuse.kind != REUSE_NONE && !cached && !multimodal && live_vision_match && !s->kv.enabled && !live_materialized) {
-        cached=ds4_session_interior(slot->session, common, prompt_for_sync->len);
-        if (cached) cache_source="memory-stretch";
+    if (!cached && !multimodal && live_vision_match && !s->kv.enabled && !live_materialized) {
+        cached = ds4_session_reach(slot->session, common, prompt_for_sync->len);
+        if (cached) cache_source = "memory-stretch";
     }
     int disk_cached = 0;
     char *disk_cache_path = NULL;
@@ -13481,6 +13555,7 @@ decode_again:
     const char *finish = "length";
     int completion = 0;
     const int input_end = ds4_session_pos(slot->session);
+    past_note(slot, &j->req, input_end);
     int room = ds4_session_ctx(slot->session) - input_end;
     int max_tokens = server_decode_budget(j->req.max_tokens,
                                           recovery_completion, room);
@@ -14403,6 +14478,14 @@ static int job_slot_score(server *s, server_slot *slot, const job *j,
     return SLOT_PROTECTED_SCORE_BASE - live;
 }
 
+static bool slot_is_left(const server_slot *slot) {
+    char c;
+    if (!slot->running) return false;
+    if (job_cancelled(slot->running)) return true;
+    const ssize_t n = recv(slot->running->fd, &c, 1, MSG_PEEK | MSG_DONTWAIT);
+    return n == 0 || (n < 0 && errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK);
+}
+
 static void dispatch_jobs(server *s) {
     if (!s) return;
     const time_t now = time(NULL);
@@ -14426,6 +14509,9 @@ static void dispatch_jobs(server *s) {
                     best = &s->slots[i];
                 }
             }
+
+            for (int i = 0; best && i < s->slot_count; i++)
+                if (slot_is_left(&s->slots[i]) && slot_probe_reuse(s, &s->slots[i], &j->req).reuse_tokens > (best_score > 0 ? best_score : 0)) best = NULL;
             if (best) {
                 chosen = j;
                 chosen_prev = prev;
@@ -15023,6 +15109,7 @@ static void server_close_resources(server *s) {
         live_tool_state_free(&slot->anthropic_live);
         visible_live_free(&slot->thinking_live);
         free(slot->live_text);
+        free(slot->past_text);
         if (slot->session) ds4_session_free(slot->session);
     }
     free(s->slot_threads);

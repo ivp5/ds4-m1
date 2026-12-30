@@ -2,35 +2,38 @@
 
 **A model of 544 billion expert weights as a coding agent in your terminal, and as a local server, on one M1 Max with 64 GB.** At two bits a weight its 15,360 experts take 137 GB, twice the memory of the machine. The engine keeps the experts your work uses in memory and reads the others from the SSD while the GPU computes.
 
-**Since the evening of 28 December 2026 it runs on a new engine:** [one file](m1max/engine.m) of 2,579 lines and its [kernels](m1max/kernels.metal), on one thread and without locks, in the place of some 124,000 lines. The agent, the server and the command line on it are those of [antirez/ds4](https://github.com/antirez/ds4) (`f2593ef8`): his screen, his commands, his tools, his options. The [model pack](https://huggingface.co/ivp5/DeepSeek-V4.1-Flash-1214-ds4m1) has grown by two small files.
+**Since the evening of 28 December 2026 it runs on a new engine:** [one file](m1max/engine.m) of 2,640 lines and its [kernels](m1max/kernels.metal), on one thread and without locks, in the place of some 124,000 lines. The agent, the server and the command line on it are those of [antirez/ds4](https://github.com/antirez/ds4) (`c9f4f1ed`): his screen, his commands, his tools, his options. The [model pack](https://huggingface.co/ivp5/DeepSeek-V4.1-Flash-1214-ds4m1) has grown by two small files.
 
-| On an M1 Max with 64 GB, 28 December 2026 | this engine | the one before |
-| --- | --- | --- |
-| A session of the agent from start to end, seven requests | 42.0 tok/s written with the GPU at 1,155 MHz, which is 3.6 tok/s per 100 MHz; a file of 6,083 tokens read at 370 tok/s | 39.6 tok/s over eight sessions |
-| Writing: thoughts | 39 tok/s | 38 |
-| Writing: tool calls | 46 tok/s | 44 |
-| Writing: what it says to you | 43 tok/s | 26 |
-| Reading 1,000 and 2,400 tokens | 256 and 277 tok/s since 29 December, more carefully than before ([below](#in-every-way-of-working)); 350 on the evening of 28 December | 365 at 1,000, 450 at 8,000 |
-| Reading 165,600 tokens, `--ctx 200000`, before 29 December | 361 tok/s, and 38 written behind it; six of six code words hidden in it came back in their order | not measured |
-| Distance to the full model in sessions of an agent, just started | .20 nats a token | .29 |
-| Endless repetition (29 December) | 9 of 10 runs from recorded loops left the round, with the version of two hours before 20 of 20; 8 of 8 wanted repetitions came out exactly | 16 of 16 ended |
+| On an M1 Max with 64 GB, 30 December 2026 | |
+| --- | --- |
+| Mending a fault in an unknown project from one sentence: three sessions, 148 replies, 56,390 tokens | **36.1 tok/s written:** 42.6 while a conversation holds under 15,000 tokens, 39.8 up to 30,000, 36.8 up to 50,000, 34.4 up to 70,000, 33.7 beyond |
+| Writing: thoughts, tool calls, words for you | 37, 43 and 41 tok/s with the GPU at 1,063 MHz; 36, 46 and 34 at 1,117 |
+| Reading | 1,000 tokens at 250 to 270 tok/s, 12,500 at 276; more carefully than on 28 December, when 6,083 went at 370 ([why](#in-every-way-of-working)) |
+| Reading 165,600 tokens, `--ctx 200000`, 28 December | 361 tok/s, and 38 written behind it; six of six code words hidden in it came back in their order |
+| Distance to the full model in sessions of an agent, just started, 28 December | .20 nats a token, .29 for the engine before |
+| Endless repetition, 29 December | 9 of 10 runs from recorded loops left the round, with the version of two hours before 20 of 20; 8 of 8 wanted repetitions came out exactly |
 
-The speeds come from real requests to the agent, four for this engine and eight for the one before; reading is a line fitted through their reads. They are with experts of negligible effect left out, which is how the programs start (`--skip-negligible on`); with every expert waited for the engine before wrote about half as fast. Eight repairs were given to both engines, to this one in an earlier build of the same day: each solved four, in 257 and 258 s for each one solved, and neither said it was done when it was not.
+The speeds are those of whole sessions with the agent, over everything it wrote in them. Experts of negligible effect are left out, which is how the programs start (`--skip-negligible on`); with every expert waited for the engine before wrote about half as fast. The clock of the GPU decides much of it: 3.4 to 3.6 tok/s for every 100 MHz.
 
-## 30 December 2026: please update if your copy is from 29 December, 16:13 or later
+## New on 30 December 2026
 
-`git pull`, then `make deepseek-setup`; nothing is fetched anew. Since that hour the draft model had worked without its list of rows. Its guesses were bad (1.5 words came out of a round, 2.1 now), so writing was a quarter slower. And now and then a row of its numbers was written over an expert in memory, four to nine times in 3,000 words, which could lead a long thought astray. After the repair none of 3,200 experts in memory differed from the pack.
+**Please update, above all if your copy is from 29 December, 16:13 or later:** `git pull`, then `make deepseek-setup`; nothing is fetched anew. Since that hour the draft model had worked without its list of rows. Its guesses were bad (1.5 words came out of a round, 2.1 now), so writing was a quarter slower. And now and then a row of its numbers was written over an expert in memory, four to nine times in 3,000 words, which could lead a long thought astray. After the repair none of 8,768 experts looked at in memory differed from the pack.
+
+- **antirez's newest agent.** `/connect URL MODEL` hands the conversation to another model in the middle of a session and `/local` takes it back; `--api URL -m MODEL` starts without a model of its own. When the model goes round over whole steps, the same thought, the same command and the same result three times over, the agent asks it for another way.
+- **A program that gives up and asks again does not pay twice.** Clients leave the thoughts out when they send a conversation back. One that hung up in the middle of a thought had its whole conversation read anew, 58,800 tokens in one session. Now the same request sent once more has its first word after .3 s, one whose last message has changed after 1.2 to 2.9 s, and a text of 16,600 tokens, broken off after 21 s of reading, goes on from where it stopped. Until now only the first text behind a start could be taken up in its middle; now every one can, wherever it begins, and the odds of all words are bit for bit those of the text read at one go. With several sessions open (`--batched-session N`) every request finds its own again, also when its client has hung up only a moment before, and a new conversation no longer ends another one because both begin with the same words.
+- **When other programs take the memory it goes on.** If the swap file grows by 2 GB while the engine works, it gives back everything it can spare at once (up to 21 GB) and writes on with fewer experts, more slowly. It ends itself only where the shortage still grows behind that; until now it ended at once, in the middle of a reply. Large programs beside it cost speed: alone it had room for 3,584 experts, beside a program that had just grown to 21 GB for 2,048.
+- **One sentence, and nothing else.** Merged repairs of public projects, told as somebody tells them who has only met the fault: no test, no file, no function named. The authors' own test, which the model never sees, decides. Of eight such requests the unquantized model on a server solved three. This one, with the same plain tools and 900 s for each, solved two of those three: a rule of [markdown-it-py](https://github.com/executablebooks/markdown-it-py) (18,681 tokens written, 20,500 for the full model) and a [dulwich](https://github.com/jelmer/dulwich) repair in a project of 401 files (752 s, 14,950 tokens, 24,004 for the full model). In the third it had named the cause after fourteen steps and was still weighing the change when its time was over. The other five are being played.
 
 ## New on 29 December 2026
 
-**Please update if you use an earlier version.** Until 18:00 the rule against loops hid a path, a line of code or a number that the model had written once, and it could get it wrong the next time. Until 10:45 the shell ran whatever stood between backticks in a closing sentence of `--batch on`.
+Until 18:00 the rule against loops hid a path, a line of code or a number that the model had written once, and it could get it wrong the next time. Until 10:45 the shell ran whatever stood between backticks in a closing sentence of `--batch on`.
 
 | Fourteen requests, on real projects and small ones, ended at 240 s | solved | said done and was wrong | seconds in all | tokens written | for each one solved |
 | --- | --- | --- | --- | --- | --- |
 | the version of that morning | 11 of 14 | 0 | 1,624 | 44,025 | 148 s |
 | the same with **`--batch on`** | 12 of 14 | 1 | 842, x.40 for a request [.28, .54] | 17,322 | 70 s |
 
-They were played before the mends of the evening and are being played anew with this version.
+They were played before the mends of that evening; the same fourteen are to be played again.
 
 ### In every way of working
 
@@ -61,8 +64,8 @@ The model writes one script a step in the place of single calls; in it, it reads
 - **Sure of the wrong place, it is made to look elsewhere.** It had drawn the same wrong change eight times in a row; now each function that ran is looked at in turn, and the test decides.
 - **It is asked when it knows, and that can be read.** Behind every step the engine reads the model's odds of yes against no to one question: do you know by now which change makes the run pass? In peewee (9,582 lines) they went .33, .26, .36, .28, .44, .50 while it was reading, then .59, and the change it was asked for then passed at once. In dulwich (401 files) a SHA-256 fault was mended this way in the middle of its reading.
 - **A mend says why.** One sentence in its own words stands in front of the change, so that it does not have to find out afterwards what it has just done.
-- **Eleven merged repairs of public projects of 40 to 2,900 files,** the authors' own new test failing in front of it ("This fails: ... Find the fault in the project and mend it."): nine right in 51 to 238 s, two not over after 300 s; tinydb, pygments and more-itertools stood mended 19 to 45 s after the request. This way of working was built on these eleven, so they prove little; ten others that nobody has looked at are being played now.
-- **In larger projects two questions find the place first:** which file, which function; that function then stands in front of the model before its first reply. From the sentence of the request alone, and without a thought, the unquantized model repaired seven of nineteen merged repairs in projects of 40 to 2,896 files this way; the right file it nearly always names. What that saves here is being measured.
+- **Eleven merged repairs of public projects of 40 to 2,900 files,** the authors' own new test failing in front of it ("This fails: ... Find the fault in the project and mend it."): nine right in 51 to 238 s, two not over after 300 s; tinydb, pygments and more-itertools stood mended 19 to 45 s after the request. This way of working was built on these eleven, so they prove little. Of five others that nobody had looked at it mended one, on the version with the damaged draft model; they are to be played again.
+- **In larger projects two questions find the place first:** which file, which function; that function then stands in front of the model before its first reply. From the sentence of the request alone, and without a thought, the unquantized model repaired seven of nineteen merged repairs in projects of 40 to 2,896 files this way; the right file it nearly always names. What that saves here has not been measured.
 - **A thought ends where it has said what it looks at.**
 - **Of the tests that pass only the number is shown to the model** (284 lines had been 5,000 tokens).
 - **A failing assert says its values,** and with several runs in one script each command stands in front of what it printed.
@@ -126,6 +129,7 @@ What stands here beside antirez's own commands and options:
 | `/vision on\|off` | whether the model can look at pictures; on from the start. The encoder takes no memory before the first picture; `off` gives its 1 GB back |
 | `/defused`, `/blackfrost` | two experiments, off at every start, [below](#defused-and-blackfrost-two-experiments); `/e5b` is `/defused` |
 | `--batch on\|off` | one script a step in the place of single calls, [above](#--batch-on-off-from-the-start); off from the start |
+| `--inside on\|off` | writes what goes on inside to `~/.ds4/inside.log`, [above](#in-every-way-of-working); off from the start |
 | `--trash on\|off` | `rm` in the model's commands moves files to the Trash; on from the start. `/bin/rm`, `find -delete` and programs still delete |
 | `--skip-negligible on\|off` | leaves out light experts and those that come too late while it writes, and in the upper half while it reads; on from the start. About twice as fast. The probabilities of tokens shift a little. A piece of a long name could come out twice, about once in 10,000 words (`_wrap_chchunks` for `_wrap_chunks`); inside such names the engine now waits for the experts that complete them |
 | `--keep-experts on\|off` | keeps the experts in memory after quitting, at most six hours, for a faster next start; off from the start |
@@ -154,7 +158,7 @@ It speaks the interfaces of OpenAI (chat, completions, responses) and Anthropic 
 
 Up to N conversations are open at the same time, each with its own caches, its own text and its own dice, and up to six of them go through the model in ONE pass: the matrices and the experts take the rows of all, only looking back and the positions go by conversation. Checked with every expert waited for: the odds behind the same words are bit for bit those of a conversation that runs alone (80 of 80 rows). Written by all together in the same runs, with short texts and a memory that was still filling: two 39 tok/s (passes of 51 ms), four 46 (86 ms), six 53 (112 ms); one alone made 18 to 27 there, 42 in a long session. Two clients whose prompts of some 1,100 tokens had to be read first: 20.5 tok/s over the whole time, 15.4 one after the other. Eleven conversations over two servers, each with a secret word of its own, one of them joining while another wrote: each gave its own word. A copied line is written several words at a time as before; the draft model guesses only in tool calls and while no more than two write, because the certain word of one more conversation is worth more than a guess. While one conversation reads its prompt the others wait for 3 to 4 s at a time (1,024 tokens, `--mixed-prefill-quantum`). Every further conversation takes .35 GB of memory at `--ctx 100000` and .67 GB at 200000.
 
-One engine at a time: agent and server do not run beside each other. When other programs need the memory the engine gives experts back, and it refuses to start, or ends itself, when the Mac runs short.
+One engine at a time: agent and server do not run beside each other. When other programs need the memory the engine gives experts back, and it refuses to start, or ends itself, when the Mac still runs short.
 
 ## /defused and /blackfrost, two experiments
 
@@ -201,7 +205,7 @@ A repetition you ask for is not touched, because the model has no doubt about it
 
 ## antirez/ds4
 
-Everything outside `m1max/` is [antirez/ds4](https://github.com/antirez/ds4) as of `f2593ef8` (27 December 2026), unchanged: his engine for other machines and models, with Metal, CUDA and ROCm. `m1max/` holds his agent, server and command line of the same commit on an engine for one model and one machine; many of its kernels grew out of his and those of GGML. The presets of this repository for DeepSeek V4.1 Flash 1017 and Tencent Hy4-flash are on the branch [1017-hy4](https://github.com/ivp5/ds4-m1/tree/1017-hy4), as they were.
+Everything outside `m1max/` is [antirez/ds4](https://github.com/antirez/ds4) as of `c9f4f1ed` (29 December 2026), unchanged: his engine for other machines and models, with Metal, CUDA and ROCm. `m1max/` holds his agent, server and command line of the same commit on an engine for one model and one machine; many of its kernels grew out of his and those of GGML. The presets of this repository for DeepSeek V4.1 Flash 1017 and Tencent Hy4-flash are on the branch [1017-hy4](https://github.com/ivp5/ds4-m1/tree/1017-hy4), as they were.
 
 <details>
 <summary>The README of antirez/ds4</summary>

@@ -516,6 +516,7 @@ ds4_session_rewrite_result ds4_session_rewrite_from_common(
         char *err, size_t errlen);
 int ds4_session_common_prefix(ds4_session *s, const ds4_tokens *prompt);
 int ds4_session_interior(ds4_session *s, int common, int count);
+int ds4_session_reach(ds4_session *s, int common, int count);
 int ds4_session_answer_prefix(ds4_session *s, const ds4_tokens *prompt, int common);
 int ds4_session_resumed_rows(const ds4_session *s);
 bool ds4_session_checkpoint_valid(const ds4_session *s);
@@ -654,6 +655,7 @@ bool ds4_session_rewind_speculative(ds4_session *s, int pos);
  * Otherwise the checkpoint becomes invalid: sync the retained prefix before eval.
  * Callers retaining images must use sync_multimodal for that rebuild. */
 void ds4_session_rewind(ds4_session *s, int pos);
+uint64_t ds4_session_rows_read(ds4_session *s);
 int ds4_session_pos(ds4_session *s);
 int ds4_session_ctx(ds4_session *s);
 int ds4_session_prefill_cap(ds4_session *s);

@@ -180,6 +180,7 @@ struct ds4_session { int ctx, seen, row; bool live; };
 typedef struct {
     struct ds4_session the_session; bool open, laid;
     place window_kv[LAYERS], d_window[3], pool_ring, long_kv[OWNERS], long_index[OWNERS];
+    uint64_t logical_rows;
     place gone_list[2]; int gone_n[2], window_now;
     int history[LONGEST], history_n; ds4_tokens said;
     struct { int at, n; const float *rows; uint8_t sign[32]; } picture[PICTURES]; int pictures;
@@ -192,7 +193,7 @@ typedef struct {
     float shy; bool shown[WORDS]; int shown_all[WORDS], shown_n;
     int bare[BARE], bare_before[BARE], bare_last[HEADS_B], bare_n;
     int odds_at, odds_n, last_row, oldest;
-    struct { int at; uint64_t age; union { uint16_t kv[MARK_KV][WINDOW][KEYVALUE]; uint32_t span[20][WINDOW][KEYVALUE]; }; float pool[6][KEYVALUE]; } mark[MARKS]; uint64_t mark_age; int interior, last_tile;
+    struct { int at; uint64_t age; union { uint16_t kv[MARK_KV][WINDOW][KEYVALUE]; uint32_t span[20][WINDOW][KEYVALUE]; }; float pool[6][KEYVALUE]; } mark[MARKS]; uint64_t mark_age; int interior, last_tile, stopped_at, last_offset;
     int first_cut, next_sure; draw_rule extra_rule; int short_to, *short_word, short_n; place d_short; uint32_t in_short[WORDS]; double wrote_at; float odds_kept[ROWS][WORDS];
     ds4_session_progress_fn tell_read; void *tell_read_to; bool (*stop_asked)(void *); void *stop_from; void (*tell_shown)(void *, const char *, int, int); void *tell_shown_to;
 } talk;
@@ -533,12 +534,14 @@ static const char *files_open(const char *model) {
     return NULL;
 }
 
+static bool beside;
 static void K(int k) { [now setComputePipelineState:kernel[k]]; }
 static void B(int slot, place p, uint64_t more) { [now setBuffer:p.b ?: work offset:p.at + more atIndex:(NSUInteger)slot]; }
 static void C(int slot, const void *v, size_t n) { [now setBytes:v length:n atIndex:(NSUInteger)slot]; }
 static void T(uint32_t bytes) { [now setThreadgroupMemoryLength:bytes atIndex:0]; }
-static bool beside;
-static void order(void) { if (!beside) [now memoryBarrierWithScope:MTLBarrierScopeBuffers]; beside = false; }
+static void order(void) {
+    if (!beside) [now memoryBarrierWithScope:MTLBarrierScopeBuffers]; beside = false;
+}
 static void G(uint64_t x, uint64_t y, uint64_t z, uint64_t tx, uint64_t ty, uint64_t tz) { order(); [now dispatchThreadgroups:MTLSizeMake(x, y, z) threadsPerThreadgroup:MTLSizeMake(tx, ty, tz)]; }
 static void E(uint64_t x, uint64_t y, uint64_t z, uint64_t tx) { order(); [now dispatchThreads:MTLSizeMake(x, y, z) threadsPerThreadgroup:MTLSizeMake(tx, 1, 1)]; }
 static void I(place p, uint64_t more, uint64_t tx, uint64_t ty) { order(); [now dispatchThreadgroupsWithIndirectBuffer:p.b ?: work indirectBufferOffset:p.at + more threadsPerThreadgroup:MTLSizeMake(tx, ty, 1)]; }
@@ -576,7 +579,8 @@ static void turn(place x, uint64_t more, uint32_t stride, uint32_t width, uint32
     if (rows > 128) { turn(x, more, stride, width, heads_n, pos, 128, back, speed); beside = true; turn(x, more + 128ull * stride, stride, width, heads_n, pos + 128, rows - 128, back, speed); return; }
     uint32_t a[40] = {width, heads_n, (uint32_t)rows, back}; memcpy(a + 8, speed, 128); struct { uint64_t at; uint32_t pos, nothing; } r[128];
     for (int i = 0; i < rows; i++) r[i] = (typeof(r[0])){(x.b ?: work).gpuAddress + x.at + more + (uint64_t)i * stride, (uint32_t)(pos + i), 0};
-    K(TURN); C(0, a, sizeof a); C(1, r, 16 * (size_t)rows); [now useResource:x.b ?: work usage:MTLResourceUsageRead | MTLResourceUsageWrite];
+    K(TURN);
+    C(0, a, sizeof a); C(1, r, 16 * (size_t)rows); [now useResource:x.b ?: work usage:MTLResourceUsageRead | MTLResourceUsageWrite];
      G(heads_n, (uint64_t)rows, 1, 32, 1, 1);
 }
 static void round_to(place x, uint64_t more, uint32_t n, uint32_t rows, uint32_t what) { const uint32_t a[3] = {n, rows, what}; K(ROUND); C(0, a, 12); B(1, x, more); G(n / (what == 3 ? 16 : 32), rows, 1, 32, 1, 1); }
@@ -643,8 +647,10 @@ static void leave_out(int l, int k, int32_t *id, float *w, bool begins) {
 }
 
 static uint32_t mixed(uint32_t w, uint32_t i) { uint32_t x = w ^ i * 0x9E3779B9u; x *= 0x85EBCA6Bu; x ^= x >> 13; x *= 0xC2B2AE35u; return x ^ x >> 16; }
-static void encoder(void) { [now endEncoding]; now = [run computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent]; }
-static void begin(void) { run = [line_up commandBufferWithUnretainedReferences]; now = [run computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent]; }
+static void encoder(void) {
+    [now endEncoding]; now = [run computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent]; }
+static void begin(void) {
+    run = [line_up commandBufferWithUnretainedReferences]; now = [run computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent]; }
 static id<MTLCommandBuffer> ran[64]; static int ran_n; static double gpu_ms;
 static void post(void) { [now endEncoding]; [run commit]; ran[ran_n++ & 63] = run; begin(); }
 
@@ -719,7 +725,8 @@ static int together = 4;
 static void serve(void) {
     const int l = open_layer, k = open_rows; int32_t *id = (int32_t *)at_(picked); static uint16_t g[2][36][6]; int n[2] = {0, 0}, last[2][2 * NAMES]; uint32_t *r = at_(plans) + (uint64_t)(box_ticket & (BOOK - 1)) * 2 * PLAN;
     busy_since = ++clock_of_layers; open_missing = 0; memset(last, -1, sizeof last); if (!l) rows_written += (uint32_t)k;
-    asked_by(l, k, id, (const float *)at_(picked_weight), 1); if (!wait_for_all) leave_out(l, k, id, (float *)at_(picked_weight), true);
+    asked_by(l, k, id, (const float *)at_(picked_weight), 1);
+    if (!wait_for_all) leave_out(l, k, id, (float *)at_(picked_weight), true);
     for (int i = 0; i < 6 * k; i++) if (id[i] >= 0 && id[i] < NAMES && here(l * NAMES + id[i])) used_at[place_of[l * NAMES + id[i]] & ~ON_ITS_WAY] = clock_of_layers;
     for (int i = 0; i < 6 * k; i++) if (id[i] >= 0 && id[i] < NAMES) {
         const int32_t e = l * NAMES + id[i]; asked++;
@@ -786,7 +793,8 @@ static void memory_now(void) {
     vm_statistics64_data_t v; mach_msg_type_number_t n = HOST_VM_INFO64_COUNT; if (!host) host = mach_host_self(); struct xsw_usage s = {0}; size_t z = sizeof s; const double page = (double)vm_kernel_page_size / GIB;
     if (host_statistics64(host, HOST_VM_INFO64, (host_info64_t)&v, &n)) return; sysctlbyname("vm.swapusage", &s, &z, NULL, 0);
     mem.all = (double)system_number("hw.memsize") / GIB; mem.wired = v.wire_count * page; mem.squeezed = v.compressor_page_count * page; mem.anonymous = v.internal_page_count * page; mem.free = v.free_count * page; mem.files = v.external_page_count * page;
-    mem.reusable = (double)system_number("vm.page_reusable_count") * page; mem.swapped = (double)s.xsu_used / GIB; mem.pressure = (int)system_number("kern.memorystatus_vm_pressure_level");
+    mem.reusable = (double)system_number("vm.page_reusable_count") * page; mem.swapped = (double)s.xsu_used / GIB;
+    mem.pressure = (int)system_number("kern.memorystatus_vm_pressure_level");
 }
 static void one_engine(void) {
     char path[1100], who[200] = ""; const struct passwd *u = getpwuid(getuid()); snprintf(path, sizeof path, "%s/Library/Caches/ds4m1", u ? u->pw_dir : "."); mkdir(path, 0755); strlcat(path, "/engine.lock", sizeof path);
@@ -822,15 +830,25 @@ static bool slab_made(int k) {
 static void empties(int k) {
     for (int p = k * SLAB; p < (k + 1) * SLAB; p++) { const int32_t e = holds[p]; if (e >= 0 && place_of[e] == p) place_of[e] = -1, ((uint64_t *)at_(gate_table))[e] = ((uint64_t *)at_(up_table))[e] = ((uint64_t *)at_(down_table))[e] = 0; holds[p] = -1; }
 }
-static bool lent;
-static void lend(void) { if (lent || kept) return; lent = true; for (int k = 0; k < places / SLAB; k++) [slab[k] setPurgeableState:MTLPurgeableStateVolatile]; }
+static bool lent; static uint64_t lent_n, lent_gone;
+static double lent_out, lent_swap, lent_most, back_ms, back_at, back_first; static bool out_wanted;
+static double experts_out(void) {
+    static char here[(size_t)SLAB * EXPERT / 16384]; long n = 0; for (int k = 0; k < places / SLAB; k++) if (!mincore(slab_at[k], (size_t)SLAB * EXPERT, here)) for (size_t i = 0; i < sizeof here; i++) n += !(here[i] & MINCORE_INCORE);
+    return (double)n * 16384 / GIB;
+}
+static void lend(void) { if (lent || kept) return; lent = true; lent_n++; if (out_wanted) memory_now(), lent_swap = mem.swapped + mem.squeezed; for (int k = 0; k < places / SLAB; k++) [slab[k] setPurgeableState:MTLPurgeableStateVolatile]; }
 static void take_back(void) {
-    if (!lent) return; lent = false;
-    for (int k = 0; k < places / SLAB; k++) if ([slab[k] setPurgeableState:MTLPurgeableStateNonVolatile] == MTLPurgeableStateEmpty) { empties(k); if (hand > k * SLAB) hand = k * SLAB; first_at = 0; }
+    if (!lent) return; lent = false; const double t0 = clock_ms(); if (out_wanted) { const double o = experts_out(); memory_now(); lent_out += o; lent_most = fmax(lent_most, o); lent_swap = mem.swapped + mem.squeezed - lent_swap; }
+    for (int k = 0; k < places / SLAB; k++) if ([slab[k] setPurgeableState:MTLPurgeableStateNonVolatile] == MTLPurgeableStateEmpty) { lent_gone += SLAB; empties(k); if (hand > k * SLAB) hand = k * SLAB; first_at = 0; }
+    back_ms += clock_ms() - t0; back_at = clock_ms();
 }
 static bool slab_goes(void) {
     const int k = places / SLAB - 1, first = k * SLAB; for (int i = 0; i < FLYING; i++) if (flying[i].expert >= 0 && flying[i].place >= first) return false;
     empties(k); [(id<MTLResidencySet>)stay removeAllocation:slab[k]]; [(id<MTLResidencySet>)stay commit]; slab[k] = nil; if (kept) { memset(kept->lies + first, -1, 4 * SLAB); munmap(slab_at[k], (size_t)SLAB * EXPERT); shm_unlink(kept_name(k)); } places = first; if (hand > places) hand = places; return true;
+}
+static bool hear_drive(void);
+static void gives_back(int to) {
+    wish_n = 0; first_at = first_n; for (int i = 0; places > to && i < 100000; i++) if (!slab_goes()) { hear_drive(); bring(); usleep(50); }
 }
 static bool slab_comes(void) {
     const int k = places / SLAB; if (k == SLABS || !slab_made(k)) return false; for (int p = places; p < places + SLAB; p++) holds[p] = -1; places += SLAB;
@@ -838,10 +856,12 @@ static bool slab_comes(void) {
 }
 static void tile_wait(id<MTLCommandBuffer> what);
 static void memory_look(id<MTLCommandBuffer> busy) {
-    static double busy_at; const double t = worked_at = clock_ms(); take_back(); if (t - (busy ? busy_at : looked_at) < SLEEP_LOOKS) return; if (busy) busy_at = t; else looked_at = t; memory_now(); const double grew = mem.swapped - swap_first;
-    if (grew >= 2 || mem.wired >= mem.all - KEEP_FREE) { fprintf(stderr, "\nThis Mac runs out of memory (%.1f GiB held, swap grew by %.1f GiB): the engine ends now to free its own.\n", mem.wired, grew); _exit(76); }
+    static double busy_at, jumped = 1.75; enum { LEAST = 1152 }; const double t = worked_at = clock_ms(); take_back(); if (t - (busy ? busy_at : looked_at) < SLEEP_LOOKS) return; if (busy) busy_at = t; else looked_at = t; memory_now(); const double grew = mem.swapped - swap_first;
+
+    const bool cliff = mem.wired >= mem.all - KEEP_FREE; if (!cliff && places > LEAST && grew >= fmax(2, jumped + .1)) { if (busy) tile_wait(busy); gives_back(LEAST); jumped = grew; squeezed_low = mem.squeezed; asked_back = grew + .1; calm_since = t; return; }
+    if (cliff || grew >= fmax(2, jumped + .25)) { fprintf(stderr, "\nThis Mac runs out of memory (%.1f GiB held, swap grew by %.1f GiB): the engine ends now to free its own.\n", mem.wired, grew); _exit(76); }
     if (busy && grew < asked_back) return; const bool tight = busy || mem.pressure >= 2 || mem.squeezed - squeezed_low > 1 || grew >= asked_back || mem.wired >= mem.all - KEEP_FREE - 1; squeezed_low = fmin(squeezed_low + .002, mem.squeezed);
-    if (tight) { calm_since = t; if (places > (grew >= asked_back ? 1139 : 2077) && (!busy || (tile_wait(busy), true)) && slab_goes()) { squeezed_low = mem.squeezed; if (grew >= asked_back) asked_back = grew + .1; } }
+    if (tight) { calm_since = t; const bool now_ = grew >= asked_back || mem.pressure >= 4; if (places > (now_ ? LEAST : 2077)) { if (busy) tile_wait(busy); if (now_) gives_back(LEAST); if (now_ || slab_goes()) { squeezed_low = mem.squeezed; if (grew >= asked_back) asked_back = grew + .1; } } }
     else if (t - calm_since > 30000 && mem.free + fmax(0, mem.files - 4.9) - KEEP_FREE > 2.6 && mem.wired + .6 < mem.all - KEEP_FREE - 2 && places < places_most && slab_comes()) calm_since = t - 25000;
 }
 
@@ -1300,7 +1320,8 @@ static const char *kernels_make(const char *path) {
     id<MTLLibrary> lib = [gpu newLibraryWithSource:s options:o error:&e]; if (!lib) return bad("the kernels do not compile: %s", e.localizedDescription.UTF8String);
     for (int k = 0; k < KERNELS; k++) {
         MTLFunctionConstantValues *v = [MTLFunctionConstantValues new]; const short n = kernel_is[k].groups ?: 1; [v setConstantValue:&n type:MTLDataTypeShort atIndex:600]; const bool yes = true; [v setConstantValue:&yes type:MTLDataTypeBool atIndex:700]; [v setConstantValue:&yes type:MTLDataTypeBool atIndex:701];
-        id<MTLFunction> f = [lib newFunctionWithName:@(kernel_is[k].name) constantValues:v error:&e]; if (f) kernel[k] = [gpu newComputePipelineStateWithFunction:f error:&e];
+        id<MTLFunction> f = [lib newFunctionWithName:@(kernel_is[k].name) constantValues:v error:&e];
+        if (f) kernel[k] = [gpu newComputePipelineStateWithFunction:f error:&e];
         if (!kernel[k]) return bad("the kernel %s: %s", kernel_is[k].name, e.localizedDescription.UTF8String ?: "is not there");
     }
     return NULL;
@@ -1669,7 +1690,9 @@ static int round_of_words(int at, int room_left) {
   int done = 0, far_ = 0; for (bool careful = false; ; careful = true) {
     way_of_writing = what_is_written(at); look_for_circles(at); int copy_n, kind; const int *from = copy_at(at, room_left, &copy_n, &kind); if (careful) copy_n = copy_n && *from == held_word ? copy_n < 5 ? copy_n : 5 : 0;
     if (copy_n > 5) { const int got = wide_round(at, from, copy_n, kind); open_rows += done; return done + got; }
-    const double draft_was = ms_draft, stood_was = stood_ms; const set_out b = round_begins(at, room_left, 0, ROWS, from, copy_n, kind, true, careful); const double t0 = clock_ms(); one_pass(at, b.k); memset(row_inside, 0, sizeof row_inside); memcpy(lacks_, row_lacks, sizeof lacks_); const double t1 = clock_ms(); ms_check += t1 - t0; rounds++;
+    const double draft_was = ms_draft, stood_was = stood_ms; const set_out b = round_begins(at, room_left, 0, ROWS, from, copy_n, kind, true, careful); const double t0 = clock_ms();
+    one_pass(at, b.k);
+    if (back_at) back_first += clock_ms() - back_at, back_at = 0; memset(row_inside, 0, sizeof row_inside); memcpy(lacks_, row_lacks, sizeof lacks_); const double t1 = clock_ms(); ms_check += t1 - t0; rounds++;
     const int got = round_ends(&b, (const float *)at_(out_odds), true, careful); if (done + b.k > far_) far_ = done + b.k;
     if (again_at < 0) { open_rows = done + open_rows > far_ ? done + open_rows : far_; return done + got; }
     done += again_at; at += again_at; room_left -= again_at; words_redone++;
@@ -1690,7 +1713,7 @@ static uint32_t late_flag;
 static uint32_t tile_flag;
 static place staging;
 static void tiles_lay(void) {
-    staging=room(sizeof mark[MARKS-1].span);
+    staging=room(sizeof mark[MARKS-1].span + sizeof mark[MARKS-1].pool);
     const uint64_t t = ROWS_T, f = 4; c_streams = room((STRETCH + 8) * (uint64_t)STATE * f); c_splits = room(STRETCH * SPLIT_); c_chosen = room(STRETCH * CHOSEN * f);
     t_turned = room(4 * XT); t_parts = room(4 * PT); t_out = room(12 << 20); t_pool[0] = room(t * 2048); t_pool[1] = room(t * 2048); t_pack = room(HALF_T * 8192); t_none = room(CHOSEN * f); t_lists = room(T_WORDS * 4); t_next_ids = room(t * 24); t_next_weights = room(t * 24); t_next_odds = room(2 * t * NAMES * f);
     for (uint32_t i = 0; i < CHOSEN; i++) at_(t_none)[i] = i;
@@ -1899,7 +1922,7 @@ static void stretch_words(int s, int at, int n) { ng_at[s] = at; ng_n[s] = n; me
 static void tile_wait(id<MTLCommandBuffer> what) { while (what.status < MTLCommandBufferStatusCompleted || late_flag) { if (ds4_idle_soon) ds4_idle_soon(); if (tend() || ngram_next()) continue;
         static double since; static id<MTLCommandBuffer> one; if (one != what) one = what, since = clock_ms(); if (clock_ms() - since > 60000) die("the GPU does not answer");
         mach_wait_until(mach_absolute_time() + 1500); }
-    if (what.status == MTLCommandBufferStatusError) die("the GPU: %s", what.error.localizedDescription.UTF8String); }
+    if (what.status == MTLCommandBufferStatusError) die("the GPU: %s", what.error.localizedDescription.UTF8String); if (back_at) back_first += clock_ms() - back_at, back_at = 0; }
 static double ms_first, ms_second, ms_part[5], ms_ngrams; static uint64_t tiles_read;
 static struct { int l, off, k; bool whole, sees; } todo[LAYERS * (10 + 2 * PICTURES)];
 
@@ -1907,9 +1930,17 @@ static void restore_windows(int at) {
     _Static_assert(TILE==RING && !(TILE&1), "complete paired rings");
     _Static_assert(2*20<=MARK_KV,"one existing slot holds the lower windows");
     for(int l=0;l<20;l++) {
-        uint32_t *live=at_(window_kv[l])+(RING-WINDOW)*KEYVALUE;
+        uint32_t *live=at_(window_kv[l]);
         const uint16_t *src=&mark[MARKS-1].kv[(at==now_talk->last_tile?20:0)+l][0][0];
-        for (int j=0;j<WINDOW*KEYVALUE;j++) live[j]=(uint32_t)src[j]<<16;
+        for (int i=0;i<WINDOW;i++) {
+            uint32_t *p=live+((at-WINDOW+i)&(RING-1))*KEYVALUE;
+            for (int j=0;j<KEYVALUE;j++) p[j]=(uint32_t)src[i*KEYVALUE+j]<<16;
+        }
+    }
+
+    if (at&1) for(int i=0;i<6;i++){
+        uint8_t *x=(uint8_t*)at_(pool_ring)+(i/2+(i%2)*OWNERS)*(uint64_t)POOL+((at-1)&(RING-1))*2048ull;
+        memcpy(x,mark[MARKS-1].pool[i],2048);
     }
     the_session.seen=first_cut=at; oldest=odds_n=0;
 }
@@ -1921,12 +1952,14 @@ static int read_text(const int *w, int at, int n, int end, bool resumed, bool ma
     stretch_ = may_pause && others_write() ? piece_ : STRETCH; int planned = 0;
     if (!at) now_talk->interior=now_talk->last_tile=0;
     if (at<now_talk->last_tile) now_talk->last_tile=0;
-    const int edge=!pictures && (!at || resumed) ? (requested_end-HALF_T-1)/TILE*TILE : 0;
+
+    const int phase=resumed && at==now_talk->last_tile ? now_talk->last_offset : resumed ? at%stretch_ : 0;
+    const int edge=!pictures && n>=2*TILE ? at+(n-TILE)/TILE*TILE : 0;
     for (int done=0, many; done<n && !stopped; done+=many, at+=many) {
-        const int offset=resumed && !done && at%TILE==0 ? at%stretch_ : 0;
+        const int offset=done?0:phase%stretch_;
         many=done ? planned : stretch_of(offset+n)-offset;
         const int hold=!at && edge>=stretch_ ? stretch_ :
-            at%TILE==0 && (!at || now_talk->interior) && at<edge && edge<=at+many ? edge : 0;
+            at>=edge ? 0 : edge<=at+many ? edge : at+many;
         const bool due = may_pause && !pictures && line_length();
         const bool last = at + many == requested_end; ng_text = w; ng_now ^= 1; if (!done) stretch_words(ng_now, at, many); stretch_ = may_pause && others_write() ? piece_ : STRETCH; planned = due ? 0 : stretch_of(n - done - many); stretch_words(ng_now ^ 1, at + many, planned); for (int r = 0; r < many; r++) { row_into(at + r, (float *)at_(c_streams) + (uint64_t)r * STATE); if (r < 64) ngram_next(); }
         memory_look(nil); in_tiles = true; const int seen = many > HALF_T ? many - HALF_T : 0; oldest = (done || resumed || many > HALF_T) ? at + seen : 0; int todo_n = 0; done_[0] = done_[1] = nil;
@@ -1939,7 +1972,14 @@ static int read_text(const int *w, int at, int n, int end, bool resumed, bool ma
                 tile_first(l, at + off, off, k, !todo[sent].whole); if (todo[sent].whole) tile_second(l, off, k);
                 if(hold && l<20 && at+off+k==hold) {
                     const uint64_t bytes=sizeof mark[MARKS-1].span[l];
-                    copy(window_kv[l],(RING-WINDOW)*KEYVALUE*4,staging,l*bytes,WINDOW*KEYVALUE);
+                    const int start=(hold-WINDOW)&(RING-1), head=RING-start<WINDOW?RING-start:WINDOW;
+                    copy(window_kv[l],start*KEYVALUE*4,staging,l*bytes,head*KEYVALUE);
+                    if(head<WINDOW)copy(window_kv[l],0,staging,l*bytes+head*KEYVALUE*4,(WINDOW-head)*KEYVALUE);
+                    if((hold&1)&&(l==2||l==8||l==14))for(int z=0;z<2;z++) {
+                        const int o=(l-2)/6;
+                        copy(pool_ring,(uint64_t)(o+z*OWNERS)*POOL+((hold-1)&(RING-1))*2048ull,staging,
+                             sizeof mark[MARKS-1].span+(2*o+z)*2048ull,KEYVALUE);
+                    }
                 }
                 names[sent & 1] = run; post();
             }
@@ -1959,7 +1999,9 @@ static int read_text(const int *w, int at, int n, int end, bool resumed, bool ma
                 for (int j=0;j<WINDOW*KEYVALUE;j++)dst[j]=(uint16_t)(src[j]>>16);
             }
             mark[MARKS-1].at=mark[MARKS-1].age=0;
-            if (at) now_talk->last_tile=hold; else now_talk->interior=hold;
+            if (hold&1) memcpy(mark[MARKS-1].pool,(uint8_t*)at_(staging)+sizeof mark[MARKS-1].span,sizeof mark[MARKS-1].pool);
+            if (at) { now_talk->last_tile=hold; now_talk->last_offset=offset+hold-at; }
+            else now_talk->interior=hold;
         }
         if (last && d_on) for (int r = seen; r < many; r += 6) {
             if (many - r < 2) r = many - 2; const int k = many - r < 6 ? many - r : 6; draft_learns(at + r, k, r - seen); post();
@@ -2080,13 +2122,14 @@ static void transfer_mark(int m,bool load) {
 }
 static int mark_here(void) {
     int m=0;
-    for(int i=0;i<MARKS-(now_talk->interior!=0);i++){
+    for(int i=0;i<MARKS-1;i++){
         if(mark[i].at==history_n){m=i;break;}
         if(mark[i].age<mark[m].age)m=i;
     }
     mark[m].at=history_n;mark[m].age=++mark_age;transfer_mark(m,false);return m;
 }
 static int go_back(int n) {
+    now_talk->stopped_at = 0;
     if (n < now_talk->last_tile) now_talk->last_tile=0;
     if (n < now_talk->interior) now_talk->interior = 0;
     int best=-1;
@@ -2104,8 +2147,9 @@ static void written_through(int end) {
 }
 static void known_words(int from) { said.len = from < said.len ? from : said.len; for (int i = said.len; i < history_n; i++) ds4_tokens_push(&said, history[i]); }
 static void let_others(const ds4_session *s, double piece_ms);
+uint64_t ds4_session_rows_read(ds4_session *s) { return ((talk *)(void *)s)->logical_rows; }
 static bool read_from(int at, int n, bool resumed, bool may_pause) {
-    const int from=at;
+    const int from=at; const bool again=resumed;
     if (n-at >= 16 && !resumed && at && n-at > WINDOW) history_n=at, mark_here();
     for (;;) {
         odds_n=0; window_now=WINDOW; way_of_writing=what_is_written(from-1);
@@ -2113,7 +2157,13 @@ static bool read_from(int at, int n, bool resumed, bool may_pause) {
         if (n-at<16) break;
         const double started=clock_ms();
         at=read_text(history,at,n-at-2,n,resumed,may_pause);
-        if (at<0) { the_session.seen=n+RING; first_cut=n; the_session.live=false; next_sure=-1; history_n=go_back(from); return false; }
+        if (at<0) {
+            const int tile=now_talk->last_tile ? now_talk->last_tile : now_talk->interior, kept=may_pause && !pictures && tile>=from+!again ? tile : 0;
+            the_session.seen=n+RING; first_cut=n; the_session.live=false; next_sure=-1; odds_n=0;
+            if (kept) { restore_windows(kept); first_cut=kept+1; history_n=now_talk->stopped_at=kept; }
+            else history_n=go_back(from);
+            return false;
+        }
         if (at==n-2) break;
 
         the_session.live=false;
@@ -2122,9 +2172,11 @@ static bool read_from(int at, int n, bool resumed, bool may_pause) {
     }
     if(n-from>HALF_T+2)first_cut=n-2;
     for (int k; at < n; at += k) { k = n - at < ROWS ? n - at : ROWS; if (n - at == ROWS + 1) k = ROWS - 1; const int real = k; if (k < 2) history[at + 1] = 0, k = 2; one_pass(at, k); the_session.row = real - 1; odds_at = at; odds_n = k = real; }
-    history_n = n; the_session.seen = n + 1; written_through(the_session.seen); the_session.live = true; next_sure = -1; return true;
+    now_talk->logical_rows += (uint64_t)(n-from);
+    history_n = n; now_talk->stopped_at = 0; the_session.seen = n + 1; written_through(the_session.seen); the_session.live = true; next_sure = -1; return true;
 }
-static bool read_on(int at,int n) { return read_from(at,n,false,false); }
+static int go_back(int n);
+static bool read_on(int at,int n) { if (at && now_talk->stopped_at) at = go_back(at); return read_from(at,n,false,false); }
 
 static talk *inside, *at_work = &first_talk; static int deep; static void turn_to(const ds4_session *s), nobody(void);
 static void visit_over(talk **was) { now_talk = *was; }
@@ -2147,7 +2199,7 @@ int ds4_session_ctx(ds4_session *s) { return s->ctx; }
 int ds4_session_common_prefix(ds4_session *s, const ds4_tokens *p) { VISIT(s); int i = 0; while (i < history_n && i < p->len && history[i] == p->v[i]) i++; return i; }
 bool ds4_session_checkpoint_valid(const ds4_session *s) { VISIT(s); return history_n > 0; }
 void ds4_session_invalidate(ds4_session *s) { TURN(s);
-    prefix_only(0);now_talk->interior=now_talk->last_tile=history_n=said.len=pictures=first_cut=oldest=s->seen=0;
+    prefix_only(0);now_talk->interior=now_talk->last_tile=now_talk->stopped_at=history_n=said.len=pictures=first_cut=oldest=s->seen=0;
     for(int i=0;i<MARKS;i++)mark[i].at=mark[i].age=0;
     s->live=false;next_sure=-1;odds_n=0;
 }
@@ -2160,11 +2212,15 @@ void ds4_session_rewind(ds4_session *s,int n){ TURN(s);
     }
     odds_n=0;const int owner=own_from<n?own_from:n;int from=go_back(n);
     s->live=false;next_sure=-1;
+    int seam=now_talk->last_tile;
+    if (!seam || n<seam+HALF_T+2) seam=now_talk->interior;
+    if (!pictures && seam>from && n>=seam+HALF_T+2) { restore_windows(seam);from=seam; }
+    else seam=0;
     if(from<n){
         prefix_only(from);
         for(int i=0;i<pictures;i++)if(picture[i].at+picture[i].n>from&&!picture[i].rows){history_n=from;known_words(from);return;}
         history_n=from;
-        if(!read_on(from,n)){prefix_only(history_n);known_words(0);return;}
+        if(!read_from(from,n,seam!=0,false)){prefix_only(history_n);known_words(0);return;}
     }
     history_n=n;prefix_only(n);if(from<n){own_from=owner;bare_n=0;memset(bare_last,0,sizeof bare_last);listings_noted(0,owner);}known_words(n);
 }
@@ -2184,6 +2240,11 @@ int ds4_session_interior(ds4_session *s, int common, int count) {
     return seam;
 }
 
+int ds4_session_reach(ds4_session *s, int common, int count) {
+    int to = ds4_session_interior(s, common, count); VISIT(s); if (!now_talk->stopped_at && common >= first_cut) return common;
+    for (int i = 0; i < MARKS; i++) if (mark[i].at <= common && mark[i].at > to) to = mark[i].at;
+    return to;
+}
 static int sync_words(ds4_session *s, const ds4_tokens *p, char *err, size_t n) {
     if (p->len >= s->ctx) return say_error(err, n, "the text has %d tokens, the context %d", p->len, s->ctx); if (p->len < 1) return say_error(err, n, "nothing to read");
     int common = ds4_session_common_prefix(s, p);
@@ -2308,7 +2369,7 @@ static uint64_t saved_bytes(int n,int live) {
     for(int o=0;o<OWNERS;o++)b+=(uint64_t)(o==3?n:n/2)*1280;
     return b+(live?4ull*WORDS:0);
 }
-uint64_t ds4_session_payload_bytes(ds4_session *s) { VISIT(s); return history_n?saved_bytes(history_n,s->live)+(s->live&&next_sure>=0?sizeof extra_rule:0):0;}
+uint64_t ds4_session_payload_bytes(ds4_session *s) { VISIT(s); return history_n&&!now_talk->stopped_at?saved_bytes(history_n,s->live)+(s->live&&next_sure>=0?sizeof extra_rule:0):0;}
 
 static bool transfer_body(FILE *f,int m,int len,int live,int row,bool load,double *leave){
 #define TRANSFER1341(ptr,n) do{size_t b_=(size_t)(n);if(b_ && (load?fread((ptr),1,b_,f):fwrite((ptr),1,b_,f))!=b_)return false;}while(0)
@@ -2328,7 +2389,7 @@ static bool transfer_body(FILE *f,int m,int len,int live,int row,bool load,doubl
     return true;
 }
 int ds4_session_save_payload(ds4_session *s,FILE *f,char *err,size_t n) { TURN(s);
-    if(!history_n)return say_error(err,n,"nothing to save");
+    if(!history_n||now_talk->stopped_at)return say_error(err,n,"nothing to save");
     const int m=mark_here(),open=pending_at==history_n;
     uint32_t h[8]={SAVED,SAVED_FORM,(uint32_t)history_n,WORDS,s->live,s->live?(uint32_t)(next_sure+1):0,(uint32_t)own_from,open?(uint32_t)(pending_start+1):0};
     double leave=open?pending_leave:0;
@@ -2554,8 +2615,8 @@ float ds4_bf_strength(void) { return frost; }
 unsigned long long ds4_e5b_rows(void) { return steered_rows; }
 
 const char *ds4_inside(void) {
-    static uint64_t was[10]; static double stood_was; static char s[900]; const uint64_t is[10] = {rounds, guessed, stood, words_redone, circles_held, circles_left, left_out, waited_for, reads, read_bytes}; uint64_t d[10]; for (int i = 0; i < 10; i++) { d[i] = is[i] - was[i]; was[i] = is[i]; } const double w = stood_ms - stood_was; stood_was = stood_ms;
-    snprintf(s, sizeof s, "%llu passes to write; %llu words guessed by the draft model, %llu of them kept (%.0f in 100); %llu words judged again with all their experts; a repetition held down at %llu words, left %llu times; experts left out as too light %llu, waited for %llu, fetched from the SSD %llu (%.2f GB), %.2f s of waiting for it", d[0], d[1], d[2], d[1] ? 100. * (double)d[2] / (double)d[1] : 0., d[3], d[4], d[5], d[6], d[7], d[8], (double)d[9] / 1e9, w / 1e3); return s;
+    static uint64_t was[10]; static double stood_was; static char s[1200]; out_wanted = true; memory_now(); const uint64_t is[10] = {rounds, guessed, stood, words_redone, circles_held, circles_left, left_out, waited_for, reads, read_bytes}; uint64_t d[10]; for (int i = 0; i < 10; i++) { d[i] = is[i] - was[i]; was[i] = is[i]; } const double w = stood_ms - stood_was; stood_was = stood_ms;
+    snprintf(s, sizeof s, "%llu passes to write; %llu words guessed by the draft model, %llu of them kept (%.0f in 100); %llu words judged again with all their experts; a repetition held down at %llu words, left %llu times; experts left out as too light %llu, waited for %llu, fetched from the SSD %llu (%.2f GB), %.2f s of waiting for it; room for %d experts, %.1f GiB of them in the swap or the compressor now; lent %llu times, %llu experts gone by it, %.1f GiB out of memory when they were fetched back (at most %.1f at once), %.0f ms to fetch them, %.0f ms until the first work behind it was done; swap %.1f GiB (%.1f when the engine began), compressor %.1f, held %.1f", d[0], d[1], d[2], d[1] ? 100. * (double)d[2] / (double)d[1] : 0., d[3], d[4], d[5], d[6], d[7], d[8], (double)d[9] / 1e9, w / 1e3, places, experts_out(), lent_n, lent_gone, lent_out, lent_most, back_ms, back_first, mem.swapped, swap_first, mem.squeezed, mem.wired); return s;
 }
 void ds4_read_quickly(bool on) { quick_rule = on; read_more = on ? 1 : 4; }
 void ds4_session_reproject(ds4_session *s) { TURN(s); pending_at = next_sure = -1; odds_n = 0; }
