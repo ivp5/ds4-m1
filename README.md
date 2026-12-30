@@ -47,7 +47,8 @@ make deepseek-setup
 
 ## New on 30 December 2026
 
-- **Long conversations:** beyond 16,384 tokens the model looks back the way it was trained to again.
+- **Your own words are read in full.** In the middle of long work it now follows an unusual instruction more often: 93 of 130 test questions, 70 before.
+- **Long conversations:** beyond 16,384 tokens the model again looks back the way it was trained to.
 - **Low memory:** it waits and keeps your conversation. Before, it could stall or quit.
 - **Closer to the full model:** 0.10 nats per token away from it, 0.14 before.
 

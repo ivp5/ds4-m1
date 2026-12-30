@@ -591,6 +591,7 @@ static float habit[LAYERS * NAMES], lately[LAYERS * NAMES], fading[256]; static 
 static uint16_t first_ones[LAYERS * NAMES]; static int first_n, first_at;
 static float dear[LAYERS * NAMES];
 static float price = .3f, waits, waited_rows;
+static float decides = 1;
  static bool wait_for_all = true; static int way_of_writing;
  static double lack_by[LAYERS][3]; static float row_lacks[ROWS]; static uint64_t left_out, waited_for, lack_rows, lack_whole; static double lacking, lack_share; static float pace = 3;
 
@@ -625,7 +626,7 @@ static void leave_out(int l, int first, int k) {
     for (int i = 0; i < 6 * k; i++) if (raw[i] >= 0) claim[raw[i]] = 0, stay_[raw[i]] = here(B_ + raw[i]) && !(place_of[B_ + raw[i]] & ON_ITS_WAY); bool light[6 * ROWS];
     for (int r = 0; r < k; r++) without_light(id + 6 * r, w + 6 * r); for (int i = 0; i < 6 * k; i++) light[i] = raw[i] >= 0 && weight_[i] > 0 && id[i] < 0;
     for (int r = 0; r < k; r++) { float all = 0; for (int i = 6 * r; i < 6 * r + 6; i++) if (id[i] >= 0) all += w[i]; if (all > 0) for (int i = 6 * r; i < 6 * r + 6; i++) if (id[i] >= 0 && !stay_[id[i]]) claim[id[i]] += row_worth[r] * row_reach[r] * w[i] / all * w[i] / all * dear[B_ + id[i]]; }
-    for (int i = 0; i < 6 * k; i++) if (id[i] >= 0 && !stay_[id[i]]) { const float part = here(B_ + id[i]) ? to_come(B_ + id[i]) : 1; if (claim[id[i]] >= price * price * part) stay_[id[i]] = true, waits += part, waited_for++; }
+    for (int i = 0; i < 6 * k; i++) if (id[i] >= 0 && !stay_[id[i]]) { const float part = here(B_ + id[i]) ? to_come(B_ + id[i]) : 1; if (claim[id[i]] >= price * price * part * decides) stay_[id[i]] = true, waits += part, waited_for++; }
     for (int r = 0; r < k; r++) if (row_inside[r] == 2 || (row_inside[r] && l >= inside_from && l < inside_to)) { const float share = row_inside[r] == 2 ? again_share : inside_share; float all = 0; for (int i = 6 * r; i < 6 * r + 6; i++) if (id[i] >= 0) all += w[i]; for (int i = 6 * r; i < 6 * r + 6; i++) if (id[i] >= 0 && !stay_[id[i]] && w[i] >= share * all) stay_[id[i]] = true, waits++, waited_for++; }
     for (int r = 0; r < k; r++) {
         float all = 0, kept = 0; int top = -1; for (int i = 6 * r; i < 6 * r + 6; i++) if (id[i] >= 0) { all += w[i]; if (stay_[id[i]]) kept += w[i]; if (top < 0 || w[i] > w[top]) top = i; }
@@ -665,8 +666,9 @@ static void orders_gone(void) {
 }
 static void post(void) { @autoreleasepool { [now endEncoding]; [run commit]; } ran[ran_n++ & 63] = run; begin(); }
 
+static place not_first;
+static const uint32_t never[LAYERS] = {[15] = 356, [16] = 4, [18] = 148, [20] = 181, [21] = 321, [22] = 122, [23] = 269, [24] = 340, [25] = 245, [26] = 171, [27] = 224, [28] = 8, [29] = 19 | 244 << 9, [30] = 51, [31] = 371, [33] = 333, [34] = 345, [35] = 283 | 317 << 9 | 365u << 18, [37] = 291};
 static void ask_experts(int l, int k, uint32_t ticket) {
-    static const uint32_t never[LAYERS] = {[15] = 356, [16] = 4, [18] = 148, [20] = 181, [21] = 321, [22] = 122, [23] = 269, [24] = 340, [25] = 245, [26] = 171, [27] = 224, [28] = 8, [29] = 19 | 244 << 9, [30] = 51, [31] = 371, [33] = 333, [34] = 345, [35] = 283 | 317 << 9 | 365u << 18, [37] = 291};
     const uint32_t f[4] = {0, never[l], ticket, (uint32_t)k}; const float scale = 1.5f;
     K(ROUTER); C(0, &scale, 4); C(1, f, 16); B(2, scores, 0); B(3, router_bias[l], 0); B(4, odds, 0); B(5, picked, 0); B(6, picked_weight, 0); B(7, words_of_rows, 0); B(8, box, 0); G((uint64_t)k, 1, 1, 384, 1, 1);
 }
@@ -698,8 +700,20 @@ static int hand;
 static bool place_free(void) { while (hand < places && holds[hand] >= 0) hand++; return hand < places; }
 static void lies_at(int32_t e, int32_t p) { const uint64_t at = slab_gpu[p / SLAB] + (uint64_t)(p % SLAB) * EXPERT; ((uint64_t *)at_(gate_table))[e] = at; ((uint64_t *)at_(up_table))[e] = at + GATE_UP; ((uint64_t *)at_(down_table))[e] = at + 2 * GATE_UP; }
 static int32_t room_for(int32_t e); static uint32_t busy_since;
+enum { LATE_MOST = 8 };
+static void bring(void); static bool hear_drive(void);
+static void line_back(int i) {
+    const int32_t e = flying[i].expert, p = flying[i].place; lines_of[flying[i].kind]--; flying[i].expert = -1; place_of[e] = -1; holds[p] = -1; if (hand > p) hand = p;
+}
+static int free_line(void) {
+    for (;;) {
+        for (int i = 0; i < FLYING; i++) if (flying[i].expert < 0) return i;
+        for (int i = 0; i < FLYING; i++) if (flying[i].kind == LATE && !flying[i].asked) { line_back(i); return i; }
+        hear_drive(); bring();
+    }
+}
 static void open_line(int32_t e, int kind) {
-    int i = 0; while (i < FLYING && flying[i].expert >= 0) i++; if (i == FLYING) die("more reads than there are lines");
+    const int i = free_line();
     const int32_t p = room_for(e); if (kept) kept->lies[p] = -1; holds[p] = e; used_at[p] = clock_of_layers - (kind != URGENT); place_of[e] = p | ON_ITS_WAY;
     flying[i].expert = e; flying[i].place = p; flying[i].kind = kind; flying[i].got = flying[i].asked = 0; flying[i].due = LAYERS; flying[i].turn = ++lines_opened; lines_of[kind]++; reads++; late_reads += kind == LATE; soon_reads += kind == SOON;
 }
@@ -711,7 +725,7 @@ static bool line_goes(int i, uint32_t most) {
     flying[i].asked = n; read_bytes += n; if (flying[i].kind == URGENT) urgent_at = clock_ms(); return true;
 }
 static void bring(void) {
-    while (lines_of[LATE] < late_lines && first_at < first_n) { const int32_t x = first_ones[first_at++]; if (!place_free()) first_at = first_n; else if (place_of[x] < 0) open_line(x, LATE); }
+    while (lines_of[LATE] < late_lines && first_at < first_n && lines_of[URGENT] + lines_of[SOON] < FLYING / 2) { const int32_t x = first_ones[first_at++]; if (!place_free()) first_at = first_n; else if (place_of[x] < 0) open_line(x, LATE); }
     if (lines_of[URGENT] && !in_tiles) {
         int busy = 0; for (int i = 0; i < FLYING; i++) busy += flying[i].expert >= 0 && flying[i].kind == URGENT && flying[i].asked;
         while (busy++ < 2) {
@@ -755,11 +769,11 @@ static void serve(void) {
     if (open_missing) stood_from = clock_ms(), stood_n++, stood_what = open_missing < 4 ? open_missing : 4, stood_beside = lines_of[LATE] + lines_of[SOON] < 3 ? lines_of[LATE] + lines_of[SOON] : 3; say_flag(2 * box_ticket + (open_missing ? 1 : 2));
 }
 static void drop_line(int j) {
-    const int32_t e = flying[j].expert, p = flying[j].place; lines_of[URGENT]--; used_at[p] = 0; if (flying[j].asked || flying[j].got) { lines_of[LATE]++; flying[j].kind = LATE; return; }
-    flying[j].expert = -1; place_of[e] = -1; holds[p] = -1; if (hand > p) hand = p;
+    used_at[flying[j].place] = 0; if (flying[j].asked || (flying[j].got && lines_of[LATE] < LATE_MOST)) { lines_of[URGENT]--; lines_of[LATE]++; flying[j].kind = LATE; return; }
+    line_back(j);
 }
 static void foresee(int l, int name) {
-    const int32_t e = l * NAMES + name; if (place_of[e] >= 0 || lines_of[URGENT] >= sight_queue) return;
+    const int32_t e = l * NAMES + name; if (place_of[e] >= 0 || lines_of[URGENT] >= sight_queue || lines_of[URGENT] + lines_of[SOON] + lines_of[LATE] >= FLYING / 2) return;
     open_line(e, URGENT); for (int j = 0; j < FLYING; j++) if (flying[j].expert == e) flying[j].due = l; used_at[place_of[e] & ~ON_ITS_WAY] = clock_of_layers + (uint32_t)(l < 6 ? l + 2 : 6); foretold[e] = true; sight_reads++;
 }
 static void first_ahead(int word) {
@@ -801,7 +815,7 @@ static bool hear_drive(void) {
         const int err = aio_error(&flying[i].io); if (err == EINPROGRESS) continue;
         const int32_t e = flying[i].expert, p = flying[i].place;
         if (err || aio_return(&flying[i].io) != flying[i].asked) die("the drive gives layer %d's expert %d not whole: %s", e / NAMES, e % NAMES, strerror(err));
-        news = true; flying[i].got += flying[i].asked; flying[i].asked = 0; if (flying[i].got < EXPERT) continue; lines_of[flying[i].kind]--;
+        news = true; flying[i].got += flying[i].asked; flying[i].asked = 0; if (flying[i].got < EXPERT) { if (flying[i].kind == LATE && lines_of[LATE] > LATE_MOST) line_back(i); continue; } lines_of[flying[i].kind]--;
         flying[i].expert = -1; place_of[e] = p; lies_at(e, p); if (kept) kept->lies[p] = e;
         if (e / NAMES == open_layer && open_missing && waits_for[e % NAMES] && (waits_for[e % NAMES] = false, !--open_missing) && !in_tiles) { const double s_ = clock_ms() - stood_from; stood_ms += s_; stood_by[stood_what][stood_beside] += s_; stood_by_n[stood_what][stood_beside]++; __atomic_thread_fence(__ATOMIC_SEQ_CST); say_flag(2 * box_ticket + 2); box_ticket++; open_layer++; unsure = true; }
     }
@@ -1409,7 +1423,7 @@ static const char *lay_memory(int longest) {
     index_query = room(t * INDEX_HEADS * INDEX * f); index_radius_of = room(t * INDEX_HEADS * f); index_key = room(t * INDEX * f); pooled = room(t * KEYVALUE * f); turn_table = room(ROWS * 64 * 512); pool_rows = room(2 * ROWS * 2048);
     planes_a = room(4 << 20); planes_b = room(1 << 20); middle = room(16 << 20); tails = room(32 << 20); tails_b = room(16 << 20); ngram_in = room(2 * t * NGRAM_COLUMNS * NGRAM_WIDE * f);
     out_odds = room((uint64_t)ROWS * WORDS * f); draft_sees = room(3 * t * STATE * f);
-    plans = room(BOOK * 2 * PLAN * 4); flag = room(64); flag_marks = room(64); box = room(4096); words_of_rows = room(t * 4); gate_table = room(LAYERS * NAMES * 8); up_table = room(LAYERS * NAMES * 8); down_table = room(LAYERS * NAMES * 8);
+    plans = room(BOOK * 2 * PLAN * 4); flag = room(64); flag_marks = room(64); box = room(4096); words_of_rows = room(t * 4); not_first = room(1028); for (int i = 1; i < 257; i++) ((uint32_t *)at_(not_first))[i] = 1; gate_table = room(LAYERS * NAMES * 8); up_table = room(LAYERS * NAMES * 8); down_table = room(LAYERS * NAMES * 8);
     steer = room(LAYERS * WIDE * f); own_ways = room(LAYERS * WIDE * f); longest_text = longest; index_scores = room(ROWS * (uint64_t)longest * f > 34 << 20 ? ROWS * (uint64_t)longest * f : 34 << 20);
     talk_lay(&first_talk, longest);
     for (int j = 0; j < 2; j++) ahead[j] = room(LOOKS * ROWS * NAMES * f); for (int l = 0; l < LAYERS; l++) { router8[l] = room(NAMES * 5280ull); for (int g = 0; g < LOOKS; g++) if (l + lead[g] < LAYERS) sight8[g][l] = room(NAMES * 5280ull); if (taught && l > 5) directions[l] = room(215808 * 4); sizes[l] = room(3 * WIDE * 4); } lean_far = room(LEANS * TILE * 64);
@@ -1973,14 +1987,14 @@ static void tile_first(int l, int at, int off, int n, bool only_kv) {
     leans(l, L_OUT, heads, block, n); if (taught && l > 5) { K(SIZED); B(0, block, 0); B(1, sizes[l], 0); E(WIDE / 4, (uint64_t)n, 1, 256); } steer_out(l, n, 1); own_way(l, n, own_attn);
     tile_spread(n, block, from, split_attn, 0, streams[1]);
 }
-static void tile_second(int l, int off, int n) {
+static void tile_second(int l, int at, int off, int n) {
     tile_mix(streams[1], ffn_mix[l], ffn_mix_scale[l], ffn_mix_base[l], split_attn, 0, 96, c_splits, (uint64_t)off * SPLIT_, ffn_norm[l], n);
-    const uint32_t f[4] = {0, 0, 0, (uint32_t)n}; const float scale = 1.5f; matrix_args(say, WIDE, NAMES, WIDE * 2, 2, (uint32_t)n, 2);
+    const uint32_t f[4] = {0, tile_sees ? 0 : never[l], 0, (uint32_t)n}, g[4] = {0, tile_sees || l + 1 >= LAYERS ? 0 : never[l + 1], 0, (uint32_t)n}; const float scale = 1.5f; matrix_args(say, WIDE, NAMES, WIDE * 2, 2, (uint32_t)n, 2);
     K(T_ROUTE); C(0, say, 112); B(1, router[l], 0); B(2, normed, 0); B(3, scores, 0); T(16384); G(12, (uint64_t)(n + 31) / 32, 1, 32, 4, 1);
-    K(ROUTER); C(0, &scale, 4); C(1, f, 16); B(2, scores, 0); B(3, tile_sees ? router_bias_vl[l] : router_bias[l], 0); B(4, odds, 0); B(5, picked, 0); B(6, picked_weight, 0); B(7, scores, 0); B(8, odds, 0); G((uint64_t)n, 1, 1, 384, 1, 1);
+    K(ROUTER); C(0, &scale, 4); C(1, f, 16); B(2, scores, 0); B(3, tile_sees ? router_bias_vl[l] : router_bias[l], 0); B(4, odds, 0); B(5, picked, 0); B(6, picked_weight, 0); B(7, not_first, at ? 4 : 0); B(8, odds, 0); G((uint64_t)n, 1, 1, 384, 1, 1);
     if (l + 1 < 20 && !wide_now) {
         matrix_args(say, WIDE, NAMES, WIDE * 2, 2, (uint32_t)n, 2); beside = true; K(T_ROUTE); C(0, say, 112); B(1, router[l + 1], 0); B(2, normed, 0); B(3, t_next_odds, 0); T(16384); G(12, (uint64_t)(n + 31) / 32, 1, 32, 4, 1);
-        K(ROUTER); C(0, &scale, 4); C(1, f, 16); B(2, t_next_odds, 0); B(3, tile_sees ? router_bias_vl[l + 1] : router_bias[l + 1], 0); B(4, t_next_odds, ROWS_T * NAMES * 4); B(5, t_next_ids, 0); B(6, t_next_weights, 0); B(7, t_next_odds, 0); B(8, t_next_odds, ROWS_T * NAMES * 4); G((uint64_t)n, 1, 1, 384, 1, 1);
+        K(ROUTER); C(0, &scale, 4); C(1, g, 16); B(2, t_next_odds, 0); B(3, tile_sees ? router_bias_vl[l + 1] : router_bias[l + 1], 0); B(4, t_next_odds, ROWS_T * NAMES * 4); B(5, t_next_ids, 0); B(6, t_next_weights, 0); B(7, not_first, at ? 4 : 0); B(8, t_next_odds, ROWS_T * NAMES * 4); G((uint64_t)n, 1, 1, 384, 1, 1);
     }
 }
 static void tile_experts(int l, int off, int n) {
@@ -2006,6 +2020,12 @@ static void tile_experts(int l, int off, int n) {
     tile_spread(n, block, streams[1], c_splits, (uint64_t)off * SPLIT_, (place){c_streams.b, c_streams.at + (uint64_t)off * STATE * 4});
 }
 static int near_rows = 32; static float near_part = .2f;
+static int said_from, said_rows = 128; static float said_part = .05f;
+static int his_words(const int *w, int end) {
+    int i = end - 1; while (i >= 0 && w[i] != USER) i--; if (i < 0) return end;
+    const char *p = "<tool_result>"; for (int j = i + 1; j < end; j++) for (uint32_t k = 0; k < word_len[w[j]]; k++) { if (word_at[w[j]][k] != *p) return i > end - said_rows ? i : end - said_rows; if (!*++p) return end; }
+    return i > end - said_rows ? i : end - said_rows;
+}
 static bool quick_rule; static float read_more = 4;
 static const float read_worth[LAYERS] = {9.72e-4f, 6.89e-4f, 7.64e-4f, 1.48e-3f, 1.46e-3f, 1.33e-3f, 1.61e-3f, 1.69e-3f, 1.18e-3f, 1.14e-3f, 1.11e-3f, 1.08e-3f, 1.17e-3f, 1e-3f, 5.8e-4f, 2.03e-4f, 5.57e-4f, 5.02e-4f, 3.95e-4f, 5.72e-4f, 5.27e-4f, 1.96e-4f, 2.53e-4f, 6.93e-5f, 6.84e-5f, 7.08e-5f, 5.16e-5f, 2.46e-5f, 1.95e-5f,
     1.72e-5f, 1.29e-5f, 1.94e-5f, 1.57e-5f, 1.26e-5f, 1.54e-5f, 1.18e-5f, 6.81e-6f, 1.27e-6f, 5.75e-7f, 0};
@@ -2018,8 +2038,8 @@ static int bids(int l, int n, const int *w, int at, int end, int32_t *id, float 
 
     memset(bid, 0, sizeof bid); for (int e = 0; e < NAMES; e++) hot[e] = place_of[l * NAMES + e] >= 0;
     for (int r = 0; r < n; r++) {
-        float all = 0; for (int j = 6 * r; j < 6 * r + 6; j++) all += v[j] * v[j]; mass[r] = all; const int word = w[at + r]; const bool near = end - (at + r) <= near_rows || word >= 128000, final = at + r + 1 == end; const float value = !near && is_blank[word] ? .25f : 1;
-        for (int j = 6 * r; j < 6 * r + 6; j++) { const float p = v[j] > 0 && all > 0 ? value * v[j] * v[j] / all : 0; if (p > 0 && (final ? l < 20 || p > .02f : l < 20 && near && p > near_part)) hot[id[j]] = 2; part[j] = near || (l < 20 && !quick_rule) ? p : l < 20 ? p - 12 * cost : p < 12 * cost ? 0 : p; if (part[j] > 0 && id[j] >= 0) bid[id[j]] += part[j]; }
+        float all = 0; for (int j = 6 * r; j < 6 * r + 6; j++) all += v[j] * v[j]; mass[r] = all; const int word = w[at + r]; const bool his = at + r >= said_from, near = his || end - (at + r) <= near_rows || word >= 128000; const float value = !near && is_blank[word] ? .25f : 1;
+        for (int j = 6 * r; j < 6 * r + 6; j++) { const float p = v[j] > 0 && all > 0 ? value * v[j] * v[j] / all : 0; if (p > 0 && ((l < 20 && near && p > near_part) || (his && p > said_part))) hot[id[j]] = 2; part[j] = near || (l < 20 && !quick_rule) ? p : l < 20 ? p - 12 * cost : p < 12 * cost ? 0 : p; if (part[j] > 0 && id[j] >= 0) bid[id[j]] += part[j]; }
     }
     for (int left = most; left > 0; left--) { int best = -1; for (int e = 0; e < NAMES; e++) if (!hot[e] && bid[e] > bar && (best < 0 || bid[e] > bid[best])) best = e; if (best < 0) break; hot[best] = 1; fresh[many++] = best; }
     return many;
@@ -2136,7 +2156,7 @@ static int read_text(const int *w, int at, int n, int end, bool resumed, bool ma
                 const int l = todo[sent].l, off = todo[sent].off, k = todo[sent].k; use_set(sent & 1); tile_sees = todo[sent].sees;
                 const double b_ = clock_ms(); if (l == 1 || l == 14) while (ng_have[ng_now][l == 14] < off + k) { tend(); ngram_next(); }
                 ms_ngrams += clock_ms() - b_; if (l >= 37) copy(c_streams, (uint64_t)off * STATE * 4, draft_sees, (uint64_t)(l - 37) * TILE * STATE * 4, STATE * (uint32_t)k);
-                tile_first(l, at + off, off, k, !todo[sent].whole); if (todo[sent].whole) tile_second(l, off, k);
+                tile_first(l, at + off, off, k, !todo[sent].whole); if (todo[sent].whole) tile_second(l, at + off, off, k);
                 if(hold && l<20 && at+off+k==hold) {
                     const uint64_t bytes=sizeof mark[MARKS-1].span[l];
                     const int start=(hold-WINDOW)&(RING-1), head=RING-start<WINDOW?RING-start:WINDOW;
@@ -2186,7 +2206,7 @@ static void wide_rows(int at, int n) {
     for (int l = 0; l < LAYERS; l++) {
         if (l == 1 || l == 14) while (ng_have[ng_now][l == 14] < n) { tend(); ngram_next(); }
         if (l >= 37) copy(c_streams, 0, draft_sees, (uint64_t)(l - 37) * TILE * STATE * 4, STATE * (uint32_t)n);
-        tile_first(l, at, 0, n, false); tile_second(l, 0, n); id<MTLCommandBuffer> names = run; post(); tile_wait(names); wide_gpu[0] += 1e3 * (names.GPUEndTime - names.GPUStartTime); if (before) wide_gpu[1] += 1e3 * (before.GPUEndTime - before.GPUStartTime), wide_gpu[2] += 1e3 * (names.GPUStartTime - before.GPUEndTime); wide_gpu[4]++; const double z_ = clock_ms();
+        tile_first(l, at, 0, n, false); tile_second(l, at, 0, n); id<MTLCommandBuffer> names = run; post(); tile_wait(names); wide_gpu[0] += 1e3 * (names.GPUEndTime - names.GPUStartTime); if (before) wide_gpu[1] += 1e3 * (before.GPUEndTime - before.GPUStartTime), wide_gpu[2] += 1e3 * (names.GPUStartTime - before.GPUEndTime); wide_gpu[4]++; const double z_ = clock_ms();
         tile_flag = flag_said + 1; asked_by(l, n, (const int32_t *)at_(picked), (const float *)at_(picked_weight), fminf(1, 8.f / (float)n)); for (int r = 0; r < n && !wait_for_all; r += ROWS) leave_out(l, r, n - r < ROWS ? n - r : ROWS);
         tile_serve(l, n); tend(); tile_experts(l, 0, n); before = run; post(); wide_gpu[3] += clock_ms() - z_;
     }
@@ -2323,7 +2343,7 @@ static bool read_from(int at, int n, bool resumed, bool may_pause) {
         odds_n=0; window_now=WINDOW; way_of_writing=what_is_written(from-1);
         for (int i=0;i<ROWS;i++) row_worth[i]=row_reach[i]=1;
         if (n-at<16) break;
-        const double started=clock_ms();
+        const double started=clock_ms(); said_from=his_words(history,n);
         at=read_text(history,at,n-at-2,n,resumed,may_pause);
         if (at<0) {
             const int tile=now_talk->last_tile ? now_talk->last_tile : now_talk->interior, kept=may_pause && !pictures && tile>=from+!again ? tile : 0;
@@ -2339,8 +2359,8 @@ static bool read_from(int at, int n, bool resumed, bool may_pause) {
         resumed=true;
     }
     if(n-from>HALF_T+2)first_cut=n-2;
-    for (int k; at < n; at += k) { k = n - at < ROWS ? n - at : ROWS; if (n - at == ROWS + 1) k = ROWS - 1; const int real = k; if (k < 2) history[at + 1] = 0, k = 2; one_pass(at, k); the_session.row = real - 1; odds_at = at; odds_n = k = real; }
-    now_talk->logical_rows += (uint64_t)(n-from);
+    decides = .03f; for (int k; at < n; at += k) { k = n - at < ROWS ? n - at : ROWS; if (n - at == ROWS + 1) k = ROWS - 1; const int real = k; if (k < 2) history[at + 1] = 0, k = 2; one_pass(at, k); waits = waited_rows = 0; the_session.row = real - 1; odds_at = at; odds_n = k = real; }
+    decides = 1; now_talk->logical_rows += (uint64_t)(n-from);
     history_n = n; now_talk->stopped_at = 0; the_session.seen = n + 1; written_through(the_session.seen); the_session.live = true; next_sure = -1; return true;
 }
 static int go_back(int n);

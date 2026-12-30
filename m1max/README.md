@@ -35,7 +35,7 @@ Whole agent sessions, 30 December 2026, GPU at 983 to 1,091 MHz:
 
 **Long texts.** Six code words hidden in 165,600 tokens came back, all six and in order.
 
-**A weak spot.** With thinking off, asked something unrelated in the middle of a long session, it followed an unusual rule in 70 of 130 questions; the full model did in 107. Saying the question twice brings it to 114.
+**A weak spot.** With thinking off, asked something unrelated in the middle of a long session, it followed an unusual rule in 93 of 130 questions; the full model did in 107. Saying the question twice helps both: 114 with an earlier version, 126 with the full model.
 
 ## Loops
 
@@ -49,7 +49,7 @@ Tested on ten recorded loops of 2 to 135 tokens: 9 of 10 were left. Repetitions 
 ## How it fits in 64 GB
 
 - There are 15,360 experts of 8.9 MB. Memory holds up to 3,584 of them (31.9 GB).
-- A missing expert is read from the SSD while the GPU computes the rest. The engine waits for it only when its share is worth the milliseconds.
+- A missing expert is read from the SSD while the GPU computes the rest. The engine waits for it only when its share is worth the milliseconds. For your own words it waits for nearly all of them.
 - What the next layers will ask for is predicted and fetched ahead.
 - A small draft model proposes up to five tokens, the large one checks them in one pass. Copied passages are checked up to 63 tokens at a time.
 - An expert's weight is a filter of twelve taps over two planes of signs, fitted to the full model on some two million tokens.

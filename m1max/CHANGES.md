@@ -4,6 +4,10 @@ To update: `git pull`, then `make deepseek-setup`. Only new or changed model fil
 
 ## 30 December 2026
 
+- **Your own words are read in full,** also in the middle of long work. It followed an unusual instruction in 93 of 130 test questions, 70 before. A message takes about a second longer to read.
+- **Reading and writing follow the same rules again:** 22 experts that belong to the first token of a conversation were open to every token that was read. The agent reads its system prompt anew at the first start, once.
+- Fixed: after many short requests in a row the engine could quit.
+- Fixed: a broken character at the end of an answer that is cut off at its limit (server).
 - **Long conversations:** beyond 16,384 tokens four layers look only where layer 20 points, as the model's configuration says. Versions since 28 December searched everything.
 - **Memory is really given back** when other programs need it. Before, 10.6 GiB could stay, and the engine stalled while it waited for room it held itself.
 - **Low memory:** it waits up to 15 minutes and keeps your conversation.

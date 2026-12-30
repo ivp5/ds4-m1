@@ -5919,6 +5919,9 @@ static int agent_worker_sync_tokens(agent_worker *w, const ds4_tokens *tokens,
  * rendered prompt text still matches the file.  The same fixed path is shared
  * by Flash and Pro; agent_kv_load_path() checks the model id, so switching
  * model families rebuilds this cache instead of restoring incompatible KV. */
+
+#define AGENT_READ_AS 1
+static char *agent_sysprompt_stored(agent_worker *w, int read_as);
 static bool agent_worker_reset_to_sysprompt(agent_worker *w, char *err, size_t err_len) {
     if (w->mixed_weights) ds4_session_invalidate(w->session);
     agent_images_free(&w->images);
@@ -5979,6 +5982,11 @@ static bool agent_worker_reset_to_sysprompt(agent_worker *w, char *err, size_t e
             } else {
                 agent_trace(w, "sysprompt kv stored file=%s tokens=%d",
                             w->sysprompt_path, w->transcript.len);
+                for (int older = 0; older < AGENT_READ_AS; older++) {
+                    char *path = agent_sysprompt_stored(w, older);
+                    unlink(path);
+                    free(path);
+                }
             }
         }
     }
@@ -9586,9 +9594,12 @@ static _Atomic bool agent_e5b_text;
 static const char *agent_e5b_note;
 static char agent_e5b_wanted[2][32];
 
-static char *agent_sysprompt_path(agent_worker *w) {
+static char *agent_sysprompt_stored(agent_worker *w, int read_as) {
     agent_buf name = {0};
+    char way[16] = "";
+    if (read_as) snprintf(way, sizeof way, "-r%d", read_as);
     agent_buf_puts(&name, "sysprompt");
+    agent_buf_puts(&name, way);
     agent_buf_puts(&name, ds4_e5b_cache_tag());
     if (batch_on) agent_buf_puts(&name, "-batch");
     if (ds4_engine_has_vision(w->engine)) agent_buf_puts(&name, "-vision");
@@ -9597,6 +9608,7 @@ static char *agent_sysprompt_path(agent_worker *w) {
     free(name.ptr);
     return path;
 }
+static char *agent_sysprompt_path(agent_worker *w) { return agent_sysprompt_stored(w, AGENT_READ_AS); }
 
 static bool agent_e5b_pending(void) {
     return agent_e5b_wanted[0][0] || agent_e5b_wanted[1][0];
