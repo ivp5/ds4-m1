@@ -613,7 +613,6 @@ static void without_light(int32_t *id, float *w) {
     float part[6], all = 0, kept = 0; int live = 0; for (int i = 0; i < 6; i++) { const bool on = id[i] >= 0 && w[i] > 0; live += on; all += part[i] = on ? w[i] * w[i] * w[i] * sqrtf(w[i]) : 0; } if (live < 2) return;
     for (int i = 0; i < 6; i++) if (part[i] > 0) { if (part[i] < light_part * all) id[i] = -1, w[i] = 0; else kept += part[i] / all; } if (kept < 1) for (int i = 0; i < 6; i++) w[i] *= fminf(1.3f, 1 / kept);
 }
-static int whole_from, whole_to;
 static float price_most = .35f;
 static float to_come(int32_t e) {
     int j = 0; while (j < FLYING && flying[j].expert != e) j++; if (j == FLYING || flying[j].kind != URGENT) return 1; float n = 0;
@@ -623,7 +622,6 @@ static float to_come(int32_t e) {
 static void leave_out(int l, int first, int k) {
     int32_t *id = (int32_t *)at_(picked) + 6 * first; float *w = (float *)at_(picked_weight) + 6 * first;
     if (!l && !first) { static float of[3] = {.3f, .3f, .3f}; static int was; if (waited_rows > 0) of[was] = fminf(fminf(price_most, fmaxf(.25f, .25f + .25f * ((float)places - 1400) / 1400)), fmaxf(.02f, of[was] * expf(.06f * (waits / ((was == 2 ? 4 * pace : was ? 1.33f * pace : pace) * .25f * waited_rows) - 1)))); was = way_of_writing; price = of[was]; waits = 0; waited_rows = 0; } if (!l) for (int r = 0; r < k; r++) waited_rows += row_reach[r], row_lacks[r] = 0;
-    if (l >= whole_from && l < whole_to) return;
     static float claim[NAMES]; static bool stay_[NAMES]; int32_t raw[6 * ROWS]; float weight_[6 * ROWS]; const int B_ = l * NAMES; memcpy(raw, id, 24 * (size_t)k); memcpy(weight_, w, 24 * (size_t)k);
     for (int i = 0; i < 6 * k; i++) if (raw[i] >= 0) claim[raw[i]] = 0, stay_[raw[i]] = here(B_ + raw[i]) && !(place_of[B_ + raw[i]] & ON_ITS_WAY); bool light[6 * ROWS];
     for (int r = 0; r < k; r++) without_light(id + 6 * r, w + 6 * r); for (int i = 0; i < 6 * k; i++) light[i] = raw[i] >= 0 && weight_[i] > 0 && id[i] < 0;
@@ -2112,7 +2110,7 @@ static bool quick_rule; static float read_more = 4;
 static const float read_worth[LAYERS] = {9.72e-4f, 6.89e-4f, 7.64e-4f, 1.48e-3f, 1.46e-3f, 1.33e-3f, 1.61e-3f, 1.69e-3f, 1.18e-3f, 1.14e-3f, 1.11e-3f, 1.08e-3f, 1.17e-3f, 1e-3f, 5.8e-4f, 2.03e-4f, 5.57e-4f, 5.02e-4f, 3.95e-4f, 5.72e-4f, 5.27e-4f, 1.96e-4f, 2.53e-4f, 6.93e-5f, 6.84e-5f, 7.08e-5f, 5.16e-5f, 2.46e-5f, 1.95e-5f,
     1.72e-5f, 1.29e-5f, 1.94e-5f, 1.57e-5f, 1.26e-5f, 1.54e-5f, 1.18e-5f, 6.81e-6f, 1.27e-6f, 5.75e-7f, 0};
 static bool read_all;
-bool ds4_whole; static int whole_to;
+bool ds4_whole; static int exact_to;
 static bool is_blank[WORDS];
 static float part[PAIRS_T], bid[NAMES], mass[ROWS_T]; static uint8_t hot[NAMES];
 static int fetched[STRETCH / 256 + 1];
@@ -2256,8 +2254,8 @@ static int read_text(const int *w, int at, int n, int end, bool resumed, bool ma
             const int l = todo[i].l, off = todo[i].off, k = todo[i].k;
             if (!off) { if (tell_shown) tell_shown(tell_shown_to, "prefill_display", at + many * i / todo_n, end); stopped = stop_asked && stop_asked(stop_from); }
             if (!todo[i].whole || stopped) continue; if (tile_begun > 0) breathe(tile_begun); tile_begun = clock_ms(); tile_wait(tile_names[i & 1]); use_set(i & 1); ms_first += 1e3 * (tile_names[i & 1].GPUEndTime - tile_names[i & 1].GPUStartTime); if (tile_done[i & 1]) ms_second += 1e3 * (tile_done[i & 1].GPUEndTime - tile_done[i & 1].GPUStartTime); tiles_read++;
-            double c_ = clock_ms(), c2; tile_flag = flag_said + 1; if (!read_all && at + off + k > whole_to) read_rule(l, k, w, at + off, end, off / ROWS_T); c2 = clock_ms(); ms_part[0] += c2 - c_; c_ = c2; tile_serve(l, k); c2 = clock_ms(); ms_part[1] += c2 - c_; c_ = c2; tend(); c2 = clock_ms(); ms_part[2] += c2 - c_; c_ = c2; tile_experts(l, off, k); tile_done[i & 1] = run; post(); c2 = clock_ms(); ms_part[3] += c2 - c_; c_ = c2;
-            if (!read_all && at + off + k > whole_to && l + 1 < 20) read_ahead(l + 1, k, w, at + off, end, off / ROWS_T); c2 = clock_ms(); ms_part[4] += c2 - c_; memory_look(i & 1);
+            double c_ = clock_ms(), c2; tile_flag = flag_said + 1; if (!read_all && at + off + k > exact_to) read_rule(l, k, w, at + off, end, off / ROWS_T); c2 = clock_ms(); ms_part[0] += c2 - c_; c_ = c2; tile_serve(l, k); c2 = clock_ms(); ms_part[1] += c2 - c_; c_ = c2; tend(); c2 = clock_ms(); ms_part[2] += c2 - c_; c_ = c2; tile_experts(l, off, k); tile_done[i & 1] = run; post(); c2 = clock_ms(); ms_part[3] += c2 - c_; c_ = c2;
+            if (!read_all && at + off + k > exact_to && l + 1 < 20) read_ahead(l + 1, k, w, at + off, end, off / ROWS_T); c2 = clock_ms(); ms_part[4] += c2 - c_; memory_look(i & 1);
         }
         id<MTLCommandBuffer> end_ = run; post(); tile_wait(end_); use_set(0); orders_gone(); if (stopped) break;
         if (hold) {
@@ -2427,7 +2425,7 @@ static bool read_from(int at, int n, bool resumed, bool may_pause) {
         odds_n=0; window_now=WINDOW; way_of_writing=what_is_written(from-1);
         for (int i=0;i<ROWS;i++) row_worth[i]=row_reach[i]=1;
         if (n-at<16) break;
-        const double started=clock_ms(); said_from=ds4_aside ? n : his_words(history,n); whole_to = 0; if (ds4_whole) while (whole_to < n && history[whole_to] != USER) whole_to++;
+        const double started=clock_ms(); said_from=ds4_aside ? n : his_words(history,n); exact_to = 0; if (ds4_whole) while (exact_to < n && history[exact_to] != USER) exact_to++;
         at=read_text(history,at,n-at-2,n,resumed,may_pause);
         if (at<0) {
             const int tile=now_talk->last_tile ? now_talk->last_tile : now_talk->interior, kept=may_pause && !pictures && tile>=from+!again ? tile : 0;
