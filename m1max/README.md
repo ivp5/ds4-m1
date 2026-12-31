@@ -104,12 +104,12 @@ We hid six code words in a text of 165,600 tokens. This version found all six co
 
 ## Loops
 
-AI models sometimes repeat a passage forever. Every repetition makes the next repetition more likely, and even the full model cannot stop by itself. Two changes in the computation solve the problem:
+AI models sometimes repeat a passage forever. Every repetition makes the next repetition more likely, and even the full model cannot stop by itself. Two changes in the computation work against endless loops:
 
 - **Repetitions do not count as evidence.** Once a passage goes round, the model no longer sees the older copies of the passage.
 - **Every round makes leaving more likely.** The more often a passage has been repeated, the more likely the model goes on with something else.
 
-The engine never cuts an answer off and never inserts text. We tested ten recorded endless loops: the model left nine. We also asked eight times for a wanted repetition, such as a long list of numbers: the model repeated the text exactly, eight times out of eight. One limit remains: the model can still say nearly the same thing in different words.
+The engine never cuts an answer off and never inserts text. We tested ten recorded endless loops. The model left seven: five answers came to an end, two went on with new text. In three loops the model kept repeating itself with small changes until the test stopped after 700 tokens. We also asked eight times for a wanted repetition, such as a long list of numbers: the model repeated the text exactly, eight times out of eight.
 
 <details>
 <summary>The exact rule</summary>

@@ -11,7 +11,7 @@
 | **Fixes bugs** | 13 of 15 new bug reports from open-source projects. The full-size model fixed 14 of 15. |
 | **Speed** | writes 40–45 tokens per second, reads about 250 tokens per second |
 | **Context** | 200,000 tokens, several hundred pages of text or code |
-| **Endless loops** | The model left 9 of 10 recorded endless loops by itself. |
+| **Endless loops** | The model left 7 of 10 recorded endless loops by itself. |
 
 ## Start
 
@@ -54,7 +54,6 @@ To fit into 64 GB, the model had to be made smaller. We compared the small versi
 - **Bug reports:** 15 real bugs from open-source projects that neither model had been tried on before. Every report described the problem in a few sentences. Tests written by the project's authors decided whether a bug was fixed.
 - **Rules in a long chat:** 20 rules at the start, then 56,000 tokens of other text, then a coding request. In ten such chats this version kept 196 of 198 rules, the full model 197 of 198.
 - **Time per bug report, on average:** this version on a Mac 4 minutes, the full model in the cloud 2 minutes.
-- **Amount of text:** the full model wrote about 1.3 times as much as this version per bug report.
 
 ## How does this version compare with other small versions?
 
@@ -74,7 +73,7 @@ To fit into 64 GB, the model had to be made smaller. We compared the small versi
 
 - **190 GB of GPU memory or more:** [FITQ2](https://huggingface.co/Morrowmake/DeepSeek-V4.1-Flash-1214-FITQ2-2.60bpw) and [SAGE REXL3 2.84](https://huggingface.co/vcruz305/DSV4.1-Flash-1214-SAGE-REXL3-2.84bpw) are closer to the full model.
 - **a PC or another Mac:** the versions of [Unsloth](https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1214-GGUF) run with llama.cpp on Windows, Linux and macOS.
-- **an M5 Mac with 64 GB:** [MacSeek](https://github.com/ideateam/MacSeek) was made for the M5 Pro and reads about twice as fast there as this version on an M1 Max. This version writes faster: about 35 tokens per second while the model thinks. MacSeek names about 26.
+- **an M5 Mac with 64 GB:** [MacSeek](https://github.com/ideateam/MacSeek) was made for the M5 Pro and reads about twice as fast there as this version on an M1 Max. This version writes faster.
 
 [How everything was measured](m1max/README.md#quality)
 
