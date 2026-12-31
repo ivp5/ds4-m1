@@ -2,6 +2,12 @@
 
 To update: `git pull`, then `make deepseek-setup`. Only new or changed model files are downloaded.
 
+## 31 December 2026
+
+- **Closer to the full model:** the agent reads its own instructions with every expert, once, at the first start after this update (a few seconds longer). In agent sessions the distance falls from 0.11 to 0.09 nats per token. `ds4-server` does the same with a client's instructions when `--kv-disk-dir` is set.
+- **Writes about 5% faster:** a token of the draft model is only sent when it is likely to stand.
+- **`--batch on`:** the engine's own questions between steps take one second, four before.
+
 ## 30 December 2026
 
 - **Speed, measured again:** whole agent sessions write 38–43 tok/s. Choosing the next token takes a tenth of the time it took, and missing experts are asked for earlier.

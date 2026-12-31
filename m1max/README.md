@@ -27,12 +27,12 @@ Whole agent sessions, 30 December 2026:
 
 **It does not ask.** When a report can mean two things, it guesses, sometimes for minutes. Say what you expect.
 
-**Distance to the full model,** on 1,836 tokens the full model wrote itself, in nats per token:
+**Distance to the full model,** on 1,836 tokens the full model wrote itself, in nats per token, with other large programs running:
 
 | | |
 | --- | --- |
-| Other large programs running | 0.10 |
-| Memory to itself | 0.08 |
+| Agent sessions | 0.09 |
+| Other texts | 0.08 |
 | Every expert waited for | 0.06 |
 
 **Long texts.** Six code words hidden in 165,600 tokens came back, all six and in order.
@@ -51,9 +51,9 @@ Tested on ten recorded loops of 2 to 135 tokens: 9 of 10 were left. Repetitions 
 ## How it fits in 64 GB
 
 - There are 15,360 experts of 8.9 MB. Memory holds up to 3,584 of them (31.9 GB).
-- A missing expert is read from the SSD while the GPU computes the rest. The engine waits for it only when its share is worth the milliseconds. For your own words it waits for nearly all of them.
+- A missing expert is read from the SSD while the GPU computes the rest. The engine waits for it only when its share is worth the milliseconds. For your own words it waits for nearly all of them. The agent's own instructions are read with every expert, once, and stored.
 - What the next layers will ask for is predicted and fetched ahead.
-- A small draft model proposes up to five tokens, the large one checks them in one pass. Copied passages are checked up to 63 tokens at a time.
+- A small draft model proposes up to five tokens. Those likely to stand are checked by the large one in one pass. Copied passages are checked up to 63 tokens at a time.
 - An expert's weight is a filter of twelve taps over two planes of signs, fitted to the full model on some two million tokens.
 - One thread and no locks.
 

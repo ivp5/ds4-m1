@@ -270,10 +270,11 @@ static void batch_label(void) {
 }
 
 static char mend_src[1 << 20], mend_whole[(1 << 20) + 4096], mend_text[260000], mend_new[4000], mend_got[BATCH_ROOM], mend_name[PATH_MAX]; static int mend_at[20000]; static uint64_t mend_dice = 2912;
+extern bool ds4_aside;
 static int mend_sync(agent_worker *w, char *err, size_t cap) {
     const uint64_t at = ds4_session_rows_read(w->session);
     const double began = now_sec();
-    int rc = ds4_session_sync(w->session, &w->transcript, err, cap);
+    ds4_aside = true; int rc = ds4_session_sync(w->session, &w->transcript, err, cap); ds4_aside = false;
     agent_trace(w, "prefill side prompt=%d suffix=%llu rc=%d %.3f ms", w->transcript.len,
         (unsigned long long)(ds4_session_rows_read(w->session)-at), rc, (now_sec()-began)*1000.);
     return rc;

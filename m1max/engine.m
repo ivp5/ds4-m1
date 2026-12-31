@@ -1797,7 +1797,7 @@ static const float *shyly(const float *z, int at, int r) {
     for (int i = 0; i <= r; i++) { const int w = history[at + i]; bool twice = shown[w]; for (int j = 0; j < i && !twice; j++) twice = history[at + j] == w; if (!twice) draw_scores[w] -= shy; } return draw_scores;
 }
 
-static float row_price = .36f, stands_from; static bool stands_coin, loose_now; static uint64_t rounds, guessed, stood; static double ms_draft, ms_draw, ms_check;
+static float row_price = .65f, stands_from; static bool stands_coin, loose_now; static uint64_t rounds, guessed, stood; static double ms_draft, ms_draw, ms_check;
 static void word_into(int w, float *to) { const __fp16 *e = embedding + (uint64_t)w * WIDE; for (int i = 0; i < WIDE; i++) to[i] = (float)e[i]; for (int s = 1; s < STREAMS; s++) memcpy(to + s * WIDE, to, WIDE * 4); }
 static void row_into(int at, float *to) { const int i = pictures ? picture_of(at) : -1; if (i < 0 || !picture[i].rows) { word_into(history[at], to); return; } const float *e = picture[i].rows + (uint64_t)(at - picture[i].at) * WIDE; for (int s = 0; s < STREAMS; s++) memcpy(to + s * WIDE, e, WIDE * 4); }
 static int known[LONGEST];
@@ -2102,6 +2102,7 @@ static void tile_experts(int l, int off, int n) {
 }
 static int near_rows = 32; static float near_part = .2f;
 static int said_from, said_rows = 128; static float said_part = .05f;
+bool ds4_aside;
 static int his_words(const int *w, int end) {
     int i = end - 1; while (i >= 0 && w[i] != USER) i--; if (i < 0) return end;
     const char *p = "<tool_result>"; for (int j = i + 1; j < end; j++) for (uint32_t k = 0; k < word_len[w[j]]; k++) { if (word_at[w[j]][k] != *p) return i > end - said_rows ? i : end - said_rows; if (!*++p) return end; }
@@ -2111,6 +2112,7 @@ static bool quick_rule; static float read_more = 4;
 static const float read_worth[LAYERS] = {9.72e-4f, 6.89e-4f, 7.64e-4f, 1.48e-3f, 1.46e-3f, 1.33e-3f, 1.61e-3f, 1.69e-3f, 1.18e-3f, 1.14e-3f, 1.11e-3f, 1.08e-3f, 1.17e-3f, 1e-3f, 5.8e-4f, 2.03e-4f, 5.57e-4f, 5.02e-4f, 3.95e-4f, 5.72e-4f, 5.27e-4f, 1.96e-4f, 2.53e-4f, 6.93e-5f, 6.84e-5f, 7.08e-5f, 5.16e-5f, 2.46e-5f, 1.95e-5f,
     1.72e-5f, 1.29e-5f, 1.94e-5f, 1.57e-5f, 1.26e-5f, 1.54e-5f, 1.18e-5f, 6.81e-6f, 1.27e-6f, 5.75e-7f, 0};
 static bool read_all;
+bool ds4_whole; static int whole_to;
 static bool is_blank[WORDS];
 static float part[PAIRS_T], bid[NAMES], mass[ROWS_T]; static uint8_t hot[NAMES];
 static int fetched[STRETCH / 256 + 1];
@@ -2254,8 +2256,8 @@ static int read_text(const int *w, int at, int n, int end, bool resumed, bool ma
             const int l = todo[i].l, off = todo[i].off, k = todo[i].k;
             if (!off) { if (tell_shown) tell_shown(tell_shown_to, "prefill_display", at + many * i / todo_n, end); stopped = stop_asked && stop_asked(stop_from); }
             if (!todo[i].whole || stopped) continue; if (tile_begun > 0) breathe(tile_begun); tile_begun = clock_ms(); tile_wait(tile_names[i & 1]); use_set(i & 1); ms_first += 1e3 * (tile_names[i & 1].GPUEndTime - tile_names[i & 1].GPUStartTime); if (tile_done[i & 1]) ms_second += 1e3 * (tile_done[i & 1].GPUEndTime - tile_done[i & 1].GPUStartTime); tiles_read++;
-            double c_ = clock_ms(), c2; tile_flag = flag_said + 1; if (!read_all) read_rule(l, k, w, at + off, end, off / ROWS_T); c2 = clock_ms(); ms_part[0] += c2 - c_; c_ = c2; tile_serve(l, k); c2 = clock_ms(); ms_part[1] += c2 - c_; c_ = c2; tend(); c2 = clock_ms(); ms_part[2] += c2 - c_; c_ = c2; tile_experts(l, off, k); tile_done[i & 1] = run; post(); c2 = clock_ms(); ms_part[3] += c2 - c_; c_ = c2;
-            if (!read_all && l + 1 < 20) read_ahead(l + 1, k, w, at + off, end, off / ROWS_T); c2 = clock_ms(); ms_part[4] += c2 - c_; memory_look(i & 1);
+            double c_ = clock_ms(), c2; tile_flag = flag_said + 1; if (!read_all && at + off + k > whole_to) read_rule(l, k, w, at + off, end, off / ROWS_T); c2 = clock_ms(); ms_part[0] += c2 - c_; c_ = c2; tile_serve(l, k); c2 = clock_ms(); ms_part[1] += c2 - c_; c_ = c2; tend(); c2 = clock_ms(); ms_part[2] += c2 - c_; c_ = c2; tile_experts(l, off, k); tile_done[i & 1] = run; post(); c2 = clock_ms(); ms_part[3] += c2 - c_; c_ = c2;
+            if (!read_all && at + off + k > whole_to && l + 1 < 20) read_ahead(l + 1, k, w, at + off, end, off / ROWS_T); c2 = clock_ms(); ms_part[4] += c2 - c_; memory_look(i & 1);
         }
         id<MTLCommandBuffer> end_ = run; post(); tile_wait(end_); use_set(0); orders_gone(); if (stopped) break;
         if (hold) {
@@ -2425,7 +2427,7 @@ static bool read_from(int at, int n, bool resumed, bool may_pause) {
         odds_n=0; window_now=WINDOW; way_of_writing=what_is_written(from-1);
         for (int i=0;i<ROWS;i++) row_worth[i]=row_reach[i]=1;
         if (n-at<16) break;
-        const double started=clock_ms(); said_from=his_words(history,n);
+        const double started=clock_ms(); said_from=ds4_aside ? n : his_words(history,n); whole_to = 0; if (ds4_whole) while (whole_to < n && history[whole_to] != USER) whole_to++;
         at=read_text(history,at,n-at-2,n,resumed,may_pause);
         if (at<0) {
             const int tile=now_talk->last_tile ? now_talk->last_tile : now_talk->interior, kept=may_pause && !pictures && tile>=from+!again ? tile : 0;

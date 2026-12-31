@@ -13378,7 +13378,11 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
     {
         ds4_tokens prefix = {0};
         tokens_copy_prefix(&prefix, prompt_for_sync, cold_store_len);
-        if (server_session_sync(s, slot, &prefix, err, sizeof(err)) != 0) {
+        extern bool ds4_whole;
+        ds4_whole = true;
+        const int unread = server_session_sync(s, slot, &prefix, err, sizeof(err));
+        ds4_whole = false;
+        if (unread != 0) {
             ds4_tokens_free(&prefix);
             ds4_tokens_free(&effective_prompt);
             ds4_session_set_progress(slot->session, NULL, NULL);

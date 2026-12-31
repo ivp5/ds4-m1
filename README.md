@@ -45,12 +45,12 @@ git pull
 make deepseek-setup
 ```
 
-## New on 30 December 2026
+## New on 31 December 2026
 
-- **Your own words are read in full.** In the middle of long work it now follows an unusual instruction more often: 93 of 130 test questions, 70 before.
-- **Long conversations:** beyond 16,384 tokens the model again looks back the way it was trained to.
-- **Low memory:** it waits and keeps your conversation. Before, it could stall or quit.
-- **Closer to the full model:** 0.10 nats per token away from it, 0.14 before.
+- **Closer to the full model:** the agent now reads its own instructions in full, once. In agent sessions it is 0.09 nats per token away from the full model, 0.11 before. The first start after this update takes a few seconds longer.
+- **Writes about 5% faster.**
+
+On 30 December: your own words are read in full, long conversations are read the way the model was trained to, and with little memory it waits and keeps your conversation.
 
 [All changes](m1max/CHANGES.md)
 

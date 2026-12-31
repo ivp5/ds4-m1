@@ -5920,7 +5920,8 @@ static int agent_worker_sync_tokens(agent_worker *w, const ds4_tokens *tokens,
  * by Flash and Pro; agent_kv_load_path() checks the model id, so switching
  * model families rebuilds this cache instead of restoring incompatible KV. */
 
-#define AGENT_READ_AS 2
+#define AGENT_READ_AS 3
+extern bool ds4_whole;
 static char *agent_sysprompt_stored(agent_worker *w, int read_as);
 static bool agent_worker_reset_to_sysprompt(agent_worker *w, char *err, size_t err_len) {
     if (w->mixed_weights) ds4_session_invalidate(w->session);
@@ -5954,7 +5955,10 @@ static bool agent_worker_reset_to_sysprompt(agent_worker *w, char *err, size_t e
             agent_publish_system_status(w, "Updating system prompt cache...");
         ds4_tokens_free(&w->transcript);
         ds4_tokens_copy(&w->transcript, &sys);
-        if (agent_worker_sync_tokens(w, &w->transcript, &w->images, true, err, err_len) != 0) {
+        ds4_whole = true;
+        const int unread = agent_worker_sync_tokens(w, &w->transcript, &w->images, true, err, err_len);
+        ds4_whole = false;
+        if (unread != 0) {
             free(text);
             ds4_tokens_free(&sys);
             return false;
