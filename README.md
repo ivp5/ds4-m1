@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="m1max/pictures/top.webp" width="100%" alt="A whale of glass swims out of a MacBook. DeepSeek V4.1 Flash 1214: 263 GB on disk, 64 GB of RAM. Writes 40 to 45 tokens a second, reads 250 tokens a second, fixed 29 of 31 bugs (the full model: 29), 200,000 tokens of context.">
+  <img src="m1max/pictures/top.webp" width="100%" alt="A whale of glass swims out of a MacBook. DeepSeek V4.1 Flash 1214: 263 GB on disk, 64 GB of RAM. Writes 40 to 45 tokens a second, reads 250 tokens a second, fixed 13 of 15 bugs (the full model: 14), 200,000 tokens of context.">
 </p>
 
 # ds4-m1
@@ -8,7 +8,7 @@
 
 | | |
 | --- | --- |
-| **Fixes bugs** | 29 of 31 bug reports from open-source projects. The full-size model fixed 29 of 31. |
+| **Fixes bugs** | 13 of 15 new bug reports from open-source projects. The full-size model fixed 14 of 15. |
 | **Speed** | writes 40–45 tokens per second, reads about 250 tokens per second |
 | **Context** | 200,000 tokens, several hundred pages of text or code |
 | **Endless loops** | The model left 9 of 10 recorded endless loops by itself. |
@@ -48,12 +48,12 @@ Say what you want in plain words, for example: *"The export button does nothing 
 To fit into 64 GB, the model had to be made smaller. We compared the small version on a Mac with the full-size model in the cloud ([OpenCode Go](https://opencode.ai/go)):
 
 <p align="center">
-  <img src="m1max/pictures/evals.webp" width="100%" alt="Bug reports fixed: this version 29 of 31, full model 29 of 31. Unusual instructions followed: this version 112 of 118, full model 122 of 130.">
+  <img src="m1max/pictures/evals.webp" width="100%" alt="New bug reports fixed: this version 13 of 15, full model 14 of 15. Unusual instructions followed: this version 112 of 118, full model 122 of 130.">
 </p>
 
-- **Bug fixing: equal.** A bug report was one sentence about a real bug. Tests written by the project's authors decided whether the bug was fixed.
-- **New bug reports:** 15 of the 31 reports had never been used before. This version fixed 13 of the 15, the full model 14.
-- **Less text:** to fix a bug, the full model wrote about 1.5 times as much as this version.
+- **Bug reports:** 15 real bugs from open-source projects that neither model had been tried on before. Every report described the problem in a few sentences. Tests written by the project's authors decided whether a bug was fixed.
+- **Time:** this version took 4 minutes on average per bug report.
+- **Amount of text:** the full model wrote about 1.3 times as much as this version per bug report.
 
 ## Good to know
 
@@ -62,7 +62,8 @@ To fit into 64 GB, the model had to be made smaller. We compared the small versi
 - Run the agent or the server, not both at once.
 - Check the model's work, as with any AI.
 
-## Options
+<details>
+<summary><b>Options</b></summary>
 
 | Option | Default | What the option does |
 | --- | --- | --- |
@@ -78,6 +79,7 @@ To fit into 64 GB, the model had to be made smaller. We compared the small versi
 | `--inside` | off | writes a log of the engine to `~/.ds4/inside.log` |
 
 `/help` lists all commands of the agent. Ctrl+C stops the model.
+</details>
 
 ## New
 

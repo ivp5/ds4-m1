@@ -24,16 +24,15 @@ Measured in whole coding sessions on an M1 Max with 64 GB, December 2026:
 
 ### Bug fixing
 
-Two models got 31 reports about real bugs in open-source projects. Every report was one sentence that says what goes wrong, for example: *"dulwich: asking a pack for its bitmap blows up when the pack simply has none."* Both models worked in the ds4 coding agent, with equal settings and one attempt per report. A bug counts as fixed when the tests written by the project's authors pass. Neither model saw those tests.
+Two models got 15 reports about real bugs in open-source projects. Neither model had been tried on these reports before. Every report described the problem in a few sentences, for example: *"When a Markdown file was saved as UTF-8 with a byte order mark, the command line tool shows its first heading as a paragraph with an invisible character in front. […] The tool should drop one such mark at the very beginning."* Both models worked in the ds4 coding agent with the default settings and had one attempt per report. A bug counts as fixed when the tests written by the project's authors pass. Neither model saw those tests.
 
-| Reports | This version on a 64 GB Mac | Full model through OpenCode Go |
+| | This version on a 64 GB Mac | Full model through OpenCode Go |
 | --- | --- | --- |
-| 16 reports that we also used during development | 16 fixed | 15 fixed |
-| 15 reports that had never been used before | 13 fixed | 14 fixed |
-| all 31 reports | **29 fixed** | **29 fixed** |
+| Bugs fixed | **13 of 15** | **14 of 15** |
 
-- **Time:** this version took 4 minutes on average for each of the 15 new reports. The limit was 10 minutes per report.
-- **Amount of text:** the full model wrote 1.5 times as much as this version to work on a report.
+- **Time:** this version took 4 minutes on average per report. The limit was 10 minutes.
+- **Amount of text:** the full model wrote about 1.3 times as much as this version per report.
+- **How sure is the result?** 15 reports show large differences only. A repeated test could easily end with one or two bugs more or fewer for either model.
 
 ### Unusual instructions
 

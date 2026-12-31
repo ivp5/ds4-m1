@@ -4,22 +4,17 @@ To update: `git pull`, then `make deepseek-setup`. Only new or changed model fil
 
 ## 31 December 2026
 
-- **The agent starts at reasoning effort 50, no longer 75.** Bugs are fixed as often, in about 30% less time. `/think 75` or `--think-level 75` brings the old level back. The first start after this update takes 15 seconds longer, once.
-- **The agent tells the model which directory it is in.** Before, it sometimes explained a bug and did not fix it.
-- **When the context is full,** the last quarter of the conversation is kept word for word, no longer the last tenth.
-- **An idle `ds4-server` gives its memory back** when other programs need it. Before, only the agent did. Found by Simon Bunge (#4).
-- **Long sessions:** when the context is full, the agent sums up the conversation at its normal writing speed. Before, it wrote that summary one token at a time: 44 seconds for 737 tokens.
-- **When the context is full, the pause is much shorter,** and the model still knows what it was doing. The part of the conversation the agent keeps is taken along, no longer read again: at 200,000 tokens that saves over a minute each time. A large file that arrives at that moment is read once, not twice.
-- Fixed: `/local` after a start with `--api` opens the model.
-- **About 2% faster writing:** three steps of the GPU's work were made shorter. The answers stay the same, bit for bit.
-- Speed measured again with free memory in use: whole agent sessions write 40–45 tok/s.
-- **Uses free memory while it runs:** when other programs give memory back, the engine loads more experts, as many as fit. Before, it kept the number it had started with, and never more than 3,584. From 2,048 to 4,400 experts: 5–8% faster writing, 15% faster reading, 0.07 nats per token from the full model instead of 0.08.
-- `ds4-server`: `reasoning_effort` also takes a number from 1 to 100. `low` (50) and `medium` (75) had no effect before.
-- **Closer to the full model:** the first 1,024 tokens of every conversation are read with every expert, which takes up to three seconds, once. The distance falls from 0.10 to 0.08 nats per token.
-- The agent reads its own instructions that way too, at the first start after this update. `ds4-server` does it with a client's instructions when `--kv-disk-dir` is set.
-- **Writes about 5% faster:** a token of the draft model is only sent when it is likely to stand.
-- **`--batch on`:** the engine's own questions between steps take one second, four before.
-- Fixed: `ds4-server` with `--kv-disk-dir` answered a very short first request at a quarter of the speed. Only the version before this one had it.
+- **Faster by default.** The agent now starts with thinking level 50 instead of 75. Bugs are fixed as often as with level 75, in about 30% less time. `/think 75` or `--think-level 75` brings level 75 back. The first start after this update takes 15 seconds longer, once.
+- **The model knows its folder.** The agent tells the model in which folder it works. Before this change, the model sometimes explained a bug without fixing the bug.
+- **Full context.** The agent keeps the last quarter of a conversation word for word. Before this change, the agent kept the last tenth. At 200,000 tokens the pause is over a minute shorter.
+- **Free memory is used at once.** When other programs give memory back, the engine loads more parts of the model. Writing gets 5–8% faster and reading 15% faster.
+- **An idle server gives memory back** when other programs need memory. Found by Simon Bunge (#4).
+- **Closer to the full model.** The engine reads the first 1,024 tokens of every conversation with all parts of the model. A new conversation starts up to three seconds later.
+- **Writing is about 7% faster.** Three GPU steps are shorter, and the small helper model proposes a token only when the token is likely to be right.
+- **`ds4-server`:** `reasoning_effort` accepts numbers from 1 to 100. Before this change, `low` (50) and `medium` (75) had no effect.
+- **`--batch on`:** the questions that the engine asks itself between two steps take one second instead of four.
+- **Fixed:** `/local` after a start with `--api` opens the model.
+- **Fixed:** `ds4-server` with `--kv-disk-dir` answered a very short first request at a quarter of the normal speed.
 
 ## 30 December 2026
 
