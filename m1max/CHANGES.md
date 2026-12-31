@@ -4,6 +4,10 @@ To update: `git pull`, then `make deepseek-setup`. Only new or changed model fil
 
 ## 31 December 2026
 
+- **The agent starts at reasoning effort 50, no longer 75.** Bugs are fixed as often, in about 30% less time. `/think 75` or `--think-level 75` brings the old level back. The first start after this update takes 15 seconds longer, once.
+- **The agent tells the model which directory it is in.** Before, it sometimes explained a bug and did not fix it.
+- **When the context is full,** the last quarter of the conversation is kept word for word, no longer the last tenth.
+- **An idle `ds4-server` gives its memory back** when other programs need it. Before, only the agent did. Found by Simon Bunge (#4).
 - **Long sessions:** when the context is full, the agent sums up the conversation at its normal writing speed. Before, it wrote that summary one token at a time: 44 seconds for 737 tokens.
 - **When the context is full, the pause is much shorter,** and the model still knows what it was doing. The part of the conversation the agent keeps is taken along, no longer read again: at 200,000 tokens that saves over a minute each time. A large file that arrives at that moment is read once, not twice.
 - Fixed: `/local` after a start with `--api` opens the model.

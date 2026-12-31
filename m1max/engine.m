@@ -729,7 +729,9 @@ static int free_line(void) {
         hear_drive(); bring();
     }
 }
+static bool lent; static void take_back(void);
 static void open_line(int32_t e, int kind) {
+    if (lent) take_back();
     const int i = free_line();
     const int32_t p = room_for(e); if (kept) kept->lies[p] = -1; holds[p] = e; used_at[p] = clock_of_layers - (kind != URGENT); place_of[e] = p | ON_ITS_WAY;
     flying[i].expert = e; flying[i].place = p; flying[i].kind = kind; flying[i].got = flying[i].asked = 0; flying[i].due = LAYERS; flying[i].turn = ++lines_opened; lines_of[kind]++; reads++; late_reads += kind == LATE; soon_reads += kind == SOON;
@@ -853,7 +855,7 @@ static void look_ahead(int l, int k) {
     bring();
 }
 static double heard_at, usual[LAYERS + 1][ROWS + 1]; static int run_of; static bool awake, slept, unsure; static uint64_t overslept, naps;
-int ds4_idle_fd = -1; void (*ds4_idle_soon)(void); bool (*ds4_spare)(void), ds4_keys;
+int ds4_idle_fd = -1; void (*ds4_idle_soon)(void); int (*ds4_spare)(void); bool ds4_keys;
 static const struct aiocb *in_progress[FLYING];
 static const struct timespec service_again = {0, 4000000};
 static void rest(void) {
@@ -887,10 +889,11 @@ static bool hear_drive(void) {
     return news;
 }
 
-static double worked_at; static void lend(void), take_back(void);
-static bool spare(void) {
+static double worked_at; static void lend(void);
+static int spare(void) {
     const double t = clock_ms(); if (ds4_keys && t - worked_at > 1000) worked_at = t, take_back(), post(); ds4_keys = false;
-    if (first_at >= first_n && !(lines_of[LATE] + lines_of[SOON] + lines_of[URGENT])) { if (t - worked_at > 2000) lend(); return false; } late_piece = EXPERT; late_lines = 4; hear_drive(); bring(); late_piece = PIECE_LATE; late_lines = 3; return lines_of[LATE] > 0;
+    if (first_at < first_n || lines_of[LATE] + lines_of[SOON] + lines_of[URGENT]) { late_piece = EXPERT; late_lines = 4; hear_drive(); bring(); late_piece = PIECE_LATE; late_lines = 3; return 1; }
+    if (lent || kept) return -1; if (t - worked_at < 2000) return (int)(2001 - (t - worked_at)); lend(); return -1;
 }
 static bool hear(void) {
     bool news = hear_drive();
@@ -958,7 +961,7 @@ static bool slab_made(int k) {
 static void empties(int k) {
     for (int p = k * SLAB; p < (k + 1) * SLAB; p++) { const int32_t e = holds[p]; if (e >= 0 && place_of[e] == p) place_of[e] = -1, ((uint64_t *)at_(gate_table))[e] = ((uint64_t *)at_(up_table))[e] = ((uint64_t *)at_(down_table))[e] = 0; holds[p] = -1; }
 }
-static bool lent; static uint64_t lent_n, lent_gone;
+static uint64_t lent_n, lent_gone;
 static double lent_out, lent_swap, lent_most, back_ms, back_at, back_first; static bool out_wanted;
 static double experts_out(void) {
     static char here[(size_t)SLAB * EXPERT / 16384]; long n = 0; for (int k = 0; k < places / SLAB; k++) if (!mincore(slab_at[k], (size_t)SLAB * EXPERT, here)) for (size_t i = 0; i < sizeof here; i++) n += !(here[i] & MINCORE_INCORE);

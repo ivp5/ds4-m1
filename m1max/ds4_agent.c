@@ -769,7 +769,7 @@ static agent_config parse_options(int argc, char **argv) {
             .sampling.temperature = DS4_DEFAULT_TEMPERATURE,
             .sampling.top_p = DS4_DEFAULT_TOP_P,
             .sampling.min_p = DS4_DEFAULT_MIN_P,
-            .think_mode = DS4_THINK_HIGH,
+            .think_mode = DS4_THINK_LOW,
         },
     };
 
@@ -1763,13 +1763,15 @@ static void agent_format_datetime_context(char *msg, size_t size, time_t now) {
     snprintf(msg, size,
              "Current local date and time at session start: %s. "
              "Use this only when date or time matters.", when);
+    char here[PATH_MAX]; const size_t n = strlen(msg);
+    if (getcwd(here, sizeof(here))) snprintf(msg + n, size - n, " The current directory is %s.", here);
 }
 
 /* Mistral expects all initial system messages before AVAILABLE_TOOLS,
  * then MODEL_SETTINGS immediately before the conversation. The clock
  * therefore ends the reusable prefix just before the tool definitions. */
 static void agent_append_session_context(agent_worker *w, ds4_tokens *tokens, bool trace) {
-    char msg[256];
+    char msg[PATH_MAX + 256];
     time_t start = w->session_created_at ? (time_t)w->session_created_at : time(NULL);
     agent_format_datetime_context(msg, sizeof(msg), start);
     ds4_chat_append_message(w->engine, tokens, "system", msg);
@@ -7255,7 +7257,7 @@ static bool agent_parse_bool_default(const char *s, bool def) {
 #define AGENT_EDIT_UPTO_MIN_PREFIX_LINES 2
 #define AGENT_COMPACT_SOFT_PERCENT 85
 #define AGENT_COMPACT_MIN_FREE_TOKENS 8192
-#define AGENT_COMPACT_TAIL_DIVISOR 10
+#define AGENT_COMPACT_TAIL_DIVISOR 4
 #define AGENT_COMPACT_TAIL_CAP_TOKENS 50000
 #define AGENT_COMPACT_SUMMARY_MAX_TOKENS 4096
 #define AGENT_COMPACT_THINK_MAX_TOKENS 4096
@@ -10009,8 +10011,7 @@ static char *agent_bash_observation(agent_bash_job *job, bool mark_observed, boo
                      job->path[0] ? job->path : "<unavailable>",
                      job->bytes, display_lines);
             agent_buf_puts(&out, line);
-            snprintf(line, sizeof(line), "<head -%d %s>\n",
-                     AGENT_BASH_HEAD_LINES, job->path);
+            snprintf(line, sizeof(line), "<head -%d>\n", AGENT_BASH_HEAD_LINES);
             agent_buf_puts(&out, line);
             agent_buf_puts(&out, head);
             if (head[0] && head[strlen(head) - 1] != '\n') agent_buf_puts(&out, "\n");
@@ -10026,7 +10027,7 @@ static char *agent_bash_observation(agent_bash_job *job, bool mark_observed, boo
                  job->path[0] ? job->path : "<unavailable>",
                  job->bytes, display_lines);
         agent_buf_puts(&out, line);
-        snprintf(line, sizeof(line), "<tail -%d %s>\n", tail_lines, job->path);
+        snprintf(line, sizeof(line), "<tail -%d>\n", tail_lines);
         agent_buf_puts(&out, line);
         agent_buf_puts(&out, tail);
         if (tail[0] && tail[strlen(tail) - 1] != '\n') agent_buf_puts(&out, "\n");
@@ -10492,7 +10493,12 @@ static agent_tool_observation agent_execute_tool_observation(
         char *res = agent_execute_tool_call(w, &calls->v[i]);
         agent_loop_add_result(round, calls->v[i].name, res);
         chatlog_tool(&w->chatlog, &calls->v[i], res);
-        agent_tool_observation_puts(&obs, res);
+
+        double sec = 0;
+        int head = 0;
+        if (calls->v[i].name && !strcmp(calls->v[i].name, "bash"))
+            sscanf(res, "bash job=%*d pid=%*d status=done elapsed_sec=%lf timed_out=0%n", &sec, &head);
+        agent_tool_observation_puts(&obs, head && res[head] == '\n' && sec < 10 ? res + head + 1 : res);
         if (res[0] && res[strlen(res) - 1] != '\n')
             agent_tool_observation_puts(&obs, "\n");
         free(res);
@@ -15023,7 +15029,7 @@ int main(int argc, char **argv) {
 #endif
     agent_trash_init(cfg.trash);
     if (batch_on && !batch_start(cfg.trash)) return 1;
-    if (batch_on && !cfg.api_effort && cfg.gen.think_mode == DS4_THINK_HIGH) ds4_think_mode_parse_level("25", &cfg.gen.think_mode);
+    if (batch_on && !cfg.api_effort && cfg.gen.think_mode == DS4_THINK_LOW) ds4_think_mode_parse_level("25", &cfg.gen.think_mode);
     if (cfg.chdir_path) {
         struct stat st;
         if (stat(cfg.chdir_path, &st) != 0) {

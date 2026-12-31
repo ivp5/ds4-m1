@@ -425,7 +425,8 @@ Thinking is enabled by default. Use `--nothink` or `/nothink` for direct
 answers, and `--think` or `/think` to enable it again.
 For V4.1, `ds4` and `ds4-agent` also accept
 `--think-level 25` or `/think 25`: 1 to 100 sets the reasoning effort, and
-0 disables thinking. `--think` selects 75, `--think-max` selects 100.
+0 disables thinking. `ds4-agent` starts at 50. `--think` selects 75,
+`--think-max` selects 100.
 Changing the level in a conversation rebuilds its cached prefix.
 DeepSeek defaults to temperature 1, top-p 1 and min-p 0.05. Mistral 5
 uses the same settings except for min-p, which defaults to 0.005.

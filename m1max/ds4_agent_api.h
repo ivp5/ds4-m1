@@ -131,7 +131,7 @@ static void api_system(agent_worker *w) {
     agent_api *a = w->api;
     free(a->system);
     char *rules = agent_build_tools_prompt(NULL, w->cfg->edit_upto);
-    char when[256];
+    char when[PATH_MAX + 256];
     agent_format_datetime_context(when, sizeof(when), time(NULL));
     agent_buf b = {0};
     agent_buf_puts(&b, rules);
