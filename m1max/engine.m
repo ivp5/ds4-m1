@@ -170,7 +170,8 @@ static place gate_table, up_table, down_table;
 static place plans, flag, flag_marks, box, words_of_rows;
 static uint64_t reads, read_bytes, asked, asked_here;
 
-enum { TILE = 256, RING = 256, LONGEST = 1 << 20 };
+enum { TILE = 256, RING = 256, LONGEST = 1 << 20, CTX_FLOOR = 32768, CTX_PAD = DS4_VERIFY_CAP };
+static int native_context = LONGEST;
 static place streams[2], next_x, normed, half, mixes, split_attn, split_ffn, split_first, scratch_a, scratch_b, scratch_c, half_low, draft_sees, tails_b,
     query, query_low, kv, heads, partial, low, block, scores, odds, picked, picked_weight, chosen, index_query, index_radius_of, index_scores, index_key, pooled, pool_rows, turn_table,
     planes_a, planes_b, middle, tails, ngram_in, out_odds,
@@ -492,6 +493,10 @@ static const char *header(int which) {
         #define IS(t) (s && n == sizeof(t) - 1 && !memcmp(s, t, n))
         if (IS("tokenizer.ggml.tokens")) words_at = value + 12;
         else if (IS("tokenizer.ggml.merges")) merges_at = value + 12;
+        else if (which == CORE && type == 4 && IS("deepseek41.max_position_embeddings")) {
+            const uint32_t limit = (uint32_t)head_n(4);
+            if (limit) native_context = limit < LONGEST ? (int)limit : LONGEST;
+        }
         else if (IS("deepseek41.engram.token_map")) for (head_at += 12, n = 0; n < WORDS; n++) ngram_word[n] = (uint32_t)head_n(4);
         else if (IS("deepseek41.engram.compressed_vocab_size")) ngram_words = (uint32_t)head_n(4);
         else if (IS("deepseek41.engram.pad_id")) ngram_blank = (uint32_t)head_n(4);
@@ -929,10 +934,6 @@ static void one_engine(void) {
 static int cache_limit(int requested) { return (requested < PLACES ? requested : PLACES) / SLAB * SLAB; }
 static double memory_left(void) {
     return mem.all - mem.wired - mem.squeezed - fmax(0, mem.anonymous - mem.reusable) - KEEP_FREE;
-}
-static int places_that_fit(double own) {
-    memory_now(); swap_first = mem.swapped; const double left = memory_left() - own;
-    return left > 0 ? (int)(left * GIB / EXPERT) / SLAB * SLAB : 0;
 }
 
 static const char *kept_name(int i) { static char n[32]; snprintf(n, sizeof n, "/ds4-e2-%d-%d", (int)getuid(), i); return n; }
@@ -1497,10 +1498,17 @@ static void stood_so(int n, float most, float right) {
 static const float first_count[2][5][10] = {{{0.607f, 0.63f, 0.761f, 0.855f, 0.895f, 0.972f, 0.987f, 0.995f, 0.997f, 0.999f}, {0.478f, 0.511f, 0.742f, 0.849f, 0.914f, 0.963f, 0.996f, 0.996f, 0.998f, 0.999f}, {0.474f, 0.559f, 0.678f, 0.79f, 0.928f, 0.958f, 0.993f, 0.998f, 0.999f, 0.999f}, {0.458f, 0.531f, 0.665f, 0.784f, 0.895f, 0.962f, 0.998f, 0.998f, 0.998f, 0.999f}, {0.403f, 0.444f, 0.636f, 0.799f, 0.928f, 0.962f, 0.992f, 0.997f, 0.998f, 0.999f}}, {{0.474f, 0.639f, 0.748f, 0.832f, 0.945f, 0.975f, 0.999f, 0.999f, 0.999f, 0.999f}, {0.322f, 0.475f, 0.663f, 0.776f, 0.902f, 0.977f, 0.982f, 0.999f, 0.999f, 0.999f}, {0.237f, 0.43f, 0.616f, 0.749f, 0.9f, 0.971f, 0.983f, 0.996f, 0.999f, 0.999f}, {0.218f, 0.397f, 0.561f, 0.752f, 0.891f, 0.971f, 0.973f, 0.999f, 0.999f, 0.999f}, {0.311f, 0.315f, 0.552f, 0.751f, 0.861f, 0.98f, 0.992f, 0.999f, 0.999f, 0.999f}}};
 
 static void tiles_lay(void); static bool is_blank[WORDS], ends_line[WORDS]; static place ngram_raw[NGRAMS];
+// One KV allocation per session, including alignment slack for the individual buffers.
+static uint64_t talk_bytes(int longest) {
+    const uint64_t far = (uint64_t)longest + 8, near = (uint64_t)longest / 2 + 8;
+    return (LAYERS + 3) * RING * 2048ull + 2ull * OWNERS * (RING + 8) * 2048
+         + (3 * near + far) * 1280 + far * 8 + WORDS * 4 + (1 << 16);
+}
+
 static id<MTLBuffer> talk_room[TALKS];
 static bool talk_lay(talk *k, int longest) {
     talk *const was = now_talk; id<MTLBuffer> b = nil; uint64_t at = 0; const uint64_t far = (uint64_t)longest + 8, near = (uint64_t)longest / 2 + 8;
-    if (k != &first_talk) @autoreleasepool { int i = 0; while (talk_of[i] != k) i++; b = talk_room[i] = [gpu newBufferWithLength:(LAYERS + 3) * RING * 2048ull + 2ull * OWNERS * (RING + 8) * 2048 + (3 * near + far) * 1280 + far * 8 + WORDS * 4 + (1 << 16) options:MTLResourceStorageModeShared]; if (!b) return false; id<MTLResidencySet> set = stay; [set addAllocation:b]; [set commit]; [set requestResidency]; }
+    if (k != &first_talk) @autoreleasepool { int i = 0; while (talk_of[i] != k) i++; b = talk_room[i] = [gpu newBufferWithLength:talk_bytes(longest) options:MTLResourceStorageModeShared]; if (!b) return false; id<MTLResidencySet> set = stay; [set addAllocation:b]; [set commit]; [set requestResidency]; }
     #define LAID(bytes) (b ? (place){b, (at += ((uint64_t)(bytes) + 255) / 256 * 256) - ((uint64_t)(bytes) + 255) / 256 * 256} : room(bytes))
     now_talk = &first_talk; const int *const usual = short_word; now_talk = k; d_short = LAID(WORDS * 4); short_word = (int *)at_(d_short); if (k != &first_talk) for (short_n = 0; short_n < SHORT; short_n++) in_short[short_word[short_n] = usual[short_n]] = 1;
     window_now = 128; pending_at = next_sure = -1; for (int l = 0; l < LAYERS; l++) window_kv[l] = LAID(RING * 2048); for (int i = 0; i < 3; i++) d_window[i] = LAID(RING * 2048); pool_ring = LAID(2 * OWNERS * (RING + 8) * 2048);
@@ -1517,8 +1525,11 @@ static const char *lay_memory(int longest) {
     planes_a = room(4 << 20); planes_b = room(1 << 20); middle = room(16 << 20); tails = room(32 << 20); tails_b = room(16 << 20); ngram_in = room(2 * t * NGRAM_COLUMNS * NGRAM_WIDE * f);
     out_odds = room((uint64_t)ROWS * WORDS * f); draft_sees = room(3 * t * WIDE * 2);
     plans = room(BOOK * 2 * PLAN * 4); flag = room(64); flag_marks = room(64); box = room(4096); words_of_rows = room(t * 4); not_first = room(1028); for (int i = 1; i < 257; i++) ((uint32_t *)at_(not_first))[i] = 1; gate_table = room(LAYERS * NAMES * 8); up_table = room(LAYERS * NAMES * 8); down_table = room(LAYERS * NAMES * 8);
-    steer = room(LAYERS * WIDE * f); own_ways = room(LAYERS * WIDE * f); longest_text = longest; index_scores = room(ROWS * (uint64_t)longest * f > 34 << 20 ? ROWS * (uint64_t)longest * f : 34 << 20);
-    talk_lay(&first_talk, longest);
+    steer = room(LAYERS * WIDE * f); own_ways = room(LAYERS * WIDE * f); longest_text = longest;
+    const uint64_t score_bytes = ROWS * (uint64_t)(longest ? longest : native_context + CTX_PAD) * f;
+    index_scores = room(score_bytes > 34 << 20 ? score_bytes : 34 << 20);
+    // For automatic sizing, count the shared workspace first, including tiles.
+    if (longest) talk_lay(&first_talk, longest);
     for (int j = 0; j < 2; j++) ahead[j] = room(LOOKS * ROWS * NAMES * f); for (int l = 0; l < LAYERS; l++) { router8[l] = room(NAMES * 5280ull); for (int g = 0; g < LOOKS; g++) if (l + lead[g] < LAYERS) sight8[g][l] = room(NAMES * 5280ull); if (taught && l > 5) directions[l] = room(215808 * 4); sizes[l] = room(4 * WIDE * 4); } lean_far = room(LEANS * TILE * 64);
     for (int g = 0; g < NGRAMS; g++) ngram_raw[g] = room(GRAM_ROWS * NGRAM_COLUMNS * NGRAM_ROW);
     for (int g = 0; g < NGRAMS; g++) ngram8[g] = room(6144ull * 25600 + 6144 * 25600 / 1024);
@@ -1566,9 +1577,52 @@ static const char *kernels_make(const char *path) {
     }
     return NULL;
 }
-static const char *experts_open(int how_many) {
-    if (!keep_wanted) kept_gone(); const double kept_ = keep_wanted ? kept_size() : 0; int fit = 0; for (int i = 0; i < 48 && (fit = places_that_fit((double)work_used / GIB + .2 + 1.9 + 4.9 - kept_)) < 1139; i++) usleep(250000);
-    if (fit < 1139) { fprintf(stderr, "Not enough free memory: %d experts fit, 1,139 are the least. Close other programs first.\n", fit); _exit(77); }
+// The first fixed session is already in work_used. In auto mode, reserve all
+// sessions together. Retained slabs count towards experts alone.
+static int startup_fit(int sessions, int fixed, int limit, double available, double kept_bytes,
+                       double metal_bytes, int *chosen) {
+    available -= (sessions - 1) * sizeof(talk);
+    const double total = fmin(available + kept_bytes, metal_bytes);
+    if (fixed) {
+        *chosen = fixed;
+    } else {
+        const double budget = fmin(available, total - (double)LEAST * EXPERT) / sessions;
+        int ctx = limit;
+        while (ctx > CTX_FLOOR && talk_bytes(ctx + CTX_PAD) > budget)
+            ctx = (ctx - 1) / 1024 * 1024;
+        *chosen = ctx + CTX_PAD;
+    }
+    const uint64_t bytes = (sessions - (fixed != 0)) * talk_bytes(*chosen);
+    if (bytes > available || bytes > total) return 0;
+    return (int)((total - bytes) / EXPERT) / SLAB * SLAB;
+}
+
+static const char *experts_open(int how_many, int sessions) {
+    if (!keep_wanted) kept_gone();
+    const double kept_bytes = keep_wanted ? kept_size() * GIB : 0;
+    // Metal already counts the mapped weights. Allow for the draft model
+    // and shared work which have yet to be registered with the device.
+    double metal_bytes = INFINITY;
+    if (!longest_text && gpu.recommendedMaxWorkingSetSize)
+        metal_bytes = (double)gpu.recommendedMaxWorkingSetSize - gpu.currentAllocatedSize - work_used - 1.9 * GIB;
+    int fit = 0, chosen = 0;
+    for (int i = 0; i < 48; i++) {
+        memory_now(); swap_first = mem.swapped;
+        const double available = (memory_left() - .2 - 1.9 - 4.9) * GIB - work_used;
+        fit = startup_fit(sessions, longest_text, native_context, available, kept_bytes, metal_bytes, &chosen);
+        if (fit >= LEAST) break;
+        usleep(250000);
+    }
+    if (fit < LEAST) {
+        fprintf(stderr, "Not enough free memory for %d session(s) and %d experts. Close other programs or reduce the session count.\n", sessions, LEAST);
+        _exit(77);
+    }
+    if (!longest_text) {
+        longest_text = chosen;
+        talk_lay(&first_talk, longest_text);
+        if (chosen - CTX_PAD < native_context)
+            fprintf(stderr, "ds4: available memory limits context to %d of %d tokens per session\n", chosen - CTX_PAD, native_context);
+    }
     places_most = cache_limit(how_many);
     how_many = fit < places_most ? fit : places_most; if (how_many > SLAB * 56) how_many = SLAB * 56;
     MTLResidencySetDescriptor *d = [MTLResidencySetDescriptor new]; d.initialCapacity = SLABS; NSError *e = nil; id<MTLResidencySet> set = stay = [gpu newResidencySetWithDescriptor:d error:&e];
@@ -1639,10 +1693,10 @@ static const char *draft_open(void) {
     }
     close(fd[0]); close(fd[1]); [(id<MTLResidencySet>)stay addAllocation:d_experts]; [(id<MTLResidencySet>)stay commit]; d_on = true; return NULL;
 }
-static const char *engine_start(const char *model, const char *kernels, int longest, int how_many) {
+static const char *engine_start(const char *model, const char *kernels, int longest, int how_many, int sessions) {
     for(int i=0;i<GUESSES;i++)was_drawn_from[i]=(cut){offer_id[i],offer_p[i]};
     const char *wrong; uint8_t h[80]; one_engine();
-    if ((wrong = files_open(model)) || (wrong = kernels_make(kernels)) || (wrong = lay_memory(longest)) || (tiles_lay(), 0) || (wrong = experts_open(how_many)) || (wrong = draft_open())) return wrong; maps_open("sight_4.bin", 0); maps_open("sight_2.bin", 1); { char p[1100]; struct stat t; snprintf(p, sizeof p, "%s/dense/sight_first.bin", pack); const int fd = open(p, O_RDONLY); void *m = fd < 0 || fstat(fd, &t) || t.st_size != WORDS * 72 ? MAP_FAILED : mmap(NULL, (size_t)t.st_size, PROT_READ, MAP_PRIVATE, fd, 0); if (fd >= 0) close(fd); if (m != MAP_FAILED) sight_first = m; }
+    if ((wrong = files_open(model)) || (wrong = kernels_make(kernels)) || (wrong = lay_memory(longest)) || (tiles_lay(), 0) || (wrong = experts_open(how_many, sessions)) || (wrong = draft_open())) return wrong; maps_open("sight_4.bin", 0); maps_open("sight_2.bin", 1); { char p[1100]; struct stat t; snprintf(p, sizeof p, "%s/dense/sight_first.bin", pack); const int fd = open(p, O_RDONLY); void *m = fd < 0 || fstat(fd, &t) || t.st_size != WORDS * 72 ? MAP_FAILED : mmap(NULL, (size_t)t.st_size, PROT_READ, MAP_PRIVATE, fd, 0); if (fd >= 0) close(fd); if (m != MAP_FAILED) sight_first = m; }
     if (pread(ngram_file, h, 80, 0) != 80 || memcmp(h, "EIQ4", 4)) return bad("engram_iq4nl.bin is not the n-gram memory of this pack");
     memset(gram_slot, 0, sizeof gram_slot); gram_cursor = 0;
     for (int g = 0; g < NGRAMS; g++) {
@@ -2819,9 +2873,14 @@ static const char *model_file(const char *given) {
     for (int i = 0; i < 3; i++) { beside_me(p, sizeof p, near_me[i]); strlcat(p, "/", sizeof p); strlcat(p, name, sizeof p); if (!access(p, R_OK)) return p; } return given;
 }
 int ds4_engine_open(ds4_engine **out, const ds4_engine_options *o) {
-    char kernels[2400]; int longest = o->context_size > o->placement_ctx_hint ? o->context_size : o->placement_ctx_hint; if (longest < 32768) longest = 32768; beside_me(kernels, sizeof kernels, "kernels.metal");
+    char kernels[2400]; beside_me(kernels, sizeof kernels, "kernels.metal");
+    const int ctx = o->context_size > o->placement_ctx_hint ? o->context_size : o->placement_ctx_hint;
+    const int sessions = o->placement_session_count_hint > 0 ? o->placement_session_count_hint : 1;
+    if (sessions > TALKS) { fprintf(stderr, "ds4: at most %d concurrent sessions\n", TALKS); return 1; }
+    if (ctx > LONGEST) { fprintf(stderr, "ds4: --ctx exceeds the engine limit of %d tokens\n", LONGEST); return 1; }
+    const int longest = ctx ? (ctx < CTX_FLOOR ? CTX_FLOOR : ctx) + CTX_PAD : 0;
     const int most = o->ssd_streaming_cache_experts ? (int)o->ssd_streaming_cache_experts : o->ssd_streaming_cache_bytes ? (int)(o->ssd_streaming_cache_bytes / EXPERT) : PLACES;
-    keep_wanted = o->keep_experts; wait_for_all = read_all = o->wait_for_every_expert; if (o->read_quickly) quick_rule = true, read_more = 1; if (o->power_percent >= 1 && o->power_percent < 100) power = o->power_percent; const char *wrong = engine_start(model_file(o->model_path), kernels, longest + 64, most); if (wrong) { fprintf(stderr, "ds4: %s\n", wrong); return 1; } the_engine.open = 1; *out = &the_engine;
+    keep_wanted = o->keep_experts; wait_for_all = read_all = o->wait_for_every_expert; if (o->read_quickly) quick_rule = true, read_more = 1; if (o->power_percent >= 1 && o->power_percent < 100) power = o->power_percent; const char *wrong = engine_start(model_file(o->model_path), kernels, longest, most, sessions); if (wrong) { fprintf(stderr, "ds4: %s\n", wrong); return 1; } the_engine.open = 1; *out = &the_engine;
     if (o->directional_steering_attn != 0 || o->directional_steering_ffn != 0) {
         FILE *d = o->directional_steering_file ? fopen(o->directional_steering_file, "rb") : NULL; own_there = d && fread(at_(own_ways), 4, LAYERS * WIDE, d) == LAYERS * WIDE; if (d) fclose(d);
         if (!own_there) { fprintf(stderr, o->directional_steering_file ? "ds4: failed to load directional steering vectors from %s\n" : "ds4: directional steering needs --dir-steering-file\n", o->directional_steering_file); return 1; }
@@ -2832,6 +2891,7 @@ int ds4_engine_open(ds4_engine **out, const ds4_engine_options *o) {
     return 0;
 }
 int ds4_engine_create_with_gpu_config(ds4_engine **out, const ds4_engine_options *o, const struct ds4_gpu_config *g) { return ds4_engine_open(out, o); }
+int ds4_engine_context_capacity(ds4_engine *e) { return longest_text - CTX_PAD; }
 void ds4_engine_close(ds4_engine *e) {}
 static size_t kept_rows(void) { return (size_t)(the_session.row + 1 > odds_n ? the_session.row + 1 : odds_n) * WORDS * 4; }
 static void nobody(void) { if (!at_work) return; now_talk = at_work; if (the_session.live) memcpy(now_talk->odds_kept, at_(out_odds), kept_rows()); at_work = NULL; }
@@ -2839,7 +2899,7 @@ static void turn_to(const ds4_session *s) {
     if ((const void *)s != (const void *)at_work) { nobody(); now_talk = at_work = (talk *)(uintptr_t)s; if (the_session.live) memcpy(at_(out_odds), now_talk->odds_kept, kept_rows()); gram_next = gram_asked = -1; } now_talk = at_work;
 }
 int ds4_session_create(ds4_session **out, ds4_engine *e, int ctx) {
-    int i = 0; while (i < TALKS && talk_of[i] && talk_of[i]->open) i++; if (i == TALKS) { fprintf(stderr, "ds4: %d conversations at a time are the most\n", TALKS); return 1; } if (ctx > longest_text - 64) { fprintf(stderr, "ds4: the engine was started for %d tokens of context\n", longest_text - 64); return 1; }
+    int i = 0; while (i < TALKS && talk_of[i] && talk_of[i]->open) i++; if (i == TALKS) { fprintf(stderr, "ds4: %d conversations at a time are the most\n", TALKS); return 1; } if (ctx > ds4_engine_context_capacity(e)) { fprintf(stderr, "ds4: the engine was started for %d tokens of context\n", ds4_engine_context_capacity(e)); return 1; }
     if (!talk_of[i]) { talk *k = mmap(NULL, sizeof *k, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0); if (k == MAP_FAILED) { fprintf(stderr, "ds4: no memory for one more conversation\n"); return 1; } talk_of[i] = k; }
     if (!talk_of[i]->laid && !talk_lay(talk_of[i], longest_text)) { fprintf(stderr, "ds4: no memory for one more conversation\n"); return 1; }
     TURN((ds4_session *)talk_of[i]); the_session = (ds4_session){.ctx = ctx}; ds4_session_invalidate(&the_session); talks_open += !now_talk->open; now_talk->open = true; *out = &the_session; return 0;

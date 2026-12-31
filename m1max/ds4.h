@@ -260,6 +260,8 @@ float ds4_bf_strength(void);
 const char *ds4_bf_set(const char *arg);
 unsigned long long ds4_e5b_rows(void);
 int ds4_engine_open(ds4_engine **out, const ds4_engine_options *opt);
+/* Session capacity chosen at startup when the context and placement hint are zero. */
+int ds4_engine_context_capacity(ds4_engine *e);
 
 /* Multi-GPU pipeline-parallel entry point (wave 2).
  *

@@ -15181,7 +15181,7 @@ static server_config parse_options(int argc, char **argv) {
         },
         .host = "127.0.0.1",
         .port = 8000,
-        .ctx_size = 32768,
+        .ctx_size = 0, /* Resolve from the loaded pack and available memory. */
         .default_tokens = 393216,
         .tool_memory_max_ids = DS4_TOOL_MEMORY_DEFAULT_MAX_IDS,
         .mixed_prefill_quantum = 1024,
@@ -15494,6 +15494,13 @@ int main(int argc, char **argv) {
         }
     } else if (ds4_engine_open(&engine, &cfg.engine) != 0) {
         return 1;
+    }
+
+    if (!cfg.ctx_size) {
+        cfg.ctx_size = ds4_engine_context_capacity(engine);
+        server_log(DS4_LOG_DEFAULT,
+                   "ds4-server: automatic context %d tokens per session (override with --ctx)",
+                   cfg.ctx_size);
     }
 
     if (cfg.engine.distributed.role == DS4_DISTRIBUTED_WORKER) {

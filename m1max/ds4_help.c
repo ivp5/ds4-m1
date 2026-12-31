@@ -168,7 +168,9 @@ static void print_model_runtime(FILE *fp, const help_colors *c,
     }
 #endif
     if (tool != DS4_HELP_BENCH) {
-        opt(fp, c, "-c, --ctx N", "Allocated context tokens.");
+        opt(fp, c, "-c, --ctx N", tool == DS4_HELP_SERVER ?
+            "Set tokens per session. By default, fit up to the model limit (1,048,576) in available memory." :
+            "Allocated context tokens.");
     }
     if (tool == DS4_HELP_SERVER) {
         opt(fp, c, "-n, --tokens N", "Default max output tokens when clients omit a limit.");
