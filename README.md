@@ -6,7 +6,7 @@ The model's experts take 137 GB at 2 bits a weight. The engine keeps the ones in
 
 | On an M1 Max with 64 GB | |
 | --- | --- |
-| Writes | **41–45 tok/s** in agent sessions |
+| Writes | **40–45 tok/s** in agent sessions |
 | Reads | **250–280 tok/s** |
 | Real bugs fixed from a one-sentence report | **16 of 17**, in 1.5 to 15 minutes each |
 | Endless loops it leaves by itself | **9 of 10** recorded ones |
@@ -49,6 +49,7 @@ make deepseek-setup
 
 - **Uses free memory while it runs:** close a large program and the engine loads more experts. Before, it kept the number it had started with. With twice as many it writes 5–8% faster, reads 15% faster and is closer to the full model.
 - **Closer to the full model:** the beginning of every conversation is now read in full, and so are the agent's own instructions. The model is 0.08 nats per token away from the full one, 0.10 before. A new conversation starts up to three seconds later.
+- **Long sessions:** when the context is full, the agent sums up at its normal writing speed, no longer one token at a time.
 - **Writes about 5% faster.**
 
 On 30 December: your own words are read in full, long conversations are read the way the model was trained to, and with little memory it waits and keeps your conversation.

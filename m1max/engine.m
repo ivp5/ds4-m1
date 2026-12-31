@@ -2281,7 +2281,7 @@ static int read_text(const int *w, int at, int n, int end, bool resumed, bool ma
             const int l = todo[i].l, off = todo[i].off, k = todo[i].k;
             if (!off) { if (tell_shown) tell_shown(tell_shown_to, "prefill_display", at + many * i / todo_n, end); stopped = stop_asked && stop_asked(stop_from); }
             if (!todo[i].whole || stopped) continue; if (tile_begun > 0) breathe(tile_begun); tile_begun = clock_ms(); tile_wait(tile_names[i & 1]); use_set(i & 1); ms_first += 1e3 * (tile_names[i & 1].GPUEndTime - tile_names[i & 1].GPUStartTime); if (tile_done[i & 1]) ms_second += 1e3 * (tile_done[i & 1].GPUEndTime - tile_done[i & 1].GPUStartTime); tiles_read++;
-            double c_ = clock_ms(), c2; tile_flag = flag_said + 1; if (!read_all && at + off + k > exact_to) read_rule(l, k, w, at + off, end, off / ROWS_T); c2 = clock_ms(); ms_part[0] += c2 - c_; c_ = c2; tile_serve(l, k); c2 = clock_ms(); ms_part[1] += c2 - c_; c_ = c2; tend(); c2 = clock_ms(); ms_part[2] += c2 - c_; c_ = c2; tile_experts(l, off, k); tile_done[i & 1] = run; post(); c2 = clock_ms(); ms_part[3] += c2 - c_; c_ = c2;
+            double c_ = clock_ms(), c2; tile_flag = flag_said + 1; if (!read_all && at + off + k > exact_to) read_rule(l, k, w, at + off, end, off / ROWS_T); c2 = clock_ms(); ms_part[0] += c2 - c_; c_ = c2; tile_serve(l, k); c2 = clock_ms(); ms_part[1] += c2 - c_; c_ = c2; tend(); c2 = clock_ms(); ms_part[2] += c2 - c_; c_ = c2; if (l + 1 < LAYERS) tile_experts(l, off, k);   tile_done[i & 1] = run; post(); c2 = clock_ms(); ms_part[3] += c2 - c_; c_ = c2;
             if (!read_all && at + off + k > exact_to && l + 1 < 20) read_ahead(l + 1, k, w, at + off, end, off / ROWS_T); c2 = clock_ms(); ms_part[4] += c2 - c_; memory_look(i & 1);
         }
         id<MTLCommandBuffer> end_ = run; post(); tile_wait(end_); use_set(0); orders_gone(); if (stopped) break;
@@ -2790,7 +2790,7 @@ int ds4_session_distributed_route_ready(ds4_session *s, char *err, size_t n) { r
 int ds4_session_power(ds4_session *s) { return power; }
 int ds4_session_set_power(ds4_session *s, int p) { if (p < 1 || p > 100) return 1; power = p; return 0; }
 float ds4_session_directional_steering_ffn(ds4_session *s) { return own_ffn; }
-int ds4_session_set_directional_steering_ffn(ds4_session *s, float x) { if (!isfinite(x) || fabsf(x) > 100 || (x != 0 && !own_there)) return 1; own_ffn = x; return 0; }
+int ds4_session_set_directional_steering_ffn(ds4_session *s, float x) { if (!isfinite(x) || fabsf(x) > 100) return 1; if (x != 0 && !own_there) { fprintf(stderr, "ds4: live FFN steering needs a directional steering vector loaded at startup\n"); return 1; } own_ffn = x; return 0; }
 bool ds4_session_rewrite_requires_rebuild(int live, int canonical, int common) { return live < 0 || canonical < 0 || common < 0 || common > live || common > canonical || common < live; }
 ds4_session_rewrite_result ds4_session_rewrite_from_common(ds4_session *s, const ds4_tokens *p, int common, char *err, size_t n) { TURN(s); return ds4_session_sync(s, p, err, n) ? DS4_SESSION_REWRITE_ERROR : DS4_SESSION_REWRITE_OK; }
 bool ds4_session_rewind_speculative(ds4_session *s,int n){ TURN(s);

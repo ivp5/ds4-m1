@@ -4,8 +4,10 @@ To update: `git pull`, then `make deepseek-setup`. Only new or changed model fil
 
 ## 31 December 2026
 
+- **Long sessions:** when the context is full, the agent sums up the conversation at its normal writing speed. Before, it wrote that summary one token at a time: 44 seconds for 737 tokens.
+- Fixed: `/local` after a start with `--api` opens the model.
 - **About 2% faster writing:** three steps of the GPU's work were made shorter. The answers stay the same, bit for bit.
-- Speed measured again with free memory in use: whole agent sessions write 41–45 tok/s.
+- Speed measured again with free memory in use: whole agent sessions write 40–45 tok/s.
 - **Uses free memory while it runs:** when other programs give memory back, the engine loads more experts, as many as fit. Before, it kept the number it had started with, and never more than 3,584. From 2,048 to 4,400 experts: 5–8% faster writing, 15% faster reading, 0.07 nats per token from the full model instead of 0.08.
 - `ds4-server`: `reasoning_effort` also takes a number from 1 to 100. `low` (50) and `medium` (75) had no effect before.
 - **Closer to the full model:** the first 1,024 tokens of every conversation are read with every expert, which takes up to three seconds, once. The distance falls from 0.10 to 0.08 nats per token.

@@ -10,7 +10,7 @@ Whole agent sessions, 31 December 2026, with the memory to itself:
 
 | | tok/s |
 | --- | --- |
-| Writing, all of it | 41–45 |
+| Writing, all of it | 40–45 |
 | Thoughts | 34–38 |
 | Tool calls | 40–50 |
 | Answers to you | 41–46 |
@@ -23,7 +23,7 @@ Whole agent sessions, 31 December 2026, with the memory to itself:
 
 ## Quality
 
-**Real bugs.** One sentence such as a user would write, no test, file or function named, 15 minutes, one try. 16 of 17 were fixed with the project's own tests still passing: three in [sqlglot](https://github.com/tobymao/sqlglot), two each in [dulwich](https://github.com/jelmer/dulwich), [tinydb](https://github.com/msiemens/tinydb), [pyparsing](https://github.com/pyparsing/pyparsing) and [marked](https://github.com/markedjs/marked), one each in [markdown-it-py](https://github.com/executablebooks/markdown-it-py), [more-itertools](https://github.com/more-itertools/more-itertools), [tomlkit](https://github.com/python-poetry/tomlkit), [pygments](https://github.com/pygments/pygments) and [peewee](https://github.com/coleifer/peewee). A second one in peewee it called done, and it was not. The unquantized model on a server fixes all 17.
+**Real bugs.** One sentence such as a user would write, no test, file or function named, 15 minutes, one try. 16 of 17 were fixed, with the project's tests for that part still passing: three in [sqlglot](https://github.com/tobymao/sqlglot), two each in [dulwich](https://github.com/jelmer/dulwich), [tinydb](https://github.com/msiemens/tinydb), [pyparsing](https://github.com/pyparsing/pyparsing) and [marked](https://github.com/markedjs/marked), one each in [markdown-it-py](https://github.com/executablebooks/markdown-it-py), [more-itertools](https://github.com/more-itertools/more-itertools), [tomlkit](https://github.com/python-poetry/tomlkit), [pygments](https://github.com/pygments/pygments) and [peewee](https://github.com/coleifer/peewee). A second one in peewee it explained and did not fix. The unquantized model, in the same agent on a server, fixed 15 of 16 and wrote 1.7 times as much. Five longer ones with `--think-level 50`: four fixed in 4 to 8.5 minutes; the fifth still had four failing tests when the time was up.
 
 **It does not ask.** When a report can mean two things, it guesses, sometimes for minutes. Say what you expect.
 

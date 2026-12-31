@@ -1048,25 +1048,18 @@ static void api_local(agent_worker *w, char *path) {
         return;
     }
     if (!w->engine) {
-        if (!*path) path = "ds4flash.gguf";
-        /* The native loader fails fast on bad paths. Catch typos here
-         * before risking a running conversation. */
-        FILE *fp = agent_open_regular_file(path);
-        char header[32];
-        bool gguf = fp && fread(header, 1, sizeof(header), fp) == sizeof(header) &&
-                    !memcmp(header, "GGUF", 4);
-        if (fp) fclose(fp);
-        if (!gguf) {
-            puts("Can't read a GGUF there. Still using the API. Try /local FILE.gguf");
+        if (*path && access(path, R_OK)) {
+            puts("Can't read that. Still using the API. Try /local, or /local DIRECTORY");
             return;
         }
+        if (!*path) path = "ds4flash.gguf";
         ds4_engine_options options = w->cfg->engine;
         options.model_path = xstrdup(path);
         ds4_engine *engine = NULL;
         if (ds4_engine_open(&engine, &options) || ds4_session_create(&w->session, engine, w->cfg->gen.ctx_size)) {
             ds4_engine_close(engine);
             free((char *)options.model_path);
-            puts("Can't open local model. Still using the API. Try /local FILE.gguf");
+            puts("Can't open local model. Still using the API. Try /local DIRECTORY");
             return;
         }
         w->engine = engine;

@@ -10798,6 +10798,18 @@ static bool agent_compact_keep_token(agent_compact_output *out, int token) {
     return true;
 }
 
+static bool agent_compact_stops(agent_worker *w, const agent_compact_output *out,
+                                int token, int tool_id, bool dsml, agent_buf *summary) {
+    if (!ds4_token_is_stop(w->engine, token) && token != tool_id &&
+        (token != out->think_end || out->thinking)) return false;
+    if (dsml && token == tool_id && !out->thinking &&
+        summary->len && summary->ptr[summary->len - 1] == '<') {
+        summary->ptr[--summary->len] = '\0';
+    }
+    agent_trace(w, "compaction summary stopped before control token id=%d", token);
+    return true;
+}
+
 static int agent_compact_reserve_tokens(agent_worker *w) {
     char *text = agent_compact_make_prompt("context pressure before continuing the current task");
     ds4_tokens tokens = {0};
@@ -11104,16 +11116,16 @@ static bool agent_worker_compact_transcript(agent_worker *w, const char *reason,
         else if (left < 2 || out.think_end < 0)
             token = ds4_session_argmax_excluding(w->session, out.think_start);
         else token = ds4_session_argmax(w->session);
-        if (ds4_token_is_stop(w->engine, token) || token == tool_id ||
-            (token == out.think_end && !out.thinking)) {
-            if (dsml && token == tool_id && !out.thinking &&
-                summary.len && summary.ptr[summary.len - 1] == '<') {
-                summary.ptr[--summary.len] = '\0';
-            }
-            agent_trace(w, "compaction summary stopped before control token id=%d", token);
-            break;
-        }
-        if (ds4_session_eval(w->session, token, eval_err, sizeof(eval_err)) != 0) {
+        if (agent_compact_stops(w, &out, token, tool_id, dsml, &summary)) break;
+
+        int toks[DS4_VERIFY_CAP] = {token}, ntok = 1;
+        if (ds4_engine_mtp_draft_tokens(w->engine) > 1 && left > DS4_VERIFY_CAP + 2 &&
+            summary_budget - out.visible > DS4_VERIFY_CAP) {
+            ntok = ds4_session_eval_speculative(w->session, token, DS4_VERIFY_CAP,
+                                                ds4_token_eos(w->engine), 0.0f, 0, 1.0f, 0.0f, NULL,
+                                                toks, DS4_VERIFY_CAP, eval_err, sizeof(eval_err));
+        } else if (ds4_session_eval(w->session, token, eval_err, sizeof(eval_err)) != 0) ntok = 0;
+        if (ntok < 1) {
             snprintf(err, err_len, "%s", eval_err);
             ds4_session_invalidate(w->session);
             ds4_tokens_free(&prompt);
@@ -11123,12 +11135,17 @@ static bool agent_worker_compact_transcript(agent_worker *w, const char *reason,
             return false;
         }
 
-        if (agent_compact_keep_token(&out, token)) {
-            size_t text_len = 0;
-            char *text = ds4_token_text(w->engine, token, &text_len);
-            agent_buf_append(&summary, text, text_len);
-            if (interactive) agent_publish(w, text, text_len);
-            free(text);
+        int kept = 0;
+        for (; kept < ntok; kept++) {
+            token = toks[kept];
+            if (kept && agent_compact_stops(w, &out, token, tool_id, dsml, &summary)) break;
+            if (agent_compact_keep_token(&out, token)) {
+                size_t text_len = 0;
+                char *text = ds4_token_text(w->engine, token, &text_len);
+                agent_buf_append(&summary, text, text_len);
+                if (interactive) agent_publish(w, text, text_len);
+                free(text);
+            }
         }
 
         double dt = now_sec() - t0;
@@ -11137,6 +11154,7 @@ static bool agent_worker_compact_transcript(agent_worker *w, const char *reason,
         w->status.gen_tps = dt > 0.0 ? (out.visible + out.hidden) / dt : 0.0;
         w->status.greedy_sampling = false;
         agent_wake(w);
+        if (kept < ntok) break;
     }
     agent_trace(w, "compaction tokens summary=%d thinking=%d budget=%d",
                 out.visible, out.hidden, summary_budget);
