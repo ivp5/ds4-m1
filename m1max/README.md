@@ -18,7 +18,7 @@ Whole agent sessions, 31 December 2026, with the memory to itself:
 | Reading 12,500 tokens | 276 |
 
 - The GPU's clock decides most of it: 3.0 to 3.6 tok/s per 100 MHz.
-- Long conversations are slower. An earlier version wrote 42.6 tok/s below 15,000 tokens and 33.7 beyond 70,000.
+- Long conversations are as fast as short ones, up to the 90,000 tokens measured. An earlier version fell from 43 to 34 tok/s.
 - Experts that hardly matter are left out. With `--skip-negligible off` it writes about half as fast.
 
 ## Quality

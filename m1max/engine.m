@@ -119,7 +119,7 @@ enum { FIRST_MIX, SPREAD, MIX_DOWN, PLAIN_NORM, SINKHORN, NORM, NORM_HALF, MATRI
        FIR_UP_2, FIR_UP_4,
        MATRIX_F32, RING_MIX, K2_ONE, K3_ONE, K4_ONE, D_BACK, D_BACK_SUM, D_ROUTER, D_UP, D_PLANES, D_DOWN_, D_WORDS, D_WORDS3,
        T_MIX, T_MIX_SUM, T_TURNED, T_SPLIT, T_SPLIT_SUM, T_WHOLE, T_BACK, T_OUT_X, T_OUT_A, T_OUT_B, T_OUT_SUM, T_ROUTE, T_UP_1, T_UP_2, T_UP_4, T_PLANES, T_DOWN, T_NGRAM, T_HIDE, T_PACK, T_SCORES, T_F16_2, T_F16_4, T_ROPE, LEAN, LEAN_FAR, LEAN_ADD, NGRAM_OPEN, ONCE_OUT, MIX_NEXT, SUM_READY, SIZED, LOW_READY, KEYS_READY, QUERY_READY, HEADS_READY, GATE_READY, QUERY_HALVES,
-       V_MATRIX, V_ROUND, V_ADD_BIAS, V_NORM, V_THREE, V_LOOK, V_BIAS_ADD, V_SWIGLU, V_ADD, V_THREE_BY_THREE, V_GELU, CURVED_B, FEW_S16, FEW_S32, FEW_W16, FEW_W32, SUM_ALL, KERNELS };
+       V_MATRIX, V_ROUND, V_ADD_BIAS, V_NORM, V_THREE, V_LOOK, V_BIAS_ADD, V_SWIGLU, V_ADD, V_THREE_BY_THREE, V_GELU, CURVED_B, FEW_S16, FEW_S32, FEW_W16, FEW_W32, SUM_ALL, OUT16A, OUT16B, OUT32A, OUT32B, OUT48A, OUT48B, OUT64A, OUT64B, FEW_S48, FEW_W48, KERNELS };
 static id<MTLComputePipelineState> kernel[KERNELS];
 static const struct { const char *name; short groups; } kernel_is[KERNELS] = {
     [SUM_ALL] = {"sum_all"},
@@ -145,6 +145,9 @@ static const struct { const char *name; short groups; } kernel_is[KERNELS] = {
     [MATRIX_F32] = {"kernel_mul_mv_f32_f32_4", 8}, [RING_MIX] = {"kernel_ds4_ring_mix"}, [K2_ONE] = {"kernel_llms_q4l_mv_k2_r4_bxh", 258}, [K3_ONE] = {"kernel_llms_q4l_mv_k3_r4_bxh", 258}, [K4_ONE] = {"kernel_llms_q4l_mv_k4_r4_bxh", 258},
     [D_BACK] = {"llms_mqa_partial"}, [D_BACK_SUM] = {"llms_mqa_reduce"}, [D_ROUTER] = {"llms_draft_route"}, [D_UP] = {"kernel_llms_bs64_k1_p5_f32"}, [D_PLANES] = {"kernel_llms_g32d_xplanes"}, [D_DOWN_] = {"kernel_llms_g32d_down1_p5_f32"}, [D_WORDS] = {"llms_q2s_k5_ix"}, [D_WORDS3] = {"llms_q2s_k3_ix"},
     [T_MIX] = {"llms_mix24"}, [T_MIX_SUM] = {"llms_mix24_sum"}, [T_TURNED] = {"packed_columns"}, [T_SPLIT] = {"split_columns"}, [T_SPLIT_SUM] = {"fold_columns"}, [T_WHOLE] = {"whole_columns"}, [T_BACK] = {"kernel_llms_att2_h32pv2"},
+    [OUT16A]={"out_16_0"}, [OUT16B]={"out_16_1"}, [OUT32A]={"out_32_0"}, [OUT32B]={"out_32_1"},
+    [OUT48A]={"out_48_0"}, [OUT48B]={"out_48_1"}, [OUT64A]={"out_64_0"}, [OUT64B]={"out_64_1"},
+    [FEW_S48]={"thin_48_0_1"}, [FEW_W48]={"thin_48_0_0"},
     [T_OUT_X] = {"kernel_llms_duo933_x"}, [T_OUT_A] = {"kernel_llms_duo933_a2"}, [T_OUT_B] = {"kernel_llms_duo933_s2"}, [T_OUT_SUM] = {"kernel_llms_duo933_end"}, [T_ROUTE] = {"kernel_llms_router_bf16_tile32"}, [T_UP_1] = {"kernel_fir739_k1_p4_f32_prompt6"}, [T_UP_2] = {"kernel_fir739_k2_p4_f32_prompt6"}, [T_UP_4] = {"kernel_fir739_k4_p4_f32_prompt6"},
     [T_PLANES] = {"kernel_llms_g32d_xplanes"}, [T_DOWN] = {"kernel_fir739_packet"}, [T_NGRAM] = {"m1_x8_g64"}, [T_HIDE] = {"llms_minus_inf_tails"}, [T_PACK] = {"m1_ix_pack"}, [T_SCORES] = {"m1_ix_scores"},
     [T_F16_2] = {"kernel_llms_mul_mv_f16_f32_sgmt32a_k4r2"}, [T_F16_4] = {"kernel_llms_mul_mv_f16_f32_sgmt32a_k4r4"}, [T_ROPE] = {"kernel_dsv41_rope"}, [CURVED_B] = {"kernel_ds41_curved_b"}, [LEAN] = {"lean"}, [LEAN_FAR] = {"lean_far"}, [LEAN_ADD] = {"lean_add"}, [NGRAM_OPEN] = {"ngram_open"}, [ONCE_OUT] = {"once_out"}, [MIX_NEXT] = {"mix_next"}, [SUM_READY] = {"sum_ready"}, [SIZED] = {"sized"}, [LOW_READY] = {"low_ready"}, [KEYS_READY] = {"keys_ready"}, [QUERY_READY] = {"query_ready"}, [HEADS_READY] = {"heads_ready"}, [QUERY_HALVES] = {"query_halves"}, [GATE_READY] = {"gate_ready"},
@@ -172,7 +175,7 @@ static place streams[2], next_x, normed, half, mixes, split_attn, split_ffn, spl
     query, query_low, kv, heads, partial, low, block, scores, odds, picked, picked_weight, chosen, index_query, index_radius_of, index_scores, index_key, pooled, pool_rows, turn_table,
     planes_a, planes_b, middle, tails, ngram_in, out_odds,
     router8[LAYERS], ngram8[NGRAMS], sight8[2][LAYERS], ahead[2];
-static place d_state, d_flat, d_three, d_quarter, d_split_a, d_split_b, d_streams[2], d_bias, d_mid[3], d_order, d_odds, d_gate_bank[3], d_up_bank[3], d_down_bank[3];
+static place d_state, d_flat, d_quarter, d_split_a, d_split_b, d_streams[2], d_bias, d_mid[3], d_order, d_odds, d_gate_bank[3], d_up_bank[3], d_down_bank[3];
 static id<MTLBuffer> d_experts; static bool d_on;
 static float counted[2][5][10][2];
 
@@ -1170,6 +1173,12 @@ static void spread(int k, place from, place split, place to) {
 enum { GRAM_ROWS = 4096 };
 static int gram_base, gram_cursor;
 static void ngrams_in(int k); static void ngram_opened(int g, int row, int k);
+
+static void draft_take(place src, int layer, int off, int dst, int k) {
+    K(RING_MIX); B(1, src, (uint64_t)off * STATE * 4); B(2, d_quarter, 0);
+    B(3, draft_sees, ((uint64_t)dst * 3 + (uint64_t)(layer - 37)) * WIDE * 2);
+    E(WIDE / 4, (uint64_t)k, 1, 256);
+}
 static void pass(int k, uint32_t ticket) {
     static const struct { int first, two, turn_b, a, b, route, down, up_x, ngram, f16; uint32_t first_g[6], qk[6], gu[6], qb[6], oa[5], ob[4], ro[4], dn[5], f16_r; } by[7] = {
         [2] = {K2_FIRST, K2_TWO, K2_QUERY, K2_OUT_A, K2_OUT_B, K2_ROUTE, K2_DOWN, FIR_UP_2, K2_NGRAM, K2_F16, {320, 128, 1, 4, 4, 512}, {160, 64, 192, 8, 8, 1024}, {288, 288, 192, 8, 8, 1024}, {512, 32, 8, 8, 0}, {32, 32, 8, 8}, {160, 4}, {96, 4, 512}, {160, 32, 4096}, 4},
@@ -1215,7 +1224,7 @@ static void pass(int k, uint32_t ticket) {
         } else {
             next_half(k, l, streams[1], split_ffn, streams[0], attn_norm[l]);
             two_matrices(k, s->two, QUERY, KEYVALUE, query_a[l], keyval[l], query_low, kv, streams[0], attn_mix[l], attn_mix_scale[l], attn_mix_base[l], split_attn, s->qk);
-            if (l >= 37) beside = true, copy(streams[0], 0, draft_sees, (uint64_t)(l - 37) * TILE * STATE * 4, STATE * rows);
+            if (d_on && l >= 37) beside = true, draft_take(streams[0], l, 0, 0, k);
         }
         if (rank) { matrix_args(say, WIDE, INDEX_HEADS, WIDE * 2, 2, rows, 1); beside = true; K(MATRIX_F16_1); C(0, say, 112); B(1, index_radius[l], 0); B(2, normed, 0); B(3, index_radius_of, 0); T(128); G(32, R, 1, 32, 8, 1); }
         for (int j = 0; owner && j < (l == 20 ? 1 : 2); j++) {
@@ -1278,8 +1287,8 @@ static void append_ring(place src,int offset,place dst,uint64_t base,int first,i
 }
 static void draft_learns(int at, int k, int row) {
     static const struct { int down, one; uint32_t g, tg, r; } by[7] = {[2] = {K2_DOWN, K2_ONE, 160, 4096, 32}, [3] = {K3_DOWN, K3_ONE, 320, 2048, 16}, [4] = {K4_DOWN, K4_ONE, 320, 2048, 16}, [5] = {K5_DOWN, K5_ONE, 320, 2048, 16}, [6] = {K6_DOWN, K6_ONE, 320, 2048, 16}};
-    const uint32_t a[4] = {0, TILE, 1280, (uint32_t)k}; K(RING_MIX); C(0, a, 16); B(1, draft_sees, (uint64_t)row * STATE * 4); B(2, d_quarter, 0); B(3, d_three, 0); E(1280, 3 * (uint64_t)k, 1, 256);
-    halves(d_three, half, 3840, (uint32_t)k); matrix(by[k].down, 3 * WIDE, WIDE, d_main, half, next_x, k, by[k].r, by[k].tg, by[k].g, 32, 4); norm(next_x, WIDE, d_main_norm, next_x, half, true, k, 1024);
+    const place input = {draft_sees.b, draft_sees.at + (uint64_t)row * 3 * WIDE * 2};
+    matrix(by[k].down, 3 * WIDE, WIDE, d_main, input, next_x, k, by[k].r, by[k].tg, by[k].g, 32, 4); norm(next_x, WIDE, d_main_norm, next_x, half, true, k, 1024);
     for (int s = 0; s < 3; s++) {
         matrix(by[k].one, WIDE, KEYVALUE, d_keyval[s], half, kv, k, 4, 512, 128, 32, 2); norm(kv, KEYVALUE, d_keyval_norm[s], kv, half, false, k, 128); turn(kv, 0, 2048, HEAD, 1, at, k, false, speed_near); round_to(kv, 0, KEYVALUE, (uint32_t)k, 1);
         append_ring(kv,0,d_window[s],0,at,k,false);
@@ -1506,7 +1515,7 @@ static const char *lay_memory(int longest) {
     scores = room(t * NAMES * f); odds = room(t * NAMES * f); picked = room(t * PICKS * f); picked_weight = room(t * PICKS * f); chosen = room(t * CHOSEN * f);
     index_query = room(t * INDEX_HEADS * INDEX * f); index_radius_of = room(t * INDEX_HEADS * f); index_key = room(t * INDEX * f); pooled = room(t * KEYVALUE * f); turn_table = room(ROWS * 64 * 512); pool_rows = room(2 * ROWS * 2048);
     planes_a = room(4 << 20); planes_b = room(1 << 20); middle = room(16 << 20); tails = room(32 << 20); tails_b = room(16 << 20); ngram_in = room(2 * t * NGRAM_COLUMNS * NGRAM_WIDE * f);
-    out_odds = room((uint64_t)ROWS * WORDS * f); draft_sees = room(3 * t * STATE * f);
+    out_odds = room((uint64_t)ROWS * WORDS * f); draft_sees = room(3 * t * WIDE * 2);
     plans = room(BOOK * 2 * PLAN * 4); flag = room(64); flag_marks = room(64); box = room(4096); words_of_rows = room(t * 4); not_first = room(1028); for (int i = 1; i < 257; i++) ((uint32_t *)at_(not_first))[i] = 1; gate_table = room(LAYERS * NAMES * 8); up_table = room(LAYERS * NAMES * 8); down_table = room(LAYERS * NAMES * 8);
     steer = room(LAYERS * WIDE * f); own_ways = room(LAYERS * WIDE * f); longest_text = longest; index_scores = room(ROWS * (uint64_t)longest * f > 34 << 20 ? ROWS * (uint64_t)longest * f : 34 << 20);
     talk_lay(&first_talk, longest);
@@ -1606,7 +1615,7 @@ static void ngram_row(const int *w,int n,int g,int row) { grams(w,n,g,g+1,row); 
 static void ngram_opened(int g, int row, int k) { K(NGRAM_OPEN); B(0, ngram_raw[g], (uint64_t)row * NGRAM_COLUMNS * NGRAM_ROW); B(1, ngram_in, (uint64_t)g * TILE * 6144 * 4); E(NGRAM_COLUMNS * 8, (uint64_t)k, 1, 192); }
 static const char *draft_open(void) {
     char path[1200]; const uint64_t one = 2 * D_GATE + D_DOWN; int all = 0, got = 0; uint8_t h[2][60]; int fd[2]; FILE *f;
-    const uint64_t t = TILE; d_state = room(GUESSES * STATE * 4); d_flat = room(GUESSES * STATE * 4); d_three = room(t * 3 * WIDE * 4); d_quarter = room(16); d_split_a = room(GUESSES * 96); d_split_b = room(GUESSES * 96); d_streams[0] = room(GUESSES * STATE * 4); d_streams[1] = room(GUESSES * STATE * 4);
+    d_state = room(GUESSES * STATE * 4); d_flat = room(GUESSES * STATE * 4); d_quarter = room(16); d_split_a = room(GUESSES * 96); d_split_b = room(GUESSES * 96); d_streams[0] = room(GUESSES * STATE * 4); d_streams[1] = room(GUESSES * STATE * 4);
     d_bias = room(3 * D_NAMES * 4); for (int i = 0; i < 3; i++) { d_mid[i] = room(3 * GUESSES * INNER * 4); d_gate_bank[i] = room(D_NAMES * 8); d_up_bank[i] = room(D_NAMES * 8); d_down_bank[i] = room(D_NAMES * 8); }
     d_order = room(4 * 3 * GUESSES); d_odds = room((uint64_t)GUESSES * WORDS * 4);
     for (uint32_t i = 0; i < 3 * GUESSES; i++) at_(d_order)[i] = i; for (int i = 0; i < 4; i++) ((float *)at_(d_quarter))[i] = .25f;
@@ -1976,7 +1985,6 @@ static int t_begin[NAMES+1];
 static place c_chosen, t_turned, t_parts, t_pool[2], t_lists, t_next_ids, t_next_weights, t_next_odds;
 static place set_of[2][7];
 static const int *ng_text; static int ng_at[2], ng_n[2], ng_asked[2][NGRAMS], ng_have[2][NGRAMS], ng_now;
-static bool wide_now;
 static uint32_t late_flag;
 static uint32_t tile_flag;
 static place staging;
@@ -1994,9 +2002,17 @@ static void tile_turn(place x, uint32_t in, int n) {
 }
 static void tile_product(place w, uint32_t in, uint32_t out, uint32_t parts, place y, int n) {
     const uint32_t a[]={in,out,(uint32_t)n,1,parts ?: 1}, panels=(n+63)/64;
-    const int step=n<=16 ? (parts?FEW_S16:FEW_W16) : n<=32 ? (parts?FEW_S32:FEW_W32) : (parts?T_SPLIT:T_WHOLE);
-    K(step); C(0,a,parts||n<=32?20:16); B(1,w,0); B(3,parts?t_parts:y,0); B(7,t_turned,0);
-    T(n<=16?6144:n<=32?7168:9216); G(out/64,a[4],panels,128,1,1);
+    const uint32_t tail = (uint32_t)n & 63u, full = panels - (tail && tail <= 48);
+    if (full) {
+        K(parts ? T_SPLIT : T_WHOLE); C(0,a,parts?20:16); B(1,w,0); B(3,parts?t_parts:y,0); B(7,t_turned,0);
+        T(9216); G(out/64,a[4],full,128,1,1);
+    }
+    if (full < panels) {
+        beside = full != 0;
+        K(tail<=16 ? (parts?FEW_S16:FEW_W16) : tail<=32 ? (parts?FEW_S32:FEW_W32) : (parts?FEW_S48:FEW_W48)); C(0,a,20); B(1,w,0);
+        B(3,parts?t_parts:y,(uint64_t)full*a[4]*64*out*4); B(7,t_turned,(uint64_t)full*64*in*2);
+        T(tail<=16?6144:tail<=32?7168:8192); G(out/64,a[4],1,128,1,1);
+    }
     if (parts) {
         K(T_SPLIT_SUM); C(0,a,20); B(3,y,0); B(4,t_parts,0); E(out*16,panels,1,256);
     }
@@ -2083,21 +2099,29 @@ static void tile_first(int l, int at, int off, int n, bool only_kv) {
     }
     turn(heads, 0, HEADS * HEAD * 4, HEAD, HEADS, at, n, true, speeds(l));
     for (int s = 0; s < n; s += HALF_T) {
-        const uint32_t x[4] = {4096, 64, 32768, 4096}; const uint64_t in = (uint64_t)s * HEADS * HEAD * 4, two = n - s > SLICE ? 2 : 1; const int words_ = n - s < HALF_T ? n - s : HALF_T;
+        const uint32_t x[4] = {4096, (uint32_t)(n-s), 32768, 4096}; const uint64_t in = (uint64_t)s * HEADS * HEAD * 4, two = n - s > SLICE ? 2 : 1; const int words_ = n - s < HALF_T ? n - s : HALF_T;
 
         const uint64_t offset = curved(l) ? (uint64_t)s * 8192 * 2 : 0;
-        K(T_OUT_X); B(2, heads, in); B(7, t_out, 0); C(8, x, 16); G(128, two, 8, 256, 1, 1); K(T_OUT_A); C(8, &words_, 4); B(1, out_a[l], 0); B(2, t_out, 0); B(3, half_low, offset); T(13312); G(16, 1, 8, 256, 1, 1);
-        K(T_OUT_B); C(8, &words_, 4); B(1, out_b[l], 0); B(2, half_low, offset); B(3, t_out, 0); T(13312); G(80, 1, 4, 256, 1, 1); K(T_OUT_SUM); B(2, t_out, 0); B(3, block, (uint64_t)s * WIDE * 4); G(640, 1, 1, 256, 1, 1);
+        K(T_OUT_X); B(2, heads, in); B(7, t_out, 0); C(8, x, 16); G(128, two, 8, 256, 1, 1);
+        if (words_ <= 64) {
+            const int a[5]={4096,1024,words_,1,1}, b[5]={8192,5120,words_,1,4}, mem=5120+1024*((words_+15)/16);
+            K(words_<=16?OUT16A:words_<=32?OUT32A:words_<=48?OUT48A:OUT64A); C(0,a,20); B(1,out_a[l],0); B(7,t_out,0); B(3,half_low,offset); T(mem); G(16,1,8,128,1,1);
+            K(words_<=16?OUT16B:words_<=32?OUT32B:words_<=48?OUT48B:OUT64B); C(0,b,20); B(1,out_b[l],0); B(7,half_low,offset); B(3,t_out,0); T(mem); G(80,4,1,128,1,1);
+        } else {
+            K(T_OUT_A); C(8, &words_, 4); B(1, out_a[l], 0); B(2, t_out, 0); B(3, half_low, offset); T(13312); G(16, 1, 8, 256, 1, 1);
+            K(T_OUT_B); C(8, &words_, 4); B(1, out_b[l], 0); B(2, half_low, offset); B(3, t_out, 0); T(13312); G(80, 1, 4, 256, 1, 1);
+        }
+        K(T_OUT_SUM); B(2, t_out, 0); B(3, block, (uint64_t)s * WIDE * 4); G(5 * (uint64_t)words_, 1, 1, 256, 1, 1);
     }
     leans(l, L_OUT, heads, block, n); if (taught) { K(SIZED); B(0, block, 0); B(1, sizes[l], 0); E(WIDE / 4, (uint64_t)n, 1, 256); } steer_out(l, n, 1); own_way(l, n, own_attn);
     tile_spread(n, block, from, split_attn, 0, streams[1]);
 }
-static void tile_second(int l, int at, int off, int n) {
+static void tile_second(int l, int at, int off, int n, bool ahead) {
     tile_mix(streams[1], ffn_mix[l], ffn_mix_scale[l], ffn_mix_base[l], split_attn, 0, 96, c_splits, (uint64_t)off * SPLIT_, ffn_norm[l], n);
     const uint32_t f[4] = {0, tile_sees ? 0 : never[l], 0, (uint32_t)n}, g[4] = {0, tile_sees || l + 1 >= LAYERS ? 0 : never[l + 1], 0, (uint32_t)n}; const float scale = 1.5f; matrix_args(say, WIDE, NAMES, WIDE * 2, 2, (uint32_t)n, 2);
     K(T_ROUTE); C(0, say, 112); B(1, router[l], 0); B(2, normed, 0); B(3, scores, 0); T(16384); G(12, (uint64_t)(n + 31) / 32, 1, 32, 4, 1);
     K(ROUTER); C(0, &scale, 4); C(1, f, 16); B(2, scores, 0); B(3, tile_sees ? router_bias_vl[l] : router_bias[l], 0); B(4, odds, 0); B(5, picked, 0); B(6, picked_weight, 0); B(7, not_first, at ? 4 : 0); B(8, odds, 0); G((uint64_t)n, 1, 1, 384, 1, 1);
-    if (l + 1 < 20 && !wide_now) {
+    if (ahead) {
         matrix_args(say, WIDE, NAMES, WIDE * 2, 2, (uint32_t)n, 2); beside = true; K(T_ROUTE); C(0, say, 112); B(1, router[l + 1], 0); B(2, normed, 0); B(3, t_next_odds, 0); T(16384); G(12, (uint64_t)(n + 31) / 32, 1, 32, 4, 1);
         K(ROUTER); C(0, &scale, 4); C(1, g, 16); B(2, t_next_odds, 0); B(3, tile_sees ? router_bias_vl[l + 1] : router_bias[l + 1], 0); B(4, t_next_odds, ROWS_T * NAMES * 4); B(5, t_next_ids, 0); B(6, t_next_weights, 0); B(7, not_first, at ? 4 : 0); B(8, t_next_odds, ROWS_T * NAMES * 4); G((uint64_t)n, 1, 1, 384, 1, 1);
     }
@@ -2217,7 +2241,7 @@ static void tile_wait(id<MTLCommandBuffer> what) { while ((what && what.status <
         mach_wait_until(mach_absolute_time() + 1500); }
     if (what.status == MTLCommandBufferStatusError) die("the GPU: %s", what.error.localizedDescription.UTF8String); if (back_at) back_first += clock_ms() - back_at, back_at = 0; }
 static double ms_first, ms_second, ms_part[5], ms_ngrams; static uint64_t tiles_read;
-static struct { int l, off, k; bool whole, sees; } todo[LAYERS * (10 + 2 * PICTURES)];
+static struct { int l, off, k; bool whole, sees, ahead; } todo[LAYERS * (10 + 2 * PICTURES)];
 
 static void restore_windows(int at) {
     _Static_assert(TILE==RING && !(TILE&1), "complete paired rings");
@@ -2258,13 +2282,13 @@ static int read_text(const int *w, int at, int n, int end, bool resumed, bool ma
         const bool due = may_pause && !pictures && line_length();
         const bool last = at + many == requested_end; ng_text = w; ng_now ^= 1; if (!done) stretch_words(ng_now, at, many); stretch_ = may_pause && others_write() ? piece_ : STRETCH; planned = due ? 0 : stretch_of(n - done - many); stretch_words(ng_now ^ 1, at + many, planned); for (int r = 0; r < many; r++) { row_into(at + r, (float *)at_(c_streams) + (uint64_t)r * STATE); if (r < 64) ngram_next(); }
         memory_look(-1); in_tiles = true; const int seen = many > HALF_T ? many - HALF_T : 0; list_base = seen; oldest = (done || resumed || many > HALF_T) ? at + seen : 0; int todo_n = 0; tile_done[0] = tile_done[1] = nil;
-        for (int l = 0, k; l < (last ? LAYERS : 21); l++) for (int off = l > 20 ? seen : 0; off < many; off += k) { k = many - off < ROWS_T ? many - off : ROWS_T; if (l == 20 && off < seen && off + k > seen) k = seen - off; if (pictures) k = until_border(at + off, k); todo[todo_n++] = (typeof(todo[0])){l, off, k, l < 20 || (last && off >= seen), pictures && picture_of(at + off) >= 0}; }
+        for (int l = 0, k; l < (last ? LAYERS : 21); l++) for (int off = l > 20 ? seen : 0; off < many; off += k) { k = many - off < ROWS_T ? many - off : ROWS_T; if (l == 20 && off < seen && off + k > seen) k = seen - off; if (pictures) k = until_border(at + off, k); todo[todo_n++] = (typeof(todo[0])){l, off, k, l < 20 || (last && off >= seen), pictures && picture_of(at + off) >= 0, !read_all && at + off + k > exact_to && l + 1 < 20}; }
         for (int i = 0, sent = 0; i < todo_n && !stopped; i++) {
             for (; sent < todo_n && sent <= i + 1 && (sent <= i || todo[sent].l == todo[i].l || todo[sent].off + todo[sent].k <= todo[i].off); sent++) {
                 const int l = todo[sent].l, off = todo[sent].off, k = todo[sent].k; use_set(sent & 1); tile_sees = todo[sent].sees;
                 const double b_ = clock_ms(); if (l == 1 || l == 14) while (ng_have[ng_now][l == 14] < off + k) { tend(); ngram_next(); }
-                ms_ngrams += clock_ms() - b_; if (l >= 37) copy(c_streams, (uint64_t)off * STATE * 4, draft_sees, (uint64_t)(l - 37) * TILE * STATE * 4, STATE * (uint32_t)k);
-                tile_first(l, at + off, off, k, !todo[sent].whole); if (todo[sent].whole) tile_second(l, at + off, off, k);
+                ms_ngrams += clock_ms() - b_; if (d_on && l >= 37) draft_take(c_streams, l, off, off - seen, k);
+                tile_first(l, at + off, off, k, !todo[sent].whole); if (todo[sent].whole) tile_second(l, at + off, off, k, todo[sent].ahead);
                 if(hold && l<20 && at+off+k==hold) {
                     const uint64_t bytes=sizeof mark[MARKS-1].span[l];
                     const int start=(hold-WINDOW)&(RING-1), head=RING-start<WINDOW?RING-start:WINDOW;
@@ -2282,7 +2306,7 @@ static int read_text(const int *w, int at, int n, int end, bool resumed, bool ma
             if (!off) { if (tell_shown) tell_shown(tell_shown_to, "prefill_display", at + many * i / todo_n, end); stopped = stop_asked && stop_asked(stop_from); }
             if (!todo[i].whole || stopped) continue; if (tile_begun > 0) breathe(tile_begun); tile_begun = clock_ms(); tile_wait(tile_names[i & 1]); use_set(i & 1); ms_first += 1e3 * (tile_names[i & 1].GPUEndTime - tile_names[i & 1].GPUStartTime); if (tile_done[i & 1]) ms_second += 1e3 * (tile_done[i & 1].GPUEndTime - tile_done[i & 1].GPUStartTime); tiles_read++;
             double c_ = clock_ms(), c2; tile_flag = flag_said + 1; if (!read_all && at + off + k > exact_to) read_rule(l, k, w, at + off, end, off / ROWS_T); c2 = clock_ms(); ms_part[0] += c2 - c_; c_ = c2; tile_serve(l, k); c2 = clock_ms(); ms_part[1] += c2 - c_; c_ = c2; tend(); c2 = clock_ms(); ms_part[2] += c2 - c_; c_ = c2; if (l + 1 < LAYERS) tile_experts(l, off, k);   tile_done[i & 1] = run; post(); c2 = clock_ms(); ms_part[3] += c2 - c_; c_ = c2;
-            if (!read_all && at + off + k > exact_to && l + 1 < 20) read_ahead(l + 1, k, w, at + off, end, off / ROWS_T); c2 = clock_ms(); ms_part[4] += c2 - c_; memory_look(i & 1);
+            if (todo[i].ahead) read_ahead(l + 1, k, w, at + off, end, off / ROWS_T); c2 = clock_ms(); ms_part[4] += c2 - c_; memory_look(i & 1);
         }
         id<MTLCommandBuffer> end_ = run; post(); tile_wait(end_); use_set(0); orders_gone(); if (stopped) break;
         if (hold) {
@@ -2309,16 +2333,16 @@ static int read_text(const int *w, int at, int n, int end, bool resumed, bool ma
 static double wide_gpu[5];
 static void wide_rows(int at, int n) {
     ng_text = history; ng_now ^= 1; stretch_words(ng_now, at, n); ng_n[ng_now ^ 1] = 0; for (int r = 0; r < n; r++) { row_into(at + r, (float *)at_(c_streams) + (uint64_t)r * STATE); ngram_next(); }
-    memory_look(-1); in_tiles = wide_now = true; list_base = 0; tile_sees = false; use_set(0); const double begun = clock_ms(); for (int r = 0; r < ROWS; r++) row_worth[r] = 1, row_reach[r] = wide_worth;
+    memory_look(-1); in_tiles = true; list_base = 0; tile_sees = false; use_set(0); const double begun = clock_ms(); for (int r = 0; r < ROWS; r++) row_worth[r] = 1, row_reach[r] = wide_worth;
     static id<MTLCommandBuffer> before; before = nil;
     for (int l = 0; l < LAYERS; l++) {
         if (l == 1 || l == 14) while (ng_have[ng_now][l == 14] < n) { tend(); ngram_next(); }
-        if (l >= 37) copy(c_streams, 0, draft_sees, (uint64_t)(l - 37) * TILE * STATE * 4, STATE * (uint32_t)n);
-        tile_first(l, at, 0, n, false); tile_second(l, at, 0, n); id<MTLCommandBuffer> names = run; post(); tile_wait(names); wide_gpu[0] += 1e3 * (names.GPUEndTime - names.GPUStartTime); if (before) wide_gpu[1] += 1e3 * (before.GPUEndTime - before.GPUStartTime), wide_gpu[2] += 1e3 * (names.GPUStartTime - before.GPUEndTime); wide_gpu[4]++; const double z_ = clock_ms();
+        if (d_on && l >= 37) draft_take(c_streams, l, 0, 0, n);
+        tile_first(l, at, 0, n, false); tile_second(l, at, 0, n, false); id<MTLCommandBuffer> names = run; post(); tile_wait(names); wide_gpu[0] += 1e3 * (names.GPUEndTime - names.GPUStartTime); if (before) wide_gpu[1] += 1e3 * (before.GPUEndTime - before.GPUStartTime), wide_gpu[2] += 1e3 * (names.GPUStartTime - before.GPUEndTime); wide_gpu[4]++; const double z_ = clock_ms();
         tile_flag = flag_said + 1; asked_by(l, n, (const int32_t *)at_(picked), (const float *)at_(picked_weight), fminf(1, 8.f / (float)n)); for (int r = 0; r < n && !wait_for_all; r += ROWS) leave_out(l, r, n - r < ROWS ? n - r : ROWS);
         tile_serve(l, n); tend(); tile_experts(l, 0, n); before = run; post(); wide_gpu[3] += clock_ms() - z_;
     }
-    id<MTLCommandBuffer> end_ = run; post(); tile_wait(end_); orders_gone(); in_tiles = wide_now = false; ng_n[0] = ng_n[1] = 0; open_layer = LAYERS; box_ticket = flag_said / 2 + 1; breathe(begun);
+    id<MTLCommandBuffer> end_ = run; post(); tile_wait(end_); orders_gone(); in_tiles = false; ng_n[0] = ng_n[1] = 0; open_layer = LAYERS; box_ticket = flag_said / 2 + 1; breathe(begun);
 }
 
 static struct { uint8_t *at; uint64_t bytes, data, many; const uint8_t *list; id<MTLBuffer> b, work; bool open; } eye;
@@ -2542,6 +2566,43 @@ int ds4_session_reach(ds4_session *s, int common, int count) {
     for (int i = 0; i < MARKS; i++) if (mark[i].at <= common && mark[i].at > to) to = mark[i].at;
     return to;
 }
+
+static struct { int to, from, n; } taken[256]; static int taken_n, taken_end, take_least = 1024; static uint64_t rows_taken; static typeof(mark[0]) *taken_mark; static uint8_t *taken_rows[OWNERS][2]; static talk *taken_for;
+static int taken_begins(const ds4_tokens *p, int common) {
+    if (pictures || !take_least || p->len + take_least > history_n || (taken_for && taken_for != now_talk)) return 0; int m = -1, best = 0; taken_n = 0;
+    for (int below = history_n + 1; best < 24; below = mark[m].at) {
+        m = -1; best = 0; for (int i = 0; i < MARKS - 1; i++) if (mark[i].at < below && mark[i].at > common + take_least && (m < 0 || mark[i].at > mark[m].at)) m = i; if (m < 0) return 0;
+        for (int x = p->len, e = mark[m].at, k; x > common + take_least; x--) { for (k = 0; k < 256 && p->v[x - 1 - k] == history[e - 1 - k]; k++); if (k > best) best = k, taken_end = x; }
+    }
+    int i = taken_end, j = mark[m].at;
+    while (taken_n < 256) {
+        int n = 0; while (n < i - common && n < j && p->v[i - 1 - n] == history[j - 1 - n]) n++;
+        if (n) taken[taken_n++] = (typeof(taken[0])){i - n, j - n, n}; i -= n; j -= n; if (i < common + 16) break;
+        int d = 1; for (; d < 16384 && d < j - 16; d++) if (!memcmp(history + j - d - 16, p->v + i - 16, 64)) break;
+        if (d >= 16384 || d >= j - 16 || (j - d - i & 1)) break; j -= d;
+    }
+    if (!taken_n || (taken[0].from - taken[0].to & 1) || taken_end - i < take_least) return 0;
+    taken_mark = malloc(sizeof *taken_mark); *taken_mark = mark[m]; taken_for = now_talk; j = taken[taken_n - 1].from;
+    for (int o = 0; o < OWNERS; o++) for (int x = 0; x < 2; x++) { const size_t first = o == 3 ? j : j >> 1, z = o == 3 ? mark[m].at : (mark[m].at + 1) >> 1, b = x ? 2 * INDEX : 2 * KEYVALUE; taken_rows[o][x] = malloc((z - first) * b); memcpy(taken_rows[o][x], (uint8_t *)at_(x ? long_index[o] : long_kv[o]) + first * b, (z - first) * b); }
+    return i;
+}
+static void row_turned(float *x, int by, const float *speed) { for (int a = 0; a < 32; a++) { const double t = -(double)by * speed[a]; const float c = (float)cos(t), s = (float)sin(t), re = x[2 * a], im = x[2 * a + 1]; x[2 * a] = re * c - im * s; x[2 * a + 1] = re * s + im * c; } }
+static void taken_done(void) { free(taken_mark); taken_mark = NULL; for (int o = 0; o < 2 * OWNERS; o++) free(taken_rows[o / 2][o & 1]), taken_rows[o / 2][o & 1] = NULL; taken_for = NULL; }
+static void rows_moved(void) {
+    float x[64], turned[64]; const int below = taken[taken_n - 1].from;
+    for (int s = taken_n - 1; s >= 0; s--) {
+        const int to = taken[s].to, by = taken[s].from - to, n = taken[s].n; for (int a = 0; a < 32; a++) turned[2 * a] = 1, turned[2 * a + 1] = 0; row_turned(turned, by, speed_far);
+        for (int o = 0; o < OWNERS; o++) for (int r = o == 3 ? to : to >> 1, z = o == 3 ? to + n : (to + n + 1) >> 1, d = o == 3 ? by : by / 2; r < z; r++) for (int j = 0; j < 2; j++) {
+            const int wide = j ? INDEX : KEYVALUE; __fp16 *y = (__fp16 *)at_(j ? long_index[o] : long_kv[o]) + (size_t)r * wide; memcpy(y, taken_rows[o][j] + (size_t)(r + d - (o == 3 ? below : below >> 1)) * wide * 2, 2 * (size_t)wide); y += wide - 64;
+            for (int a = 0; a < 64; a += 2) { const float re = y[a], im = y[a + 1]; y[a] = re * turned[a] - im * turned[a + 1]; y[a + 1] = re * turned[a + 1] + im * turned[a]; }
+        }
+        rows_taken += (uint64_t)n;
+    }
+    const int by = taken[0].from - taken[0].to; for (int i = 0; i < MARK_KV; i++) for (int j = 0; j < WINDOW; j++) {
+        uint16_t *y = taken_mark->kv[i][j] + KEYVALUE - 64; for (int a = 0; a < 64; a++) { const uint32_t b = (uint32_t)y[a] << 16; memcpy(x + a, &b, 4); } row_turned(x, by, i < LAYERS ? speeds(i) : speed_near);
+        for (int a = 0; a < 64; a++) { uint32_t b; memcpy(&b, x + a, 4); b += 0x7fff + (b >> 16 & 1); y[a] = (uint16_t)(b >> 16); } }
+    history_n = taken_end; const int m = mark_here(); memcpy(mark[m].kv, taken_mark->kv, sizeof mark[m].kv); memcpy(mark[m].pool, taken_mark->pool, sizeof mark[m].pool); transfer_mark(m, true); the_session.live = false; next_sure = -1; odds_n = 0; taken_done();
+}
 static int sync_words(ds4_session *s, const ds4_tokens *p, char *err, size_t n) {
     if (p->len >= s->ctx) return say_error(err, n, "the text has %d tokens, the context %d", p->len, s->ctx); if (p->len < 1) return say_error(err, n, "nothing to read");
     int common = ds4_session_common_prefix(s, p);
@@ -2552,6 +2613,7 @@ static int sync_words(ds4_session *s, const ds4_tokens *p, char *err, size_t n) 
     }
     if (common == p->len && common == history_n) { odds_wanted(s); return 0; }
     if (common == p->len) common--;
+    const int take = taken_begins(p, common);
     int from = common < history_n || !s->live ? go_back(common) : common;
     if (seam) { restore_windows(seam); from=seam; }
     const bool cut_text = from < history_n, replaced_message = common < own_from;
@@ -2559,8 +2621,8 @@ static int sync_words(ds4_session *s, const ds4_tokens *p, char *err, size_t n) 
     pending_at = next_sure = -1; history_n = from; for (int i = 0; i < pictures; i++) if (picture[i].at + picture[i].n > from && !picture[i].rows) return say_error(err, n, "the picture has to be looked at again"); memcpy(history + from, p->v + from, sizeof(int) * (size_t)(p->len - from));
     if (tell_read) tell_read(tell_read_to, "prefill_chunk", from, p->len); known_words(from);
 
-    int fork_at = 0; if (cut_text && !pictures && replaced_message && common < p->len - 1 && common - from > HALF_T + 2) { int k = p->len - 1; while (k > from + HALF_T + 2 && k >= p->len - HALF_T && history[k] != USER) k--; if (k > from + HALF_T + 2 && k < common && history[k] == USER) { if (k == now_talk->branched_at) fork_at = k; now_talk->branched_at = k; } }
-    if (!read_from(from, fork_at ? fork_at : p->len, seam != 0, true) || (fork_at && !read_from(fork_at, p->len, false, true))) { prefix_only(history_n); known_words(0); say_error(err,n,"interrupted"); return DS4_SESSION_SYNC_INTERRUPTED; }
+    int fork_at = 0; if (!take && cut_text && !pictures && replaced_message && common < p->len - 1 && common - from > HALF_T + 2) { int k = p->len - 1; while (k > from + HALF_T + 2 && k >= p->len - HALF_T && history[k] != USER) k--; if (k > from + HALF_T + 2 && k < common && history[k] == USER) { if (k == now_talk->branched_at) fork_at = k; now_talk->branched_at = k; } }
+    if ((from < (take ? take : p->len) && !read_from(from, take ? take : fork_at ? fork_at : p->len, seam != 0, true)) || (take && (rows_moved(), history_n < p->len) && !read_from(history_n, p->len, false, true)) || (fork_at && !read_from(fork_at, p->len, false, true))) { if (taken_for == now_talk) taken_done(); prefix_only(history_n); known_words(0); say_error(err,n,"interrupted"); return DS4_SESSION_SYNC_INTERRUPTED; }
     known_words(from); if (common > from) prefix_only(common); for (int i = common; i < history_n; i++) word_noted(i, NULL); listings_noted(common, history_n); own_from = history_n; mark_here(); if (tell_read) tell_read(tell_read_to, "prefill_chunk", p->len, p->len); return 0;
 }
 int ds4_session_sync_multimodal(ds4_session *s, const ds4_tokens *p, const ds4_vision_span *v, size_t c, char *err, size_t n) { TURN(s);

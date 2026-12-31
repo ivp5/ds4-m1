@@ -7259,6 +7259,7 @@ static bool agent_parse_bool_default(const char *s, bool def) {
 #define AGENT_COMPACT_TAIL_CAP_TOKENS 50000
 #define AGENT_COMPACT_SUMMARY_MAX_TOKENS 4096
 #define AGENT_COMPACT_THINK_MAX_TOKENS 4096
+#define AGENT_COMPACT_UNREAD_TOKENS 4096
 
 typedef struct {
     size_t start;
@@ -10879,7 +10880,8 @@ static int agent_compact_clean_tail(ds4_tokens *t, int start, int end,
                  * omits both tags, DeepSeek uses a bare close, and Qwen
                  * and GLM use an empty pair for a direct answer. */
                 bool clipped = open < start;
-                if (i >= start) write = clipped ? start : open + (empty_pair ? 1 : 0);
+
+                if (i >= start) write = clipped ? start : open + (empty_pair || (write - open & 1) ? 1 : 0);
                 open = -1;
                 if (i >= start && (clipped || h->mistral_result_end.len)) continue;
             }
@@ -10987,6 +10989,9 @@ static bool agent_worker_compact_transcript(agent_worker *w, const char *reason,
         "\n\x1b[1;95mCOMPACTING\x1b[0m %s: summarizing durable task state\n",
         reason && reason[0] ? reason : "context");
 
+    int read_to = keep_call ? 0 : ds4_session_common_prefix(w->session, &w->transcript);
+    if (read_to < bottom && ds4_token_is_stop(w->engine, w->transcript.v[read_to])) read_to++;
+    const bool unread = read_to > sys.len && bottom - read_to > AGENT_COMPACT_UNREAD_TOKENS;
     char *prompt_text = agent_compact_make_prompt(reason);
     ds4_tokens summary_suffix = {0};
     ds4_chat_append_message(w->engine, &summary_suffix, "user", prompt_text);
@@ -10997,7 +11002,7 @@ static bool agent_worker_compact_transcript(agent_worker *w, const char *reason,
      * an empty pair rather than forcing an unrelated first token. */
     int prefix_limit = ctx - summary_suffix.len - summary_budget - 1;
     if (mistral) prefix_limit -= 2;
-    int summary_bottom = history.len;
+    int summary_bottom = unread ? read_to : history.len;
     if (summary_bottom > prefix_limit) summary_bottom = prefix_limit;
     summary_bottom = agent_compact_image_boundary(w->images.spans, w->images.count,
                         ds4_engine_is_glm_dsa(w->engine), summary_bottom);
@@ -11232,6 +11237,7 @@ static bool agent_worker_compact_transcript(agent_worker *w, const char *reason,
             "[Verbatim tail of the previous conversation; it may begin mid-message.]\n");
     }
     agent_free_chat_headers(&headers);
+    if (!open_assistant && (tail_start - compacted.len & 1)) ds4_tokenize_text(w->engine, "\n", &compacted);
     const int tail_dst_start = compacted.len;
     if (open_assistant && resumed_start < 0)
         resumed_start = tail_dst_start + resume - tail_start;

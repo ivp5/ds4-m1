@@ -5,6 +5,7 @@ To update: `git pull`, then `make deepseek-setup`. Only new or changed model fil
 ## 31 December 2026
 
 - **Long sessions:** when the context is full, the agent sums up the conversation at its normal writing speed. Before, it wrote that summary one token at a time: 44 seconds for 737 tokens.
+- **When the context is full, the pause is much shorter,** and the model still knows what it was doing. The part of the conversation the agent keeps is taken along, no longer read again: at 200,000 tokens that saves over a minute each time. A large file that arrives at that moment is read once, not twice.
 - Fixed: `/local` after a start with `--api` opens the model.
 - **About 2% faster writing:** three steps of the GPU's work were made shorter. The answers stay the same, bit for bit.
 - Speed measured again with free memory in use: whole agent sessions write 40–45 tok/s.
