@@ -1,20 +1,23 @@
+<p align="center">
+  <img src="m1max/pictures/top.webp" width="100%" alt="A whale of glass swims out of a MacBook. DeepSeek V4.1 Flash 1214: 263 GB on disk, 64 GB of RAM. Writes 40 to 45 tokens a second, reads 250, fixed 13 of 15 bugs (the full model: 14), 200,000 tokens of context.">
+</p>
+
 # ds4-m1
 
-**DeepSeek V4.1 Flash 1214 as a coding agent and local server on one 64 GB Mac.**
+**A very large AI model that works on your code, on a Mac with 64 GB of memory.** It is DeepSeek V4.1 Flash 1214, with 552 billion parameters. Talk to it in the terminal, or use it from Claude Code, Codex and OpenCode. After the download it works offline.
 
-The model's experts take 137 GB at 2 bits a weight. The engine keeps the ones in use in memory and reads the others from the SSD. The agent and the server are those of [antirez/ds4](https://github.com/antirez/ds4).
-
-| On an M1 Max with 64 GB | |
+| | |
 | --- | --- |
-| Writes | **40–45 tok/s** in agent sessions |
-| Reads | **250–280 tok/s** |
-| Real bugs fixed from a one-sentence report | **16 of 17**, in 1.5 to 15 minutes each |
-| Endless loops it leaves by itself | **9 of 10** recorded ones |
-| Context | **200,000 tokens** |
+| **Fixes bugs** | 13 of 15 new bug reports from real projects, about 4 minutes each. The full model on a server fixed 14. |
+| **Speed** | writes 40–45 tokens per second, reads about 250 |
+| **Long work** | keeps 200,000 tokens in view, several hundred pages of text or code |
+| **Loops** | When it starts repeating itself, it gets out on its own: 9 of 10 recorded cases. |
 
 ## Start
 
-**You need** an M1 Max with 64 GB, macOS 27, 270 GB free on the internal SSD, and Apple's command line tools (`xcode-select --install`).
+**You need** a Mac with an M1 Max and 64 GB of memory, macOS 27, 270 GB of free disk space, and Apple's command line tools (`xcode-select --install`). Other Macs have not been tried.
+
+**Install:**
 
 ```sh
 git clone https://github.com/ivp5/ds4-m1.git
@@ -22,63 +25,58 @@ cd ds4-m1
 make deepseek-setup
 ```
 
-This builds the programs, downloads the [model](https://huggingface.co/ivp5/DeepSeek-V4.1-Flash-1214-ds4m1) (260 GB, can be interrupted) and checks every file.
+This downloads 260 GB. You can stop it and go on later.
 
-**The agent,** in your project's directory:
+**Use it,** in the folder of your project:
 
 ```sh
 ~/ds4-m1/m1max/ds4-agent --ctx 200000
 ```
 
-Say what you want in plain words. `/help` lists the commands, Ctrl+C stops it.
+Then say what you want in plain words, for example: *"The export button does nothing when the list is empty. Please fix it."*
 
-**The server,** for [Claude Code, Codex, OpenCode](m1max/README.md#clients) or your own program:
+**As a server** for [Claude Code, Codex, OpenCode](m1max/README.md#clients) or your own programs:
 
 ```sh
 ~/ds4-m1/m1max/ds4-server --port 8000 --ctx 200000
 ```
 
-**To update:**
-
-```sh
-git pull
-make deepseek-setup
-```
-
-## New on 31 December 2026
-
-- **Uses free memory while it runs:** close a large program and the engine loads more experts. Before, it kept the number it had started with. With twice as many it writes 5–8% faster, reads 15% faster and is closer to the full model.
-- **Closer to the full model:** the beginning of every conversation is now read in full, and so are the agent's own instructions. The model is 0.08 nats per token away from the full one, 0.10 before. A new conversation starts up to three seconds later.
-- **Long sessions:** when the context is full, the pause is over a minute shorter at 200,000 tokens, and the model still knows what it was doing.
-- **Writes about 5% faster.**
-
-On 30 December: your own words are read in full, long conversations are read the way the model was trained to, and with little memory it waits and keeps your conversation.
-
-[All changes](m1max/CHANGES.md)
-
-## Options
-
-| Option | Default | |
-| --- | --- | --- |
-| `--ctx N` | 100,000 | tokens a conversation can hold (server: 32,768) |
-| `--skip-negligible` | on | leaves out experts that hardly matter; about twice as fast |
-| `--trash` | on | `rm` in the model's commands moves files to the Trash |
-| `/vision` | on | to show it a picture, name the file |
-| `--batch` | off | one script per step instead of single tool calls; faster, [experimental](m1max/README.md#--batch-on) |
-| `--keep-experts` | off | keeps the experts in memory after quitting, for a faster next start |
-| `--inside` | off | logs what goes on inside to `~/.ds4/inside.log` |
-| `--batched-session N` | 1 | server: [N conversations at once](m1max/README.md#several-conversations) |
-| `/defused`, `/blackfrost` | off | [two experiments](m1max/README.md#defused-and-blackfrost) |
+**Update:** `git pull`, then `make deepseek-setup`.
 
 ## Good to know
 
-- Say what you expect. When a report can mean two things, it guesses instead of asking.
-- Built for one machine. Nothing but an M1 Max with 64 GB has been measured.
-- Close other large programs: they take the memory the experts need. You need not restart the engine for it.
+- Say what you expect. When a request can mean two things, it guesses.
+- Close other large programs. The more memory is free, the faster and better it works.
 - Run the agent or the server, not both at once.
-- Check its work, as with any model.
+- Check its work, as with any AI.
 
-**More:** [speed, quality, loops, how it fits in 64 GB](m1max/README.md)
+## Options
+
+| Option | Normally | |
+| --- | --- | --- |
+| `--ctx N` | 100,000 (server: 32,768) | how many tokens a conversation can hold |
+| `--think-level N` | 50 | how long it thinks, 1 to 100; `/think N` while it runs |
+| `--skip-negligible` | on | leaves out the parts of the model that hardly matter; twice as fast |
+| `--trash` | on | files the model deletes go to the Trash |
+| `/vision` | on | to show it a picture, name the file |
+| `--keep-experts` | off | keeps the model in memory after you quit, for a faster next start |
+| `--batched-session N` | 1 | server: [several conversations at once](m1max/README.md#several-conversations) |
+| `--batch` | off | [experimental](m1max/README.md#--batch-on): one script per step instead of single commands |
+| `/defused`, `/blackfrost` | off | [experimental](m1max/README.md#defused-and-blackfrost): meant to decline less often |
+| `--inside` | off | writes a log of its inner work to `~/.ds4/inside.log` |
+
+`/help` lists the commands of the agent, Ctrl+C stops it.
+
+## New
+
+**31 December 2026**
+
+- **Faster by default:** it thinks a little less and fixes just as many bugs, in about 30% less time.
+- **Uses free memory while it runs:** close a large program and it gets faster and better.
+- **Closer to the full model:** the beginning of every conversation is now read with the whole model.
+- **Long sessions:** when the context is full, the pause is over a minute shorter.
+
+[All changes](m1max/CHANGES.md)
 
 ## The rest of this repository
 
