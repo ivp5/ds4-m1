@@ -52,8 +52,30 @@ To fit into 64 GB, the model had to be made smaller. We compared the small versi
 </p>
 
 - **Bug reports:** 15 real bugs from open-source projects that neither model had been tried on before. Every report described the problem in a few sentences. Tests written by the project's authors decided whether a bug was fixed.
-- **Time:** this version took 4 minutes on average per bug report.
+- **Time per bug report, on average:** this version on a Mac 4 minutes, the full model in the cloud 2 minutes.
 - **Amount of text:** the full model wrote about 1.3 times as much as this version per bug report.
+
+## How does this version compare with other small versions?
+
+**Among the versions for 64 GB of memory, this version is the closest to the full model.** The numbers come from the public [QuantMark](https://github.com/kindlingai/quantmark) test.
+
+<p align="center">
+  <img src="m1max/pictures/compare.webp" width="100%" alt="How often a version picks the next word that the full model would pick. Versions for 64 GB: this version 86%, Unsloth UD-IQ1_M 85%, Unsloth UD-IQ1_S 82%. Versions for 92 to 128 GB: Unsloth UD-Q2_K_XL 90%, Unsloth UD-IQ2_XXS 87%, SAGE REXL3 1.55 82%. Versions for 190 GB and more: SAGE REXL3 2.84 92%, FITQ2 2.60 91%.">
+</p>
+
+**Choose this version** if you have a Mac with 64 GB. This version is
+
+- closer to the full model than 15 of the 17 other versions of similar or smaller size, SAGE REXL3 1.55 for 128 GB included
+- proven at work: 13 of 15 real bugs fixed, only one fewer than the full model
+- complete: one command installs the model, a coding agent and a server
+
+**Choose another version** if you have
+
+- **190 GB of GPU memory or more:** [FITQ2](https://huggingface.co/Morrowmake/DeepSeek-V4.1-Flash-1214-FITQ2-2.60bpw) and [SAGE REXL3 2.84](https://huggingface.co/vcruz305/DSV4.1-Flash-1214-SAGE-REXL3-2.84bpw) are closer to the full model.
+- **a PC or another Mac:** the versions of [Unsloth](https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1214-GGUF) run with llama.cpp on Windows, Linux and macOS.
+- **an M5 Mac with 64 GB:** [MacSeek](https://github.com/ideateam/MacSeek) reads about twice as fast on an M5 Pro as this version on an M1 Max.
+
+[How everything was measured](m1max/README.md#quality)
 
 ## Good to know
 

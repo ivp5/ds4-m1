@@ -30,13 +30,60 @@ Two models got 15 reports about real bugs in open-source projects. Neither model
 | --- | --- | --- |
 | Bugs fixed | **13 of 15** | **14 of 15** |
 
-- **Time:** this version took 4 minutes on average per report. The limit was 10 minutes.
+- **Time per report, on average:** this version on a Mac 4 minutes, the full model in the cloud 2 minutes. The limit was 10 minutes.
 - **Amount of text:** the full model wrote about 1.3 times as much as this version per report.
 - **How sure is the result?** 15 reports show large differences only. A repeated test could easily end with one or two bugs more or fewer for either model.
 
 ### Unusual instructions
 
 We asked questions with a rule that goes against habit, in the middle of a coding session. This version followed the rule in 112 of 118 answers. The full model followed the rule in 122 of 130 answers.
+
+### Distance to the full model
+
+The public [QuantMark](https://github.com/kindlingai/quantmark) test has 70 texts with 71,874 tokens. The test counts how often a small version and the full model agree on the most likely next token.
+
+| Version | Memory named by the maker | Agreement with the full model |
+| --- | --- | --- |
+| **This version** | **64 GB** | **85.6%** |
+| [Unsloth UD-IQ1_M](https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1214-GGUF) | 64 GB | 84.6% |
+| [Unsloth UD-IQ1_S](https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1214-GGUF) | 64 GB | 81.6% |
+| [Unsloth UD-Q2_K_XL](https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1214-GGUF) | 92 GB | 89.7% |
+| [Unsloth UD-IQ2_XXS](https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1214-GGUF) | 92 GB | 87.2% |
+| [SAGE REXL3 1.55](https://huggingface.co/vcruz305/DSV4.1-Flash-1214-SAGE-REXL3-1.55bpw) | 128 GB | 82.2% |
+| [EXLR8 K2](https://huggingface.co/kindlingai/deepseek-v4.1-flash-1214-exlr8) | 145 GB of weights | 87.4% |
+| [FITQ2 2.60](https://huggingface.co/Morrowmake/DeepSeek-V4.1-Flash-1214-FITQ2-2.60bpw) | 189 GB on the GPU | 91.2% |
+| [SAGE REXL3 2.84](https://huggingface.co/vcruz305/DSV4.1-Flash-1214-SAGE-REXL3-2.84bpw) | two machines with 128 GB each | 91.6% |
+
+<details>
+<summary><b>All tested versions of similar or smaller size</b></summary>
+
+| Version | Weights without the Engram table | Agreement with the full model |
+| --- | --- | --- |
+| [EXLR8 K2](https://huggingface.co/kindlingai/deepseek-v4.1-flash-1214-exlr8) | 145 GB | 87.4% |
+| [Unsloth UD-IQ2_XXS](https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1214-GGUF) | 165 GB | 87.2% |
+| **This version** | 145 GB | **85.6%** |
+| [Project Maya-S](https://huggingface.co/peasantsmith/DeepSeek-V4.1-Flash-1214-Maya-GGUF) | 149 GB | 84.9% |
+| [Xylolabs 256GB](https://huggingface.co/Xylolabs/DeepSeek-V4.1-Flash-1214-GGUF) | 159 GB | 84.7% |
+| [Unsloth UD-IQ1_M](https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1214-GGUF) | 140 GB | 84.6% |
+| [magnitudedev IQ2_XXS](https://huggingface.co/magnitudedev/DeepSeek-V4.1-Flash-1214-GGUF) | 138 GB | 84.1% |
+| [ISTA-DASLab GSQ-RCO IQ2_XXS](https://huggingface.co/ISTA-DASLab/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF) | 139 GB | 82.9% |
+| [AtomicChat AD-IQ1_M](https://huggingface.co/AtomicChat/DeepSeek-V4.1-Flash-1214-GGUF) | 151 GB | 82.8% |
+| [SAGE REXL3 1.55](https://huggingface.co/vcruz305/DSV4.1-Flash-1214-SAGE-REXL3-1.55bpw) | 117 GB | 82.2% |
+| [AtomicChat GSQ-RCO IQ2_XXS](https://huggingface.co/AtomicChat/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF) | 138 GB | 82.0% |
+| [Unsloth UD-IQ1_S](https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1214-GGUF) | 122 GB | 81.6% |
+| [kaitchup dondon IQ1_S](https://huggingface.co/kaitchup/DeepSeek-V4.1-Flash-1214-dondon-GGUF) | 121 GB | 80.3% |
+| [ISTA-DASLab GSQ-RCO IQ1_M](https://huggingface.co/ISTA-DASLab/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF) | 121 GB | 79.8% |
+| [Project Maya-XS](https://huggingface.co/peasantsmith/DeepSeek-V4.1-Flash-1214-Maya-GGUF) | 117 GB | 79.7% |
+| [Mia-AiLab EXL3 1.55](https://huggingface.co/Mia-AiLab/DeepSeek-V4.1-Flash-1214-One-DGX-Spark) | 116 GB | 79.7% |
+| [AtomicChat GSQ-RCO IQ1_M](https://huggingface.co/AtomicChat/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF) | 121 GB | 79.4% |
+| [ISTA-DASLab GSQ-RCO IQ1_S](https://huggingface.co/ISTA-DASLab/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF) | 104 GB | 75.1% |
+
+EXLR8 K2 needs 145 GB of GPU memory. Unsloth names 92 GB of memory for UD-IQ2_XXS.
+
+</details>
+
+- **This version** was measured by us on an M1 Max with 64 GB. The program wrote the texts as in normal use: most experts on the SSD, unimportant experts left out.
+- **All other versions** were measured by QuantMark or by their makers with the whole model in memory. The numbers come from the [published results](https://github.com/kindlingai/quantmark/tree/main/public_receipts).
 
 ### Long texts
 
