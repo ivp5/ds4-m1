@@ -10,7 +10,7 @@ The model's experts take 137 GB at 2 bits a weight. The engine keeps the ones in
 | Reads | **250–280 tok/s** |
 | Real bugs fixed from a one-sentence report | **16 of 17**, in 1.5 to 15 minutes each |
 | Endless loops it leaves by itself | **9 of 10** recorded ones |
-| Context | **200,000 tokens** |
+| Server context | **Up to 1,048,576 tokens per conversation**, depending on available memory |
 
 ## Start
 
@@ -35,8 +35,10 @@ Say what you want in plain words. `/help` lists the commands, Ctrl+C stops it.
 **The server,** for [Claude Code, Codex, OpenCode](m1max/README.md#clients) or your own program:
 
 ```sh
-~/ds4-m1/m1max/ds4-server --port 8000 --ctx 200000
+~/ds4-m1/m1max/ds4-server --port 8000
 ```
+
+The server prints the context size it chose at startup. Check `/v1/models` for the limit to give your client, or set a fixed size with `--ctx 200000`.
 
 **To update:**
 
@@ -60,7 +62,7 @@ On 30 December: your own words are read in full, long conversations are read the
 
 | Option | Default | |
 | --- | --- | --- |
-| `--ctx N` | 100,000 | tokens a conversation can hold (server: 32,768) |
+| `--ctx N` | 100,000 for the agent, automatic for the server | tokens a conversation can hold |
 | `--skip-negligible` | on | leaves out experts that hardly matter; about twice as fast |
 | `--trash` | on | `rm` in the model's commands moves files to the Trash |
 | `/vision` | on | to show it a picture, name the file |

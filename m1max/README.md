@@ -59,7 +59,7 @@ Tested on ten recorded loops of 2 to 135 tokens: 9 of 10 were left. Repetitions 
 
 ## Clients
 
-Start the server, then run one of these in your project.
+Start the server, then run one of these in your project. The examples give the client a 200,000-token window. To use the full server window, replace `200000` with the `context_length` from `curl -s http://127.0.0.1:8000/v1/models`. Use a smaller value if the client has its own limit.
 
 Claude Code:
 
@@ -84,6 +84,10 @@ OPENCODE_CONFIG_CONTENT='{"provider":{"ds4":{"npm":"@ai-sdk/openai-compatible","
 - `--tool-advice` (on) adds one sentence behind a program's tools: call one only when it is wanted and its inputs are known. Right in 16 of 18 cases with it, in 12 without.
 
 ## Several conversations
+
+Without `--ctx`, `ds4-server` tries the model's full context (1,048,576 tokens for the 1214 pack). It reserves room for every conversation and the minimum expert cache. If memory is tight it reduces the window in steps of 1,024 tokens, down to 32,768. The limit stays fixed until restart. If the minimum will not fit, startup fails with exit code 77.
+
+Each full window needs about 3.16 GiB for its Metal buffers. A smaller window leaves more room for experts. Set `-c N` or `--ctx N` to choose an exact limit, including values below 32,768. The server will fail startup if it cannot fit that request.
 
 ```sh
 ~/ds4-m1/m1max/ds4-server --port 8000 --ctx 100000 --batched-session 2

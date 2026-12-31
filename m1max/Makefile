@@ -28,4 +28,9 @@ ds4_agent.o ds4_web.o ds4_server.o ds4_cli.o linenoise.o: CFLAGS += -include one
 engine.o: engine.m $(NEEDS)
 	$(CC) -O3 -mcpu=native -w -ffast-math -fobjc-arc -c -o $@ $<
 clean:
-	rm -f *.o *.d ds4-agent ds4-server ds4 trash/rm hands
+	rm -f *.o *.d ds4-agent ds4-server ds4 trash/rm hands test-context
+
+.PHONY: test-context
+test-context: test_context.m engine.m $(NEEDS) $(filter-out engine.o,$(FRONT))
+	$(CC) -O2 -mcpu=native -w -fobjc-arc -Wl,-dead_strip -o $@ test_context.m $(filter-out engine.o,$(FRONT)) $(LDLIBS)
+	./test-context
