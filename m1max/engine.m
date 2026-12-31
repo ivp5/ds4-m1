@@ -2110,7 +2110,8 @@ static bool quick_rule; static float read_more = 4;
 static const float read_worth[LAYERS] = {9.72e-4f, 6.89e-4f, 7.64e-4f, 1.48e-3f, 1.46e-3f, 1.33e-3f, 1.61e-3f, 1.69e-3f, 1.18e-3f, 1.14e-3f, 1.11e-3f, 1.08e-3f, 1.17e-3f, 1e-3f, 5.8e-4f, 2.03e-4f, 5.57e-4f, 5.02e-4f, 3.95e-4f, 5.72e-4f, 5.27e-4f, 1.96e-4f, 2.53e-4f, 6.93e-5f, 6.84e-5f, 7.08e-5f, 5.16e-5f, 2.46e-5f, 1.95e-5f,
     1.72e-5f, 1.29e-5f, 1.94e-5f, 1.57e-5f, 1.26e-5f, 1.54e-5f, 1.18e-5f, 6.81e-6f, 1.27e-6f, 5.75e-7f, 0};
 static bool read_all;
-bool ds4_whole; static int exact_to;
+bool ds4_whole; static int exact_to, exact_first = 1024;
+
 static bool is_blank[WORDS];
 static float part[PAIRS_T], bid[NAMES], mass[ROWS_T]; static uint8_t hot[NAMES];
 static int fetched[STRETCH / 256 + 1];
@@ -2425,7 +2426,7 @@ static bool read_from(int at, int n, bool resumed, bool may_pause) {
         odds_n=0; window_now=WINDOW; way_of_writing=what_is_written(from-1);
         for (int i=0;i<ROWS;i++) row_worth[i]=row_reach[i]=1;
         if (n-at<16) break;
-        const double started=clock_ms(); said_from=ds4_aside ? n : his_words(history,n); exact_to = 0; if (ds4_whole) while (exact_to < n && history[exact_to] != USER) exact_to++;
+        const double started=clock_ms(); said_from=ds4_aside ? n : his_words(history,n); exact_to = exact_first < n ? exact_first : n; if (ds4_whole) while (exact_to < n && history[exact_to] != USER) exact_to++;
         at=read_text(history,at,n-at-2,n,resumed,may_pause);
         if (at<0) {
             const int tile=now_talk->last_tile ? now_talk->last_tile : now_talk->interior, kept=may_pause && !pictures && tile>=from+!again ? tile : 0;

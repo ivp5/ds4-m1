@@ -47,7 +47,7 @@ make deepseek-setup
 
 ## New on 31 December 2026
 
-- **Closer to the full model:** the agent now reads its own instructions in full, once. In agent sessions it is 0.09 nats per token away from the full model, 0.11 before. The first start after this update takes a few seconds longer.
+- **Closer to the full model:** the beginning of every conversation is now read in full, and so are the agent's own instructions. The model is 0.08 nats per token away from the full one, 0.10 before. A new conversation starts up to three seconds later.
 - **Writes about 5% faster.**
 
 On 30 December: your own words are read in full, long conversations are read the way the model was trained to, and with little memory it waits and keeps your conversation.
