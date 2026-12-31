@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="m1max/pictures/top.webp" width="100%" alt="A whale of glass swims out of a MacBook. DeepSeek V4.1 Flash 1214: 263 GB on disk, 64 GB of RAM. Writes 40 to 45 tokens a second, reads 250, fixed 13 of 15 bugs (the full model: 14), 200,000 tokens of context.">
+  <img src="m1max/pictures/top.webp" width="100%" alt="A whale of glass swims out of a MacBook. DeepSeek V4.1 Flash 1214: 263 GB on disk, 64 GB of RAM. Writes 40 to 45 tokens a second, reads 250, fixed 29 of 31 bugs (the full model: 29), 200,000 tokens of context.">
 </p>
 
 # ds4-m1
@@ -8,7 +8,7 @@
 
 | | |
 | --- | --- |
-| **Fixes bugs** | 13 of 15 new bug reports from real projects, about 4 minutes each. The full model on a server fixed 14. |
+| **Fixes bugs** | 29 of 31 bug reports from real projects. The full model on a server also fixed 29. |
 | **Speed** | writes 40–45 tokens per second, reads about 250 |
 | **Long work** | keeps 200,000 tokens in view, several hundred pages of text or code |
 | **Loops** | When it starts repeating itself, it gets out on its own: 9 of 10 recorded cases. |
@@ -42,6 +42,16 @@ Then say what you want in plain words, for example: *"The export button does not
 ```
 
 **Update:** `git pull`, then `make deepseek-setup`.
+
+## How good is it?
+
+<p align="center">
+  <img src="m1max/pictures/evals.webp" width="100%" alt="The same tasks for this version on a Mac and for the full model on a server. Bug reports fixed: 29 of 31, full model 29 of 31. Rules kept after 60,000 tokens: 195 of 198, full model 192. Unusual rules followed: 112 of 118, full model 122 of 130. The same without thinking: 93 of 130, full model 107.">
+</p>
+
+- **It fixes as many bugs as the full model.** Each report was one sentence about a real bug in an open-source project. Hidden tests decided. 15 of the reports were completely new: here it fixed 13, in about 4 minutes each. The full model fixed 14.
+- **It needs fewer words.** For the same bugs the full model wrote about 1.5 times as much.
+- **Weak spot:** with thinking turned off, it follows unusual instructions less well. Normally thinking is on.
 
 ## Good to know
 
