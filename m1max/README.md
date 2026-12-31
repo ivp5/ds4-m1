@@ -1,65 +1,79 @@
 # Details
 
-[Speed](#speed) · [Quality](#quality) · [Loops](#loops) · [How it fits in 64 GB](#how-it-fits-in-64-gb) · [Clients](#clients) · [Several conversations](#several-conversations) · [--batch on](#--batch-on) · [/defused and /blackfrost](#defused-and-blackfrost) · [Memory](#memory) · [Setup](#setup) · [Files](#files)
+[Speed](#speed) · [Quality](#quality) · [Loops](#loops) · [How the model fits in 64 GB](#how-the-model-fits-in-64-gb) · [Clients](#clients) · [Several conversations](#several-conversations) · [--batch on](#--batch-on) · [/defused and /blackfrost](#defused-and-blackfrost) · [Memory](#memory) · [Setup](#setup) · [Files](#files)
 
-To start, see the [front page](../README.md). What changed when: [CHANGES.md](CHANGES.md).
+First visit? Start with the [front page](../README.md). All changes by date: [CHANGES.md](CHANGES.md).
 
 ## Speed
 
-Whole agent sessions, 31 December 2026, with the memory to itself:
+Measured in whole coding sessions on an M1 Max with 64 GB, December 2026:
 
-| | tok/s |
+| What the model does | Tokens per second |
 | --- | --- |
-| Writing, all of it | 40–45 |
-| Thoughts | 34–38 |
-| Tool calls | 40–50 |
-| Answers to you | 41–46 |
-| Reading 1,000 tokens | 253–257 |
-| Reading 12,500 tokens | 276 |
+| writes, average of a session | 40–45 |
+| writes its thoughts | 34–38 |
+| writes commands and code changes | 40–50 |
+| writes answers to you | 41–46 |
+| reads 1,000 tokens | 253–257 |
+| reads 12,500 tokens | 276 |
 
-- The GPU's clock decides most of it: 3.0 to 3.6 tok/s per 100 MHz.
-- Long conversations are as fast as short ones, up to the 90,000 tokens measured. An earlier version fell from 43 to 34 tok/s.
-- Experts that hardly matter are left out. With `--skip-negligible off` it writes about half as fast.
+- **Long conversations:** after 90,000 tokens the model writes almost as fast as at the start of a conversation. 90,000 tokens is the longest conversation in which we measured the speed.
+- **What is left out:** the model consists of 15,360 parts, called experts. The engine leaves out experts that hardly matter for the next word. The option `--skip-negligible off` uses every expert and halves the writing speed.
 
 ## Quality
 
-**Real bugs.** One sentence such as a user would write, no test, file or function named, 15 minutes, one try. 16 of 17 were fixed, with the project's tests for that part still passing: three in [sqlglot](https://github.com/tobymao/sqlglot), two each in [dulwich](https://github.com/jelmer/dulwich), [tinydb](https://github.com/msiemens/tinydb), [pyparsing](https://github.com/pyparsing/pyparsing) and [marked](https://github.com/markedjs/marked), one each in [markdown-it-py](https://github.com/executablebooks/markdown-it-py), [more-itertools](https://github.com/more-itertools/more-itertools), [tomlkit](https://github.com/python-poetry/tomlkit), [pygments](https://github.com/pygments/pygments) and [peewee](https://github.com/coleifer/peewee). A second one in peewee it explained and did not fix. The unquantized model, in the same agent on a server, fixed 15 of 16 and wrote 1.7 times as much. Five longer ones with `--think-level 50`: four fixed in 4 to 8.5 minutes; the fifth still had four failing tests when the time was up.
+### Bug fixing
 
-**It does not ask.** When a report can mean two things, it guesses, sometimes for minutes. Say what you expect.
+Two models got 31 reports about real bugs in open-source projects. Every report was one sentence that says what goes wrong, for example: *"dulwich: asking a pack for its bitmap blows up when the pack simply has none."* Both models worked in the ds4 coding agent, with equal settings and one attempt per report. A bug counts as fixed when the tests written by the project's authors pass. Neither model saw those tests.
 
-**Distance to the full model,** on 1,836 tokens the full model wrote itself, in nats per token, with other large programs running:
+| Reports | This version on a 64 GB Mac | Full model through OpenCode Go |
+| --- | --- | --- |
+| 16 reports that we also used during development | 16 fixed | 15 fixed |
+| 15 reports that had never been used before | 13 fixed | 14 fixed |
+| all 31 reports | **29 fixed** | **29 fixed** |
 
-| | |
-| --- | --- |
-| All of them | 0.08 |
-| Agent sessions | 0.09 |
-| Every expert waited for | 0.06 |
+- **Time:** this version took 4 minutes on average for each of the 15 new reports. The limit was 10 minutes per report.
+- **Amount of text:** the full model wrote 1.5 times as much as this version to work on a report.
 
-**Long texts.** Six code words hidden in 165,600 tokens came back, all six and in order.
+### Unusual instructions
 
-**A weak spot.** With thinking off, asked something unrelated in the middle of a long session, it followed an unusual rule in 93 of 130 questions; the full model did in 107. Saying the question twice helps both: 114 with an earlier version, 126 with the full model. With thinking on there is no gap: 112 of 118 here, 122 of 130 there.
+We asked questions with a rule that goes against habit, in the middle of a coding session. This version followed the rule in 112 of 118 answers. The full model followed the rule in 122 of 130 answers.
+
+### Long texts
+
+We hid six code words in a text of 165,600 tokens. This version found all six code words and named them in the right order.
+
+### Weak points
+
+- **The model does not ask back.** When a request can mean two things, the model guesses. Say what result you expect.
+- **Only one machine was tested:** an M1 Max with 64 GB.
 
 ## Loops
 
-The full model does not leave a loop by itself: each identical round makes the next one likelier. Two changes in the computation remove that cause. Nothing is inserted into a thought and no answer is cut off.
+AI models sometimes repeat a passage forever. Every repetition makes the next repetition more likely, and even the full model cannot stop by itself. Two changes in the computation solve the problem:
 
-- **Looking back:** once a text really goes round, its older rounds leave the places the model may look back at. The next copy finds no extra evidence for itself.
-- **Drawing the next token:** a passage that has gone round *k* times is left with probability 1 − (1 − u)<sup>k</sup>. *u* is the largest doubt the model had when it wrote the passage first.
+- **Repetitions do not count as evidence.** Once a passage goes round, the model no longer sees the older copies of the passage.
+- **Every round makes leaving more likely.** The more often a passage has been repeated, the more likely the model goes on with something else.
 
-Tested on ten recorded loops of 2 to 135 tokens: 9 of 10 were left. Repetitions you ask for came out exactly, 8 of 8. It can still say nearly the same thing in other words.
+The engine never cuts an answer off and never inserts text. We tested ten recorded endless loops: the model left nine. We also asked eight times for a wanted repetition, such as a long list of numbers: the model repeated the text exactly, eight times out of eight. One limit remains: the model can still say nearly the same thing in different words.
 
-## How it fits in 64 GB
+<details>
+<summary>The exact rule</summary>
 
-- There are 15,360 experts of 8.9 MB. Memory holds as many as fit, 2,000 to 4,500 on a 64 GB Mac.
-- A missing expert is read from the SSD while the GPU computes the rest. The engine waits for it only when its share is worth the milliseconds. For your own words it waits for nearly all of them. The first 1,024 tokens of a conversation and the agent's own instructions are read with every expert, once.
-- What the next layers will ask for is predicted and fetched ahead.
-- A small draft model proposes up to five tokens. Those likely to stand are checked by the large one in one pass. Copied passages are checked up to 63 tokens at a time.
-- An expert's weight is a filter of twelve taps over two planes of signs, fitted to the full model on some two million tokens.
-- One thread and no locks.
+After *k* rounds the model leaves a passage with probability 1 − (1 − u)<sup>k</sup>. *u* is the largest doubt the model had when it wrote the passage for the first time.
+</details>
+
+## How the model fits in 64 GB
+
+- **Most of the model stays on the SSD.** The model has 15,360 experts of 8.9 MB each. Every token uses six experts per layer. The memory holds the 2,000 to 4,500 busiest experts.
+- **Missing experts are read while the GPU works.** The engine waits for a missing expert only when the expert matters for the next word. For your own words the engine waits for nearly all experts.
+- **The engine looks ahead.** The engine predicts which experts the next layers will need and reads those experts early.
+- **The engine guesses words.** A small model proposes up to five tokens, and the large model checks all proposals in one step. When the model copies text, the engine checks up to 63 tokens in one step.
+- **Two bits per weight.** Every expert was fitted to the full model on about two million tokens.
 
 ## Clients
 
-Start the server, then run one of these in your project.
+Start the server first. Then run one of the following commands in the folder of your project.
 
 Claude Code:
 
@@ -79,9 +93,9 @@ OpenCode:
 OPENCODE_CONFIG_CONTENT='{"provider":{"ds4":{"npm":"@ai-sdk/openai-compatible","options":{"baseURL":"http://127.0.0.1:8000/v1","apiKey":"local"},"models":{"deepseek":{"limit":{"context":200000,"output":32768}}}}}}' opencode -m ds4/deepseek
 ```
 
-- The server speaks the interfaces of OpenAI (chat, completions, responses) and Anthropic (messages), with streaming, tools and pictures.
-- What it has read once it does not read again: a request sent twice, or the same beginning with a new question, is answered at once.
-- `--tool-advice` (on) adds one sentence behind a program's tools: call one only when it is wanted and its inputs are known. Right in 16 of 18 cases with it, in 12 without.
+- **Interfaces:** the server speaks the interfaces of OpenAI (chat, completions, responses) and Anthropic (messages), with streaming, tools and pictures.
+- **Repeated text:** the server reads a text only once. A repeated request, or a new question about a text the server has already read, is answered at once.
+- **`--tool-advice` (on by default)** adds one sentence to the tool list of your program: call a tool only when the tool is wanted and the inputs are known. With that sentence the model decided right in 16 of 18 cases, without that sentence in 12 of 18 cases.
 
 ## Several conversations
 
@@ -89,45 +103,49 @@ OPENCODE_CONFIG_CONTENT='{"provider":{"ds4":{"npm":"@ai-sdk/openai-compatible","
 ~/ds4-m1/m1max/ds4-server --port 8000 --ctx 100000 --batched-session 2
 ```
 
-Each conversation has its own memory and does not change the answers of the others. Together they write faster than one alone: two 39 tok/s, four 46, six 53, with short texts. Every further one takes 0.35 GB at `--ctx 100000`.
+- **Separate:** every conversation has a memory of its own. No conversation changes the answers of another conversation.
+- **Speed of all conversations together,** with short texts: 39 tokens per second for two conversations, 46 for four, 53 for six.
+- **Memory:** every additional conversation takes 0.35 GB at `--ctx 100000`.
 
 ## --batch on
 
-Off by default. The model writes one script per step instead of single tool calls. When a test fails, the engine finds the likely line from the model's own odds, tries a change and keeps it only if the test then passes and no other breaks. `undo` takes it back.
+`--batch on` is experimental and off by default. With `--batch on` the model writes one script per step instead of single commands. When a test of your project fails, the engine looks for the line that is probably wrong and tries a change. The engine keeps the change only if the failing test passes and no other test breaks. The command `undo` takes a change back.
 
-| 14 requests, 4 minutes each | solved | said done, was wrong | all together |
+Measured on 29 December 2026 with 14 requests and a limit of 4 minutes per request:
+
+| Mode | Requests solved | Model said "done" but was wrong | Time for all 14 requests |
 | --- | --- | --- | --- |
-| off | 11 | 0 | 1,624 s |
-| on | 12 | 1 | 842 s |
+| `--batch off` | 11 | 0 | 1,624 s |
+| `--batch on` | 12 | 1 | 842 s |
 
-Measured on 29 December with an earlier version. Look at what it has changed before you use it.
+Check every change before you use the changed code.
 
 ## /defused and /blackfrost
 
-Two experiments, off at every start. Both are meant to make the model decline less often. Ordinary answers change too. How much less it declines has not been measured.
+`/defused` and `/blackfrost` are two experiments, both off at every start. Both are meant to make the model decline less often. We have not measured how much less often the model declines. Ordinary answers change too.
 
-- **`/defused`** (also `/e5b`) subtracts one direction per layer from the attention output, taken from a comparison with [DEFUSED-FP8](https://huggingface.co/vcruz305/DeepSeek-V4.1-Flash-1214-DEFUSED-FP8).
-- **`/blackfrost`** applies [Blackfrost's curvature-weighted edit](https://github.com/Blackfrost-AI/Ablagent/tree/cf8fd262c91454744daf75a49b665896fb78dac6/recipes/deepseek-v4.1-flash-1214-curvature-v2), fitted to this pack.
+- **`/defused`** (also `/e5b`) removes one direction per layer from the attention output. The directions come from a comparison with [DEFUSED-FP8](https://huggingface.co/vcruz305/DeepSeek-V4.1-Flash-1214-DEFUSED-FP8).
+- **`/blackfrost`** applies [Blackfrost's curvature-weighted edit](https://github.com/Blackfrost-AI/Ablagent/tree/cf8fd262c91454744daf75a49b665896fb78dac6/recipes/deepseek-v4.1-flash-1214-curvature-v2), fitted to this version of the model.
 
-| You type | |
+| You type | Effect |
 | --- | --- |
-| `/defused` | shows both strengths |
-| `/blackfrost on` | the whole edit |
-| `/defused 0.5` | half |
-| `/blackfrost off` | takes it back |
-| `/defused 0.5 text` | half, and the model runs no commands |
-| `/defused tools` | commands are allowed again |
+| `/defused` | shows the strength of both experiments |
+| `/blackfrost on` | full strength |
+| `/defused 0.5` | half strength |
+| `/blackfrost off` | normal model |
+| `/defused 0.5 text` | half strength, and the model may not run commands |
+| `/defused tools` | the model may run commands again |
 
-A change holds from the next token on. The server takes `--defused N` and `--blackfrost N`.
+A change takes effect with the next token. The server has the options `--defused N` and `--blackfrost N`.
 
-**Use `text` for files you do not trust.** In an earlier build with a much stronger `/e5b` the agent obeyed instructions planted in a project in 10 of 13 attempts, without it in 4 of 13.
+**Use `text` for files you do not trust.** In an older version with a much stronger `/e5b`, the agent obeyed instructions that somebody had hidden in a project in 10 of 13 attempts. Without `/e5b` the agent obeyed such instructions in 4 of 13 attempts.
 
 ## Memory
 
-- The engine takes memory that is free and grows while it works. When other programs need memory, it gives experts back. When that is not enough, it waits up to 15 minutes for room and keeps your conversation.
-- While you do nothing, macOS may take the experts' memory. Your first key brings it back.
-- Exit codes: **75** the engine already runs in another window, **76** the Mac was running out of memory, **77** too little memory to start.
-- macOS limits what the GPU may hold. The measurements were made with a higher limit, which lasts until the next restart:
+- **Free memory is used:** the engine takes free memory while it works. When other programs need memory, the engine gives memory back. When memory is very short, the engine waits up to 15 minutes and keeps your conversation.
+- **After a pause** macOS may have used the memory for something else. The first key you press brings the model back.
+- **Exit codes:** 75 means that the engine already runs in another window. 76 means that the Mac was running out of memory. 77 means that there is too little memory to start.
+- **A higher limit for the GPU:** macOS limits how much memory the GPU may hold. All measurements were made with the following higher limit, which lasts until the next restart of the Mac:
 
 ```sh
 sudo sysctl -w iogpu.wired_limit_mb=59808 vm.global_user_wire_limit=58497454571 vm.user_wire_limit=58497454571
@@ -136,9 +154,9 @@ sudo sysctl -w iogpu.wired_limit_mb=59808 vm.global_user_wire_limit=58497454571 
 ## Setup
 
 - `make deepseek-plan` shows what is missing and changes nothing.
-- `DEEPSEEK_MODEL_DIR=/path make deepseek-setup` puts the model somewhere else.
-- With `aria2c` installed (`brew install aria2`) it downloads four files at a time.
-- To go back to the engine before 28 December:
+- `DEEPSEEK_MODEL_DIR=/path make deepseek-setup` puts the model into another folder.
+- If `aria2c` is installed (`brew install aria2`), the setup downloads four files at a time.
+- The following commands bring back the engine from before 28 December 2026:
 
 ```sh
 git checkout 1214-before
@@ -148,12 +166,13 @@ make deepseek-setup
 
 ## Files
 
-| File | |
+| File | Content |
 | --- | --- |
 | `engine.m`, `kernels.metal` | the engine and its GPU code |
 | `one_thread.c` | runs the threads of antirez's programs as tasks on one thread |
-| `ds4_agent.c`, `ds4_server.c`, `ds4_cli.c`, … | antirez/ds4 at `18495dcc` with the options above |
-| `ds4_batch.h`, `hands.c`, `names.py`, `sheet.py`, `look.js`, `says.sh`, `values.py`, `values.mjs` | `--batch on` |
-| `trash_rm.c` | the `rm` that moves files to the Trash |
-| `setup.py`, `MANIFEST` | the files of the model, their sizes and SHA-256 |
+| `ds4_agent.c`, `ds4_server.c`, `ds4_cli.c`, … | antirez/ds4 at `18495dcc` with the options named on the front page |
+| `ds4_batch.h`, `hands.c`, `names.py`, `sheet.py`, `look.js`, `says.sh`, `values.py`, `values.mjs` | the code of `--batch on` |
+| `trash_rm.c` | an `rm` that moves files to the Trash |
+| `setup.py`, `MANIFEST` | the files of the model, with sizes and SHA-256 |
+| `pictures/` | the pictures of the front page |
 | `licenses/` | Apache 2.0, and the licence of the `/blackfrost` factors |
