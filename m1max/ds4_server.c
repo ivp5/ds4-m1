@@ -830,7 +830,7 @@ static ds4_think_mode think_mode_from_enabled(bool enabled, ds4_think_mode effor
 
 static bool parse_reasoning_effort_name(const char *s, ds4_think_mode *out) {
     if (!s) return false;
-    if (!strcmp(s, "max") || (ds4_engine_is_qwen4_35b(NULL) && !strcmp(s, "xhigh"))) {
+    if (!strcmp(s, "max") || !strcmp(s, "ultra") || (ds4_engine_is_qwen4_35b(NULL) && !strcmp(s, "xhigh"))) {
         *out = DS4_THINK_MAX;
         return true;
     }
@@ -858,6 +858,16 @@ static bool parse_reasoning_effort_name(const char *s, ds4_think_mode *out) {
 static bool parse_reasoning_effort_value(const char **p, ds4_think_mode *out) {
     json_ws(p);
     if (json_lit(p, "null")) return true;
+    if (**p >= '0' && **p <= '9') {
+        char level[4];
+        const char *q = *p;
+        while (*q >= '0' && *q <= '9') q++;
+        if (q - *p > 3 || (q - *p > 1 && **p == '0')) return false;
+        memcpy(level, *p, q - *p);
+        level[q - *p] = 0;
+        *p = q;
+        return ds4_think_mode_parse_level(level, out);
+    }
     char *effort = NULL;
     if (!json_string(p, &effort)) return false;
     bool ok = parse_reasoning_effort_name(effort, out) ||

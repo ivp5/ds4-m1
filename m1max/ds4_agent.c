@@ -14999,7 +14999,7 @@ int main(int argc, char **argv) {
 #endif
     agent_trash_init(cfg.trash);
     if (batch_on && !batch_start(cfg.trash)) return 1;
-    if (batch_on && cfg.gen.think_mode == DS4_THINK_HIGH) ds4_think_mode_parse_level("25", &cfg.gen.think_mode);
+    if (batch_on && !cfg.api_effort && cfg.gen.think_mode == DS4_THINK_HIGH) ds4_think_mode_parse_level("25", &cfg.gen.think_mode);
     if (cfg.chdir_path) {
         struct stat st;
         if (stat(cfg.chdir_path, &st) != 0) {

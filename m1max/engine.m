@@ -152,10 +152,10 @@ static const struct { const char *name; short groups; } kernel_is[KERNELS] = {
 static id<MTLCommandBuffer> run; static id<MTLComputeCommandEncoder> now;
 static float speed_near[32], speed_far[32];
 
-enum { SLAB = 64, SLABS = 56, PLACES = SLAB * SLABS, FLYING = 96, BOOK = 2048, PLAN = 512 };
+enum { SLAB = 64, PLACES = LAYERS * NAMES, SLABS = PLACES / SLAB, FLYING = 96, BOOK = 2048, PLAN = 512 };
 static id<MTLBuffer> slab[SLABS]; static uint8_t *slab_at[SLABS]; static uint64_t slab_gpu[SLABS];
 static bool keep_wanted; static struct { uint64_t pack; uint32_t runs; int32_t lies[PLACES]; } *kept;
-static int places, places_most = SLAB * 56;
+static int places, places_most = PLACES;
 static int32_t place_of[LAYERS * NAMES], holds[PLACES];
 static uint32_t used_at[PLACES], clock_of_layers = 1024;
 enum { URGENT, SOON, LATE, ON_ITS_WAY = 0x40000000, PIECE_LATE = 1 << 20, PIECE_DUE = 3 << 20 };
@@ -406,9 +406,19 @@ char *ds4_token_text(ds4_engine *e, int w, size_t *len) {
 }
 
 int ds4_think_mode_level(ds4_think_mode m) { return (unsigned)m < DS4_THINK_LEVEL_BASE || (unsigned)m > DS4_THINK_LEVEL_BASE + 100u ? -1 : (int)m - DS4_THINK_LEVEL_BASE; }
-bool ds4_think_mode_enabled(ds4_think_mode m) { return m == DS4_THINK_LOW || m == DS4_THINK_MEDIUM || m == DS4_THINK_HIGH || m == DS4_THINK_MAX || ds4_think_mode_level(m) > 0; }
+
+static int effort_1214(ds4_think_mode m) {
+    switch (m) {
+        case DS4_THINK_LOW: return 50;
+        case DS4_THINK_MEDIUM:
+        case DS4_THINK_HIGH: return 75;
+        case DS4_THINK_MAX: return 100;
+        default: return ds4_think_mode_level(m);
+    }
+}
+bool ds4_think_mode_enabled(ds4_think_mode m) { return effort_1214(m) > 0; }
 const char *ds4_deepseek41_reasoning_effort_text(ds4_think_mode m) {
-    static char t[128]; const int level = m == DS4_THINK_HIGH ? 75 : m == DS4_THINK_MAX ? 100 : ds4_think_mode_level(m); if (level <= 0) return NULL;
+    static char t[128]; const int level = effort_1214(m); if (level <= 0) return NULL;
     snprintf(t, sizeof t, "Reasoning Effort: %d (range 1-100, the higher the value, the more thorough the reasoning)\n\n", level); return t;
 }
 int ds4_token_eos(ds4_engine *e) { return EOS; }
@@ -886,7 +896,7 @@ refill:
 enum { SLEEP_LOOKS = 250 };
 static const double GIB = 1073741824.0, KEEP_FREE = 4;
 static struct { double all, wired, squeezed, swapped, anonymous, reusable, free, files; int pressure; } mem;
-static double swap_first, squeezed_low, looked_at, calm_since, asked_back = 1; static int lock_file = -1;
+static double swap_first, looked_at, calm_since, asked_back = 1; static int lock_file = -1;
 static uint64_t system_number(const char *name) { uint64_t v = 0; size_t n = sizeof v; return sysctlbyname(name, &v, &n, NULL, 0) ? 0 : n == 4 ? *(uint32_t *)&v : v; }
 static mach_port_t host;
 static void memory_now(void) {
@@ -902,12 +912,16 @@ static void one_engine(void) {
     if (lock_file < 0 || fcntl(lock_file, F_SETLK, &l)) { if (lock_file >= 0) pread(lock_file, who, sizeof who - 1, 0); who[strcspn(who, "\n")] = 0; fprintf(stderr, "The engine already runs (%s). This Mac has room for one.\n", who); _exit(75); }
     const int n = snprintf(who, sizeof who, "pid %d %s\n", (int)getpid(), getprogname()); ftruncate(lock_file, 0); pwrite(lock_file, who, (size_t)n, 0);
 }
+static int cache_limit(int requested) { return (requested < PLACES ? requested : PLACES) / SLAB * SLAB; }
+static double memory_left(void) {
+    return mem.all - mem.wired - mem.squeezed - fmax(0, mem.anonymous - mem.reusable) - KEEP_FREE;
+}
 static int places_that_fit(double own) {
-    memory_now(); swap_first = mem.swapped; squeezed_low = mem.squeezed; const double left = mem.all - mem.wired - mem.squeezed - fmax(0, mem.anonymous - mem.reusable) - own - KEEP_FREE;
+    memory_now(); swap_first = mem.swapped; const double left = memory_left() - own;
     return left > 0 ? (int)(left * GIB / EXPERT) / SLAB * SLAB : 0;
 }
 
-static const char *kept_name(int i) { static char n[32]; snprintf(n, sizeof n, "/ds4-experts-%d-%d", (int)getuid(), i); return n; }
+static const char *kept_name(int i) { static char n[32]; snprintf(n, sizeof n, "/ds4-e2-%d-%d", (int)getuid(), i); return n; }
 static void *kept_room(int i, size_t n) {
     const int fd = shm_open(kept_name(i), O_RDWR | O_CREAT, 0600); struct stat s; if (fd < 0) return NULL; const bool there = !fstat(fd, &s) && ((size_t)s.st_size >= n || !ftruncate(fd, (off_t)n));
     void *m = there ? mmap(NULL, n, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0) : MAP_FAILED; close(fd); return m == MAP_FAILED ? NULL : m;
@@ -964,18 +978,22 @@ static void waits_for_room(double grew) {
     fprintf(stderr, "\nThis Mac is short of memory (%.1f GiB held, swap grew by %.1f GiB): waiting for room.\n", mem.wired, grew); gives_back(0); const double from = clock_ms(); double calm = from, last = grew;
     for (;;) {
         usleep(250000); if (ds4_idle_soon) ds4_idle_soon(); memory_now(); const double t = clock_ms(), g = mem.swapped - swap_first; if (g >= grew + 1 || mem.wired >= mem.all - KEEP_FREE || t - from > 900000) ends_here(g);
-        if (g > last + .02 || mem.pressure >= 4) calm = t; last = g; if (t - calm > 2000 && mem.all - mem.wired - mem.squeezed - fmax(0, mem.anonymous - mem.reusable) - KEEP_FREE > (double)LEAST * EXPERT / GIB + .5) break;
+        if (g > last + .02 || mem.pressure >= 4) calm = t; last = g; if (t - calm > 2000 && memory_left() > (double)LEAST * EXPERT / GIB + .5) break;
     }
-    while (places < LEAST && slab_comes()) ; if (places < LEAST) ends_here(last); hand = first_at = 0; swap_first += last; squeezed_low = mem.squeezed; while (first_at < first_n || lines_of[LATE]) { hear_drive(); bring(); usleep(200); }
+    while (places < LEAST && slab_comes()) ; if (places < LEAST) ends_here(last); hand = first_at = 0; swap_first += last; while (first_at < first_n || lines_of[LATE]) { hear_drive(); bring(); usleep(200); }
 }
 static void memory_look(int busy) {
     static double busy_at, jumped = 1.75; const double t = worked_at = clock_ms(); take_back(); if (t - (busy >= 0 ? busy_at : looked_at) < SLEEP_LOOKS) return; if (busy >= 0) busy_at = t; else looked_at = t; memory_now(); const double grew = mem.swapped - swap_first;
 
-    const bool cliff = mem.wired >= mem.all - KEEP_FREE; if (!cliff && places > LEAST && grew >= fmax(2, jumped + .1)) { if (busy >= 0) tile_wait(tile_done[busy]); gives_back(LEAST); jumped = grew; squeezed_low = mem.squeezed; asked_back = grew + .1; calm_since = t; return; }
+    const bool cliff = mem.wired >= mem.all - KEEP_FREE; if (!cliff && places > LEAST && grew >= fmax(2, jumped + .1)) { if (busy >= 0) tile_wait(tile_done[busy]); gives_back(LEAST); jumped = grew; asked_back = grew + .1; calm_since = t; return; }
     if (cliff) ends_here(grew); if (grew >= fmax(2, jumped + .25)) { if (busy >= 0) tile_wait(tile_done[busy]); waits_for_room(grew); jumped = 1.75; asked_back = 1; calm_since = clock_ms(); return; }
-    if (busy >= 0 && grew < asked_back) return; const bool tight = busy >= 0 || mem.pressure >= 2 || mem.squeezed - squeezed_low > 1 || grew >= asked_back || mem.wired >= mem.all - KEEP_FREE - 1; squeezed_low = fmin(squeezed_low + .002, mem.squeezed);
-    if (tight) { calm_since = t; const bool now_ = grew >= asked_back || mem.pressure >= 4; if (places > (now_ ? LEAST : 2077)) { if (busy >= 0) tile_wait(tile_done[busy]); if (now_) gives_back(LEAST); if (now_ || slab_goes()) { squeezed_low = mem.squeezed; if (grew >= asked_back) asked_back = grew + .1; } } }
-    else if (t - calm_since > 30000 && mem.free + fmax(0, mem.files - 4.9) - KEEP_FREE > 2.6 && mem.wired + .6 < mem.all - KEEP_FREE - 2 && places < places_most && slab_comes()) calm_since = t - 25000;
+    if (busy >= 0 && grew < asked_back) return; const bool tight = busy >= 0 || mem.pressure >= 2 || grew >= asked_back || mem.wired >= mem.all - KEEP_FREE - 1 || mem.free + mem.files < 3.5;
+    if (tight) { calm_since = t; const bool now_ = grew >= asked_back || mem.pressure >= 4; if (places > (now_ ? LEAST : 2077)) { if (busy >= 0) tile_wait(tile_done[busy]); if (now_) gives_back(LEAST); if ((now_ || slab_goes()) && grew >= asked_back) asked_back = grew + .1; } }
+    else if (places < places_most && hand == places && t - calm_since > 30000) {
+        const double room_ = fmin(memory_left() - 3, mem.free + fmax(0, mem.files - 3) - KEEP_FREE), gpu_ = ((double)gpu.recommendedMaxWorkingSetSize - (double)gpu.currentAllocatedSize) / GIB;
+        if (room_ > 1.5 && gpu_ > 1.6 && mem.wired + .6 < mem.all - KEEP_FREE - 2 && slab_comes()) { calm_since = t - (room_ > 3 ? 29500 : 27000); first_at = 0;
+        }
+    }
 }
 
 enum { POOL = (RING + 8) * 2048, PARTIAL = 40 * HEADS * 516 * 4 };
@@ -1536,7 +1554,9 @@ static const char *kernels_make(const char *path) {
 }
 static const char *experts_open(int how_many) {
     if (!keep_wanted) kept_gone(); const double kept_ = keep_wanted ? kept_size() : 0; int fit = 0; for (int i = 0; i < 48 && (fit = places_that_fit((double)work_used / GIB + .2 + 1.9 + 4.9 - kept_)) < 1139; i++) usleep(250000);
-    if (fit < 1139) { fprintf(stderr, "Not enough free memory: %d experts fit, 1,139 are the least. Close other programs first.\n", fit); _exit(77); } if (how_many > fit) how_many = fit; places_most = how_many;
+    if (fit < 1139) { fprintf(stderr, "Not enough free memory: %d experts fit, 1,139 are the least. Close other programs first.\n", fit); _exit(77); }
+    places_most = cache_limit(how_many);
+    how_many = fit < places_most ? fit : places_most; if (how_many > SLAB * 56) how_many = SLAB * 56;
     MTLResidencySetDescriptor *d = [MTLResidencySetDescriptor new]; d.initialCapacity = SLABS; NSError *e = nil; id<MTLResidencySet> set = stay = [gpu newResidencySetWithDescriptor:d error:&e];
     memset(place_of, -1, sizeof place_of); memset(holds, -1, sizeof holds); for (int i = 0; i < FLYING; i++) flying[i].expert = -1;
     if (keep_wanted && (kept = kept_room(SLABS, sizeof *kept))) {

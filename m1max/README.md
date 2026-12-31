@@ -50,7 +50,7 @@ Tested on ten recorded loops of 2 to 135 tokens: 9 of 10 were left. Repetitions 
 
 ## How it fits in 64 GB
 
-- There are 15,360 experts of 8.9 MB. Memory holds up to 3,584 of them (31.9 GB).
+- There are 15,360 experts of 8.9 MB. Memory holds as many as fit, 2,000 to 4,500 on a 64 GB Mac.
 - A missing expert is read from the SSD while the GPU computes the rest. The engine waits for it only when its share is worth the milliseconds. For your own words it waits for nearly all of them. The first 1,024 tokens of a conversation and the agent's own instructions are read with every expert, once.
 - What the next layers will ask for is predicted and fetched ahead.
 - A small draft model proposes up to five tokens. Those likely to stand are checked by the large one in one pass. Copied passages are checked up to 63 tokens at a time.
@@ -124,7 +124,7 @@ A change holds from the next token on. The server takes `--defused N` and `--bla
 
 ## Memory
 
-- When other programs need memory, the engine gives experts back. When that is not enough, it waits up to 15 minutes for room and keeps your conversation.
+- The engine takes memory that is free and grows while it works. When other programs need memory, it gives experts back. When that is not enough, it waits up to 15 minutes for room and keeps your conversation.
 - While you do nothing, macOS may take the experts' memory. Your first key brings it back.
 - Exit codes: **75** the engine already runs in another window, **76** the Mac was running out of memory, **77** too little memory to start.
 - macOS limits what the GPU may hold. The measurements were made with a higher limit, which lasts until the next restart:

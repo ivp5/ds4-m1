@@ -47,6 +47,7 @@ make deepseek-setup
 
 ## New on 31 December 2026
 
+- **Uses free memory while it runs:** close a large program and the engine loads more experts. Before, it kept the number it had started with. With twice as many it writes 5–8% faster, reads 15% faster and is closer to the full model.
 - **Closer to the full model:** the beginning of every conversation is now read in full, and so are the agent's own instructions. The model is 0.08 nats per token away from the full one, 0.10 before. A new conversation starts up to three seconds later.
 - **Writes about 5% faster.**
 
@@ -72,7 +73,7 @@ On 30 December: your own words are read in full, long conversations are read the
 
 - Say what you expect. When a report can mean two things, it guesses instead of asking.
 - Built for one machine. Nothing but an M1 Max with 64 GB has been measured.
-- Close other large programs: they take the memory the experts need.
+- Close other large programs: they take the memory the experts need. You need not restart the engine for it.
 - Run the agent or the server, not both at once.
 - Check its work, as with any model.
 
