@@ -116,12 +116,13 @@ enum { FIRST_MIX, SPREAD, MIX_DOWN, PLAIN_NORM, SINKHORN, NORM, NORM_HALF, MATRI
        K2_FIRST, K3_FIRST, K4_FIRST, K5_ONE, K6_ONE, K2_TWO, K3_TWO, K3_GATE_UP, K4_TWO, K5_TWO, K6_TWO, K2_QUERY, K3_QUERY, K4_QUERY, K5_QUERY, K6_QUERY,
        K2_OUT_A, K3_OUT_A, K4_OUT_A, K5_OUT_A, K6_OUT_A, K2_OUT_B, K3_OUT_B, K4_OUT_B, K5_OUT_B, K6_OUT_B, K2_ROUTE, K3_ROUTE, K4_ROUTE, K5_ROUTE, K6_ROUTE, K2_DOWN, K3_DOWN, K4_DOWN, K5_DOWN, K6_DOWN,
        K2_NGRAM, K3_NGRAM, K4_NGRAM, K5_NGRAM, K6_NGRAM, K2_F16, K3_F16, K4_F16, K5_F16, K6_F16, K2_F16_4, K3_F16_4, K4_F16_4, K5_F16_4, K6_F16_4, K2_WORDS, K3_WORDS, K4_WORDS, K5_WORDS, K6_WORDS,
-       FIR_UP_2, FIR_UP_4, FIR_DOWN_2, FIR_DOWN_4,
+       FIR_UP_2, FIR_UP_4,
        MATRIX_F32, RING_MIX, K2_ONE, K3_ONE, K4_ONE, D_BACK, D_BACK_SUM, D_ROUTER, D_UP, D_PLANES, D_DOWN_, D_WORDS, D_WORDS3,
-       T_MIX, T_MIX_SUM, T_TURNED, T_SPLIT, T_SPLIT_SUM, T_WHOLE, T_BACK, T_OUT_X, T_OUT_A, T_OUT_B, T_OUT_SUM, T_ROUTE, T_UP_1, T_UP_2, T_UP_4, T_PLANES, T_DOWN, T_NGRAM, T_HIDE, T_PACK, T_SCORES, T_F16_2, T_F16_4, T_ROPE, LEAN, LEAN_FAR, LEAN_ADD, NGRAM_OPEN, ONCE_OUT, MIX_NEXT, SUM_READY, SIZED, LOW_READY, KEYS_READY, QUERY_READY, HEADS_READY, GATE_READY, QUERY_HALVES, LOOK_HALVES, HEADS_HALVES,
-       V_MATRIX, V_ROUND, V_ADD_BIAS, V_NORM, V_THREE, V_LOOK, V_BIAS_ADD, V_SWIGLU, V_ADD, V_THREE_BY_THREE, V_GELU, CURVED_B, FEW_S16, FEW_S32, FEW_W16, FEW_W32, KERNELS };
+       T_MIX, T_MIX_SUM, T_TURNED, T_SPLIT, T_SPLIT_SUM, T_WHOLE, T_BACK, T_OUT_X, T_OUT_A, T_OUT_B, T_OUT_SUM, T_ROUTE, T_UP_1, T_UP_2, T_UP_4, T_PLANES, T_DOWN, T_NGRAM, T_HIDE, T_PACK, T_SCORES, T_F16_2, T_F16_4, T_ROPE, LEAN, LEAN_FAR, LEAN_ADD, NGRAM_OPEN, ONCE_OUT, MIX_NEXT, SUM_READY, SIZED, LOW_READY, KEYS_READY, QUERY_READY, HEADS_READY, GATE_READY, QUERY_HALVES,
+       V_MATRIX, V_ROUND, V_ADD_BIAS, V_NORM, V_THREE, V_LOOK, V_BIAS_ADD, V_SWIGLU, V_ADD, V_THREE_BY_THREE, V_GELU, CURVED_B, FEW_S16, FEW_S32, FEW_W16, FEW_W32, SUM_ALL, KERNELS };
 static id<MTLComputePipelineState> kernel[KERNELS];
 static const struct { const char *name; short groups; } kernel_is[KERNELS] = {
+    [SUM_ALL] = {"sum_all"},
     [FEW_S16] = {"thin_16_0_1"}, [FEW_S32] = {"thin_32_0_1"}, [FEW_W16] = {"thin_16_0_0"}, [FEW_W32] = {"thin_32_0_0"},
     [FIRST_MIX] = {"kernel_llms_hc_pre_fused_rows"}, [SPREAD] = {"kernel_llms_hc_expand4_v4b"}, [MIX_DOWN] = {"kernel_llms_hc_weighted_sum_v4b"},
     [PLAIN_NORM] = {"kernel_rms_norm_f32_4"}, [SINKHORN] = {"kernel_dsv4_hc_split_sinkhorn"}, [NORM] = {"kernel_rms_norm_mul_f32_4_b"}, [NORM_HALF] = {"kernel_rms_norm_mul_f32_4_hx"}, [MATRIX_F16_1] = {"kernel_mul_mv_f16_f32_4", 8},
@@ -131,7 +132,7 @@ static const struct { const char *name; short groups; } kernel_is[KERNELS] = {
     [ROUTER] = {"llms_router41"}, [GATE] = {"kernel_swiglu_flat_f32_hx"}, [WAIT] = {"llms_db_wait"}, [PLANES] = {"kernel_llms_bs64_xplanes_par"}, [BUILD] = {"kernel_build749"}, [JOIN] = {"llms_join713"}, [SUM_SIX] = {"llms_sum6_add"},
     [K2_FIRST] = {"kernel_llms_q4l_mv_k2_r4_bxh_d2s", 258}, [K3_FIRST] = {"kernel_llms_q4l_mv_k3_d2s_a8b4", 258}, [K4_FIRST] = {"kernel_llms_q4l_mv_k4_d2s_a4b4", 258}, [K5_ONE] = {"kernel_llms_q4l_mv_k5_r4_bxh", 258}, [K6_ONE] = {"kernel_llms_q4l_mv_k6_r4_bxh", 258},
     [K2_TWO] = {"kernel_llms_q4l_mv_k2_d2m_a8b8", 258}, [K3_TWO] = {"kernel_llms_q4l_mv_k3_d2m_a8b4", 258}, [K3_GATE_UP] = {"kernel_llms_q4l_mv_k3_d2m_a8b8", 258}, [K4_TWO] = {"kernel_llms_q4l_mv_k4_d2m_a4b4", 258}, [K5_TWO] = {"kernel_llms_q4l_mv_k5_d2m_rsg4", 4}, [K6_TWO] = {"kernel_llms_q4l_mv_k6_d2m_rsg4", 4},
-    [K2_QUERY] = {"kernel_llms_q4l_mv_k2_r8_bxh_rsg8", 8}, [K3_QUERY] = {"kernel_llms_q4l_mv_k3_r4_bxh_n1x", 1}, [K4_QUERY] = {"kernel_m1_fixed_qb"}, [K5_QUERY] = {"kernel_m1_fixed_qb5"}, [K6_QUERY] = {"kernel_m1_fixed_qb6"},
+    [K2_QUERY] = {"query_wide_2"}, [K3_QUERY] = {"query_wide_3"}, [K4_QUERY] = {"query_wide_4"}, [K5_QUERY] = {"kernel_m1_fixed_qb5"}, [K6_QUERY] = {"kernel_m1_fixed_qb6"},
     [K2_OUT_A] = {"kernel_duplex2_a"}, [K3_OUT_A] = {"kernel_duplex3_a"}, [K4_OUT_A] = {"kernel_duplex_a"}, [K5_OUT_A] = {"kernel_duplex5_a"}, [K6_OUT_A] = {"kernel_duplex6_a"},
     [K2_OUT_B] = {"kernel_duplex2_b"}, [K3_OUT_B] = {"kernel_duplex3_b"}, [K4_OUT_B] = {"kernel_duplex_b"}, [K5_OUT_B] = {"kernel_duplex5_b"}, [K6_OUT_B] = {"kernel_duplex6_b"},
     [K2_ROUTE] = {"kernel_llms_mx8_mv_k2_r4", 4}, [K3_ROUTE] = {"kernel_llms_mx8_mv_k3_r2", 4}, [K4_ROUTE] = {"kernel_llms_mx8_mv_k4_r2", 4}, [K5_ROUTE] = {"kernel_llms_mx8_mv_k5_r2", 4}, [K6_ROUTE] = {"kernel_llms_mx8_mv_k6_r2", 4},
@@ -140,13 +141,13 @@ static const struct { const char *name; short groups; } kernel_is[KERNELS] = {
     [K2_F16] = {"kernel_llms_f16_mv_k2_r4", 2}, [K3_F16] = {"kernel_llms_f16_mv_k3_r2", 2}, [K4_F16] = {"kernel_llms_f16_mv_k4_r2", 2}, [K5_F16] = {"kernel_llms_f16_mv_k5_r2", 2}, [K6_F16] = {"kernel_llms_f16_mv_k6_r2", 2},
     [K2_F16_4] = {"kernel_llms_f16_mv_k2_r4", 4}, [K3_F16_4] = {"kernel_llms_f16_mv_k3_r2", 4}, [K4_F16_4] = {"kernel_llms_f16_mv_k4_r2", 4}, [K5_F16_4] = {"kernel_llms_f16_mv_k5_r2", 4}, [K6_F16_4] = {"kernel_llms_f16_mv_k6_r2", 4},
     [K2_WORDS] = {"kernel_llms_q4l_mv_k2_r8_fxh", 258}, [K3_WORDS] = {"kernel_llms_q4l_mv_k3_r8_fxh", 258}, [K4_WORDS] = {"kernel_llms_q4l_mv_k4_r4_fxh", 258}, [K5_WORDS] = {"kernel_llms_q4l_mv_k5_r4_fxh", 258}, [K6_WORDS] = {"kernel_llms_q4l_mv_k6_r4_fxh", 258},
-    [FIR_UP_2] = {"kernel_fir725_two"}, [FIR_UP_4] = {"kernel_fir739_post"}, [FIR_DOWN_2] = {"kernel_reduce749_two"}, [FIR_DOWN_4] = {"kernel_reduce749_four"},
+    [FIR_UP_2] = {"kernel_fir725_two"}, [FIR_UP_4] = {"kernel_fir739_post"},
     [MATRIX_F32] = {"kernel_mul_mv_f32_f32_4", 8}, [RING_MIX] = {"kernel_ds4_ring_mix"}, [K2_ONE] = {"kernel_llms_q4l_mv_k2_r4_bxh", 258}, [K3_ONE] = {"kernel_llms_q4l_mv_k3_r4_bxh", 258}, [K4_ONE] = {"kernel_llms_q4l_mv_k4_r4_bxh", 258},
     [D_BACK] = {"llms_mqa_partial"}, [D_BACK_SUM] = {"llms_mqa_reduce"}, [D_ROUTER] = {"llms_draft_route"}, [D_UP] = {"kernel_llms_bs64_k1_p5_f32"}, [D_PLANES] = {"kernel_llms_g32d_xplanes"}, [D_DOWN_] = {"kernel_llms_g32d_down1_p5_f32"}, [D_WORDS] = {"llms_q2s_k5_ix"}, [D_WORDS3] = {"llms_q2s_k3_ix"},
     [T_MIX] = {"llms_mix24"}, [T_MIX_SUM] = {"llms_mix24_sum"}, [T_TURNED] = {"packed_columns"}, [T_SPLIT] = {"split_columns"}, [T_SPLIT_SUM] = {"fold_columns"}, [T_WHOLE] = {"whole_columns"}, [T_BACK] = {"kernel_llms_att2_h32pv2"},
     [T_OUT_X] = {"kernel_llms_duo933_x"}, [T_OUT_A] = {"kernel_llms_duo933_a2"}, [T_OUT_B] = {"kernel_llms_duo933_s2"}, [T_OUT_SUM] = {"kernel_llms_duo933_end"}, [T_ROUTE] = {"kernel_llms_router_bf16_tile32"}, [T_UP_1] = {"kernel_fir739_k1_p4_f32_prompt6"}, [T_UP_2] = {"kernel_fir739_k2_p4_f32_prompt6"}, [T_UP_4] = {"kernel_fir739_k4_p4_f32_prompt6"},
     [T_PLANES] = {"kernel_llms_g32d_xplanes"}, [T_DOWN] = {"kernel_fir739_packet"}, [T_NGRAM] = {"m1_x8_g64"}, [T_HIDE] = {"llms_minus_inf_tails"}, [T_PACK] = {"m1_ix_pack"}, [T_SCORES] = {"m1_ix_scores"},
-    [T_F16_2] = {"kernel_llms_mul_mv_f16_f32_sgmt32a_k4r2"}, [T_F16_4] = {"kernel_llms_mul_mv_f16_f32_sgmt32a_k4r4"}, [T_ROPE] = {"kernel_dsv41_rope"}, [CURVED_B] = {"kernel_ds41_curved_b"}, [LEAN] = {"lean"}, [LEAN_FAR] = {"lean_far"}, [LEAN_ADD] = {"lean_add"}, [NGRAM_OPEN] = {"ngram_open"}, [ONCE_OUT] = {"once_out"}, [MIX_NEXT] = {"mix_next"}, [SUM_READY] = {"sum_ready"}, [SIZED] = {"sized"}, [LOW_READY] = {"low_ready"}, [KEYS_READY] = {"keys_ready"}, [QUERY_READY] = {"query_ready"}, [HEADS_READY] = {"heads_ready"}, [QUERY_HALVES] = {"query_halves"}, [LOOK_HALVES] = {"look_halves"}, [HEADS_HALVES] = {"heads_halves"}, [GATE_READY] = {"gate_ready"},
+    [T_F16_2] = {"kernel_llms_mul_mv_f16_f32_sgmt32a_k4r2"}, [T_F16_4] = {"kernel_llms_mul_mv_f16_f32_sgmt32a_k4r4"}, [T_ROPE] = {"kernel_dsv41_rope"}, [CURVED_B] = {"kernel_ds41_curved_b"}, [LEAN] = {"lean"}, [LEAN_FAR] = {"lean_far"}, [LEAN_ADD] = {"lean_add"}, [NGRAM_OPEN] = {"ngram_open"}, [ONCE_OUT] = {"once_out"}, [MIX_NEXT] = {"mix_next"}, [SUM_READY] = {"sum_ready"}, [SIZED] = {"sized"}, [LOW_READY] = {"low_ready"}, [KEYS_READY] = {"keys_ready"}, [QUERY_READY] = {"query_ready"}, [HEADS_READY] = {"heads_ready"}, [QUERY_HALVES] = {"query_halves"}, [GATE_READY] = {"gate_ready"},
     [V_MATRIX] = {"kernel_glm53_mul_mm_bf16_f32"}, [V_ROUND] = {"kernel_deepseek4_vision_round_bf16"}, [V_ADD_BIAS] = {"kernel_glm53_vision_add_bias"}, [V_NORM] = {"kernel_glm53_vision_rms_bf16"}, [V_THREE] = {"kernel_deepseek4_vision_qkv_rope"}, [V_LOOK] = {"kernel_glm53_vision_attention"},
     [V_BIAS_ADD] = {"kernel_deepseek41_vision_bias_residual"}, [V_SWIGLU] = {"kernel_deepseek41_vision_swiglu_split"}, [V_ADD] = {"kernel_deepseek4_vision_add_residual"}, [V_THREE_BY_THREE] = {"kernel_deepseek4_vision_aligner_reorder"}, [V_GELU] = {"kernel_deepseek4_vision_gelu_bias"} };
 static id<MTLCommandBuffer> run; static id<MTLComputeCommandEncoder> now;
@@ -553,7 +554,8 @@ static void T(uint32_t bytes) { [now setThreadgroupMemoryLength:bytes atIndex:0]
 static void order(void) {
     if (!beside) [now memoryBarrierWithScope:MTLBarrierScopeBuffers]; beside = false;
 }
-static void G(uint64_t x, uint64_t y, uint64_t z, uint64_t tx, uint64_t ty, uint64_t tz) { order(); [now dispatchThreadgroups:MTLSizeMake(x, y, z) threadsPerThreadgroup:MTLSizeMake(tx, ty, tz)]; }
+static void G(uint64_t x, uint64_t y, uint64_t z, uint64_t tx, uint64_t ty, uint64_t tz) { order();
+    [now dispatchThreadgroups:MTLSizeMake(x, y, z) threadsPerThreadgroup:MTLSizeMake(tx, ty, tz)]; }
 static void E(uint64_t x, uint64_t y, uint64_t z, uint64_t tx) { order(); [now dispatchThreads:MTLSizeMake(x, y, z) threadsPerThreadgroup:MTLSizeMake(tx, 1, 1)]; }
 static void I(place p, uint64_t more, uint64_t tx, uint64_t ty) { order(); [now dispatchThreadgroupsWithIndirectBuffer:p.b ?: work indirectBufferOffset:p.at + more threadsPerThreadgroup:MTLSizeMake(tx, ty, 1)]; }
 static const float NOTHING = 9.999999682655225e-21f, HARDLY = 9.999999974752427e-07f;
@@ -682,10 +684,9 @@ static void ask_experts(int l, int k, uint32_t ticket) {
     const uint32_t f[4] = {0, never[l], ticket, (uint32_t)k}; const float scale = 1.5f;
     K(ROUTER); C(0, &scale, 4); C(1, f, 16); B(2, scores, 0); B(3, router_bias[l], 0); B(4, odds, 0); B(5, picked, 0); B(6, picked_weight, 0); B(7, words_of_rows, 0); B(8, box, 0); G((uint64_t)k, 1, 1, 384, 1, 1);
 }
-static void experts(int l, int k, int up, int down, uint32_t ticket) {
+static void experts(int l, int k, int up, uint32_t ticket) {
     const uint32_t K_ = (uint32_t)k, n = 6 * K_, cap = 1u << 30, wait[2][2] = {{2 * ticket + 1, cap}, {2 * ticket + 2, cap}}, b[4] = {n, 9216, 262, 55296};
     const uint32_t g[34] = {6, K_, 24, 0, WIDE, INNER, NAMES, 0, 76, 0, 1520, 0, GATE_UP, 0, WIDE, 1, K_, 1, 4, 0, 20480, 0, 20480, 0, INNER, 6, 9216, 0, 4, 0, 1}, h[12] = {INNER, n, 9216, 0, 9216, 0, 9216, 0, 4, 0, 0, bits_of(10)};
-    const uint32_t d[34] = {6, K_, 24, 0, INNER, WIDE, NAMES, 0, 84, 0, 756, 0, DOWN, 0, INNER, 6, K_, 1, 4, 0, 9216, 0, 55296, 0, WIDE, 6, 20480, 0, 4, 0, 1}, s[8] = {WIDE, 6, K_, NAMES, 24, 0, 20480, 0};
     const uint64_t T_ = (uint64_t)l * NAMES * 8, second = 110592; const place middle2 = {middle.b, middle.at + second};
     beside = true; K(WAIT); B(0, flag, 0); B(1, flag_marks, 0); C(2, wait[0], 8); E(32, 1, 1, 32);
     for (int half_ = 0; half_ < 2; half_++) {
@@ -694,14 +695,18 @@ static void experts(int l, int k, int up, int down, uint32_t ticket) {
         K(up); C(0, g, 136); C(1, h, 48); B(2, gate_table, T_); B(3, up_table, T_); B(4, normed, 0); B(5, heads, 0); B(6, heads, 14155776); B(7, middle, 0); B(8, picked, 0); B(9, picked_weight, 0); B(10, plans, plan); B(12, planes_a, 0); B(13, planes_b, 0); B(15, middle, 0); B(16, middle2, 0); T(k == 2 ? 2560 : 5120); I(plans, plan + 48, 32, 5);
         if (!half_ && taught) { beside = true; lean_onto(l, L_DOWN, next_x, k); beside = false; }
         K(BUILD); B(0, heads, 0); B(1, middle, 0); B(2, middle2, 0); C(3, b, 16); B(4, plans, plan); B(17, down_table, T_); B(18, tails_b, 0); T(32768); I(plans, plan + 16, 512, 1);
-        K(down); C(0, d, 136); B(1, down_table, T_); B(2, plans, plan + 64); B(3, middle, 0); B(4, middle2, 0); B(5, tails, 0); B(6, tails_b, 0); T(k == 2 ? 2560 : 5120); I(plans, plan, 32, 8);
     }
-    if (own_ffn == 0 && l != 0 && l != 13 && l != LAYERS - 1) { block_is = 2; return; }
-    K(SUM_READY); B(0, picked, 0); B(1, down_table, T_); B(2, tails, 0); B(3, next_x, 0); B(4, block, 0); B(5, sizes[l], 0); E(WIDE / 4, (uint64_t)k, 1, 256); own_way(l, k, own_ffn);
+    K(SUM_ALL); B(0,picked,0); B(1,down_table,T_); B(2,tails_b,0);
+    B(3,next_x,0); B(4,block,0); B(5,sizes[l],0);
+    G(WIDE/128,(uint64_t)k,1,32,6,1);
+    own_way(l,k,own_ffn);
+    block_is=(l==0 || l==13 || l==LAYERS-1)?0:3;
 }
 
 static bool waits_for[NAMES], in_tiles;
 static void say_flag(uint32_t v) { flag_said = v; __atomic_store_n(at_(flag), v, __ATOMIC_RELEASE); __asm__ volatile("sev"); }
+static void let_go(void) { __atomic_store_n(at_(flag), flag_said + (1u << 30), __ATOMIC_RELEASE); }
+static void leaves(int s) { let_go(); signal(s, SIG_DFL); raise(s); }
 static uint64_t late_reads, soon_reads;
 static double stood_by[5][4]; static uint64_t stood_by_n[5][4]; static int stood_what, stood_beside, stood_fresh; static float stood_part;
 static double stood_ms, stood_from; static uint64_t stood_n;
@@ -755,9 +760,15 @@ static int32_t room_for(int32_t e) {
     return best;
 }
 static void plan_of(uint32_t *r, const uint16_t (*g)[6], int n) {
-    r[4] = 18; r[5] = n ? (uint32_t)n : 1; r[6] = 1; r[0] = n ? 20 : 1; r[1] = n ? (uint32_t)n : 1; r[2] = 1; r[9] = (uint32_t)n; r[12] = n ? 72 : 1; r[13] = 1; r[14] = n ? (uint32_t)n : 1;
+    r[4] = 18; r[5] = n ? (uint32_t)n : 1; r[6] = 1; r[9] = (uint32_t)n; r[12] = n ? 72 : 1; r[13] = 1; r[14] = n ? (uint32_t)n : 1;
     if (!n) { r[16] = UINT32_MAX; r[17] = 0; }
-    for (int i = 0; i < n; i++) for (int j = 0; j < 6; j++) r[16 + 10 * i + j] = g[i][j];
+    const float *w=(const float *)at_(picked_weight);
+    for(int i=0;i<n;i++){
+        uint32_t high=0;
+        for(int j=0;j<g[i][1];j++) high|=(uint32_t)(w[g[i][2+j]]>=.3f)<<j;
+        for(int j=0;j<6;j++)r[16+10*i+j]=g[i][j];
+        r[16+10*i+6]=high;
+    }
 }
 static uint8_t far_names[2][NAMES];
 static int together = 4;
@@ -770,7 +781,7 @@ static void release_unused(int l) {
     for (int j = 0; j < FLYING; j++) if (flying[j].expert >= 0 && flying[j].kind == URGENT && foretold[flying[j].expert] && flying[j].expert / NAMES <= l) {  drop_line(j); }
 }
 static void serve(void) {
-    const int l = open_layer, k = open_rows - filling; int32_t *id = (int32_t *)at_(picked); static uint16_t g[2][36][6]; int n[2] = {0, 0}, last[2][2 * NAMES]; uint32_t *r = at_(plans) + (uint64_t)(box_ticket & (BOOK - 1)) * 2 * PLAN;
+    const int l = open_layer, k = open_rows - filling; int32_t *id = (int32_t *)at_(picked); static uint16_t g[2][36][6]; int n[2] = {0, 0}, last[2][NAMES]; uint32_t *r = at_(plans) + (uint64_t)(box_ticket & (BOOK - 1)) * 2 * PLAN;
     busy_since = ++clock_of_layers; open_missing = 0; memset(last, -1, sizeof last); if (!l) rows_written += (uint32_t)k; if (filling) memset(id + 6 * k, -1, 24);
     asked_by(l, k, id, (const float *)at_(picked_weight), 1);
     if (!wait_for_all) leave_out(l, 0, k);
@@ -778,7 +789,7 @@ static void serve(void) {
     for (int i = 0; i < 6 * k; i++) if (id[i] >= 0 && id[i] < NAMES) {
         const int32_t e = l * NAMES + id[i]; asked++; if (foretold[e]) foretold[e] = false, sight_hits++; if (place_of[e] < 0) open_line(e, URGENT);
         if (place_of[e] & ON_ITS_WAY) for (int j = 0; j < FLYING; j++) if (flying[j].expert == e) { lines_of[flying[j].kind]--; lines_of[URGENT]++; flying[j].kind = URGENT; if (l < flying[j].due) flying[j].due = l; break; }
-        const int late = place_of[e] >> 30 & 1; asked_here += !late; const int key = id[i] + NAMES * (((const float *)at_(picked_weight))[i] >= .3f); int j = last[late][key];
+        const int late = place_of[e] >> 30 & 1; asked_here += !late; const int key = id[i]; int j=last[late][key];
         if (j < 0 || g[late][j][1] == together) { j = last[late][key] = n[late]++; g[late][j][0] = (uint16_t)id[i]; g[late][j][1] = 0; }
         g[late][j][2 + g[late][j][1]++] = (uint16_t)i;
     }
@@ -973,7 +984,7 @@ static bool slab_comes(void) {
 }
 static void tile_wait(id<MTLCommandBuffer> what);
 enum { LEAST = 1152 };
-static void ends_here(double grew) { fprintf(stderr, "\nThis Mac runs out of memory (%.1f GiB held, swap grew by %.1f GiB): the engine ends now to free its own.\n", mem.wired, grew); _exit(76); }
+static void ends_here(double grew) { fprintf(stderr, "\nThis Mac runs out of memory (%.1f GiB held, swap grew by %.1f GiB): the engine ends now to free its own.\n", mem.wired, grew); let_go(); _exit(76); }
 static void waits_for_room(double grew) {
     fprintf(stderr, "\nThis Mac is short of memory (%.1f GiB held, swap grew by %.1f GiB): waiting for room.\n", mem.wired, grew); gives_back(0); const double from = clock_ms(); double calm = from, last = grew;
     for (;;) {
@@ -1017,7 +1028,6 @@ static void steer_out(int l, int n, uint32_t tiled) {
 }
 static const float *speeds(int l) { return l < 2 ? speed_near : speed_far; }
 
-static bool in_halves;
 static place query16(int r) { return (place){query.b, query.at + (ROWS * 4ull + (uint64_t)r * 2) * HEADS * HEAD}; }
 static void append_ring(place src, int offset, place dst, uint64_t base, int first, int n, bool parallel);
 
@@ -1134,13 +1144,8 @@ static void looking_back(int l, int k, bool rank) {
         }
     }
     static uint32_t look_[ROWS][9]; ROWS_(true) { const uint32_t near = p + 1 < window_now ? (uint32_t)p + 1 : (uint32_t)window_now, taken = TAKEN; memcpy(look_[r], (uint32_t[9]){near, RING, (uint32_t)p + 1 - near & (RING - 1), taken, HEADS, 1, (near + taken + 15) / 16, (uint32_t)p & 63, bits_of(.04419417382415922f)}, 36); }
-    if (!in_halves) {
-        EACH { const uint32_t *y = look_[ITS_ROW]; beside = j_; K(BACK); C(0, y, 36u * (uint32_t)ITS_K); B(1, query16(whose[j_].row), 0); B(2, window_kv[l], 0); B(3, long_kv[o], 0); B(4, chosen, 2048 * ITS_ROW); B(5, partial, PARTIAL * ITS_ROW); T(23552); G(y[9 * (ITS_K - 1) + 6], 2 * (uint64_t)ITS_K, 1, 512, 1, 1); }
-        EACH { beside = j_; K(HEADS_READY); C(0, look_[ITS_ROW], 36u * (uint32_t)ITS_K); B(1, partial, PARTIAL * ITS_ROW); B(2, sinks[l], 0); B(3, heads, HEADS * HEAD * 4 * ITS_ROW); B(4, half, HEADS * HEAD * 2 * ITS_ROW); B(5, turn_table, 256 + 32768 * (uint64_t)j_); G(HEADS, (uint64_t)ITS_K, 1, 128, 1, 1); }
-        now_talk = was; return;
-    }
-    begun = false; ROWS_(true) { STEP; K(LOOK_HALVES); C(0, look_[r], 36); B(1, query16(r), 0); B(2, window_kv[l], 0); B(3, long_kv[o], 0); B(4, chosen, 2048 * R); B(5, partial, PARTIAL * R); T(32768); G(look_[r][6], 4, 1, 256, 1, 1); }
-    begun = false; ROWS_(true) { STEP; K(HEADS_HALVES); C(0, look_[r], 36); B(1, partial, PARTIAL * R); B(2, sinks[l], 0); B(3, heads, HEADS * HEAD * 4 * R); B(4, half, HEADS * HEAD * 2 * R); B(5, turn_table, (uint64_t)(p & 63) * 512 + 256 + (uint64_t)row_whose[r] * 32768); G(HEADS, 1, 1, 128, 1, 1); }
+    EACH { const uint32_t *y = look_[ITS_ROW]; beside = j_; K(BACK); C(0, y, 36u * (uint32_t)ITS_K); B(1, query16(whose[j_].row), 0); B(2, window_kv[l], 0); B(3, long_kv[o], 0); B(4, chosen, 2048 * ITS_ROW); B(5, partial, PARTIAL * ITS_ROW); T(23552); G(y[9 * (ITS_K - 1) + 6], 2 * (uint64_t)ITS_K, 1, 512, 1, 1); }
+    EACH { beside = j_; K(HEADS_READY); C(0, look_[ITS_ROW], 36u * (uint32_t)ITS_K); B(1, partial, PARTIAL * ITS_ROW); B(2, sinks[l], 0); B(3, heads, HEADS * HEAD * 4 * ITS_ROW); B(4, half, HEADS * HEAD * 2 * ITS_ROW); B(5, turn_table, 256 + 32768 * (uint64_t)j_); G(HEADS, (uint64_t)ITS_K, 1, 128, 1, 1); }
     now_talk = was;
     #undef R
 }
@@ -1154,8 +1159,8 @@ static void two_matrices(int k, int step, uint32_t a_out, uint32_t b_out, place 
 static place turned_by(int l, int which) { const uint32_t *d = lean_is[which]; return taught && l > 5 ? (place){directions[l].b, directions[l].at + (d[3] + d[0] * d[2]) * 4ull} : block; }
 static place far_of(int which) { return (place){lean_far.b, lean_far.at + (uint64_t)which * TILE * 64}; }
 static void next_half(int k, int l, place from, place split, place to, place weight) {
-    const uint32_t what = (uint32_t)block_is; block_is = 0; K(MIX_NEXT); C(0, &what, 4); B(1, what == 2 ? next_x : block, 0); B(2, from, 0); B(3, split, 0); B(4, to, 0); B(5, mixes, 0); B(6, weight, 0); B(7, normed, 0); B(8, half, 0);
-    B(9, far_of(L_OUT), 0); B(10, turned_by(l, L_OUT), 0); B(11, picked, 0); B(12, down_table, what == 2 ? (uint64_t)(l - 1) * NAMES * 8 : 0); B(13, tails, 0); B(14, sizes[what == 2 ? l - 1 : l], 0); T(64); G((uint64_t)k, 1, 1, 512, 1, 1);
+    const uint32_t what = (uint32_t)block_is; block_is = 0; K(MIX_NEXT); C(0, &what, 4); B(1, block, 0); B(2, from, 0); B(3, split, 0); B(4, to, 0); B(5, mixes, 0); B(6, weight, 0); B(7, normed, 0); B(8, half, 0);
+    B(9, far_of(L_OUT), 0); B(10, turned_by(l, L_OUT), 0); B(11, sizes[l], 0); T(64); G((uint64_t)k, 1, 1, 512, 1, 1);
 }
 static void spread(int k, place from, place split, place to) {
     const uint32_t K_ = (uint32_t)k, a[40] = {WIDE, 0, STREAMS, 0, K_, 0, 4, 0, 20480, 0, 4, 0, 20480, 0, 4, 0, 20480, 0, 81920, 0, 4, 0, 96, 0, 4, 0, 16, 0, 96, 0, 4, 0, 20480, 0, 81920, 0, 0, 0, 0, 0};
@@ -1166,12 +1171,12 @@ enum { GRAM_ROWS = 4096 };
 static int gram_base, gram_cursor;
 static void ngrams_in(int k); static void ngram_opened(int g, int row, int k);
 static void pass(int k, uint32_t ticket) {
-    static const struct { int first, two, turn_b, a, b, route, down, up_x, down_x, ngram, f16; uint32_t first_g[6], qk[6], gu[6], qb[6], oa[5], ob[4], ro[4], dn[5], f16_r; } by[7] = {
-        [2] = {K2_FIRST, K2_TWO, K2_QUERY, K2_OUT_A, K2_OUT_B, K2_ROUTE, K2_DOWN, FIR_UP_2, FIR_DOWN_2, K2_NGRAM, K2_F16, {320, 128, 1, 4, 4, 512}, {160, 64, 192, 8, 8, 1024}, {288, 288, 192, 8, 8, 1024}, {512, 32, 8, 64, 8192}, {32, 32, 8, 8}, {160, 4}, {96, 4, 512}, {160, 32, 4096}, 4},
-        [3] = {K3_FIRST, K3_TWO, K3_QUERY, K3_OUT_A, K3_OUT_B, K3_ROUTE, K3_DOWN, FIR_UP_4, FIR_DOWN_4, K3_NGRAM, K3_F16, {160, 128, 1, 8, 4, 1024}, {160, 128, 288, 8, 4, 1024}, {288, 288, 288, 8, 8, 1024}, {8192, 32, 1, 4, 512}, {64, 32, 4, 8}, {160, 8}, {192, 2, 256}, {320, 16, 2048}, 2},
-        [4] = {K4_FIRST, K4_TWO, K4_QUERY, K4_OUT_A, K4_OUT_B, K4_ROUTE, K4_DOWN, FIR_UP_4, FIR_DOWN_4, K4_NGRAM, K4_F16, {320, 128, 1, 4, 4, 512}, {320, 128, 384, 4, 4, 512}, {576, 576, 384, 4, 4, 512}, {1024, 32, 8, 4, 0}, {32, 32, 8, 4}, {160, 4}, {192, 2, 256}, {320, 16, 2048}, 2},
-        [5] = {K5_ONE, K5_TWO, K5_QUERY, K5_OUT_A, K5_OUT_B, K5_ROUTE, K5_DOWN, FIR_UP_4, FIR_DOWN_4, K5_NGRAM, K5_F16, {0}, {80, 32, 240, 16, 16, 2048}, {144, 144, 240, 16, 16, 2048}, {1024, 32, 8, 4, 0}, {64, 32, 8, 4}, {320, 4}, {192, 2, 256}, {320, 16, 2048}, 2},
-        [6] = {K6_ONE, K6_TWO, K6_QUERY, K6_OUT_A, K6_OUT_B, K6_ROUTE, K6_DOWN, FIR_UP_4, FIR_DOWN_4, K6_NGRAM, K6_F16, {0}, {80, 32, 288, 16, 16, 2048}, {144, 144, 288, 16, 16, 2048}, {1024, 32, 8, 4, 0}, {64, 32, 8, 4}, {320, 4}, {192, 2, 256}, {320, 16, 2048}, 2} };
+    static const struct { int first, two, turn_b, a, b, route, down, up_x, ngram, f16; uint32_t first_g[6], qk[6], gu[6], qb[6], oa[5], ob[4], ro[4], dn[5], f16_r; } by[7] = {
+        [2] = {K2_FIRST, K2_TWO, K2_QUERY, K2_OUT_A, K2_OUT_B, K2_ROUTE, K2_DOWN, FIR_UP_2, K2_NGRAM, K2_F16, {320, 128, 1, 4, 4, 512}, {160, 64, 192, 8, 8, 1024}, {288, 288, 192, 8, 8, 1024}, {512, 32, 8, 8, 0}, {32, 32, 8, 8}, {160, 4}, {96, 4, 512}, {160, 32, 4096}, 4},
+        [3] = {K3_FIRST, K3_TWO, K3_QUERY, K3_OUT_A, K3_OUT_B, K3_ROUTE, K3_DOWN, FIR_UP_4, K3_NGRAM, K3_F16, {160, 128, 1, 8, 4, 1024}, {160, 128, 288, 8, 4, 1024}, {288, 288, 288, 8, 8, 1024}, {512, 32, 8, 8, 0}, {64, 32, 4, 8}, {160, 8}, {192, 2, 256}, {320, 16, 2048}, 2},
+        [4] = {K4_FIRST, K4_TWO, K4_QUERY, K4_OUT_A, K4_OUT_B, K4_ROUTE, K4_DOWN, FIR_UP_4, K4_NGRAM, K4_F16, {320, 128, 1, 4, 4, 512}, {320, 128, 384, 4, 4, 512}, {576, 576, 384, 4, 4, 512}, {512, 32, 8, 8, 0}, {32, 32, 8, 4}, {160, 4}, {192, 2, 256}, {320, 16, 2048}, 2},
+        [5] = {K5_ONE, K5_TWO, K5_QUERY, K5_OUT_A, K5_OUT_B, K5_ROUTE, K5_DOWN, FIR_UP_4, K5_NGRAM, K5_F16, {0}, {80, 32, 240, 16, 16, 2048}, {144, 144, 240, 16, 16, 2048}, {1024, 32, 8, 4, 0}, {64, 32, 8, 4}, {320, 4}, {192, 2, 256}, {320, 16, 2048}, 2},
+        [6] = {K6_ONE, K6_TWO, K6_QUERY, K6_OUT_A, K6_OUT_B, K6_ROUTE, K6_DOWN, FIR_UP_4, K6_NGRAM, K6_F16, {0}, {80, 32, 288, 16, 16, 2048}, {144, 144, 288, 16, 16, 2048}, {1024, 32, 8, 4, 0}, {64, 32, 8, 4}, {320, 4}, {192, 2, 256}, {320, 16, 2048}, 2} };
     const typeof(by[0]) *s = by + k; const uint64_t R = (uint64_t)k; const uint32_t rows = (uint32_t)k; static uint32_t by_place[ROWS][34]; talk *const was = now_talk;
     EACH for (int p = ITS_AT ? ITS_AT - 1 : 0; p < ITS_AT + ITS_K; p++) { uint32_t a[33] = {(uint32_t)p}; memcpy(a + 1, speed_far, 128); K(ANGLES); C(0, a, 132); B(1, turn_table, (uint64_t)(p & 63) * 512 + 256 + (uint64_t)j_ * 32768); G(1, 1, 1, 32, 1, 1); }
     now_talk = was; const int at = whose[0].at;
@@ -1242,7 +1247,7 @@ static void pass(int k, uint32_t ticket) {
         lean_look(l, L_GATE, normed, k); lean_look(l, L_UP, normed, k); beside = false;
         K(GATE_READY); B(0, low, 0); B(1, low, TILE * INNER * 4); B(2, low, TILE * INNER * 8); B(3, half, 0); B(4, far_of(L_GATE), 0); B(5, far_of(L_UP), 0); B(6, turned_by(l, L_GATE), 0); B(7, turned_by(l, L_UP), 0); C(8, &with_, 4); E(INNER, R, 1, 256);
         matrix(s->down, INNER, WIDE, shared_down[l], half, next_x, k, s->dn[1], s->dn[2], s->dn[0], 32, 4); lean_look(l, L_DOWN, (place){low.b, low.at + TILE * INNER * 8}, k);
-        experts(l, k, s->up_x, s->down_x, ticket + (uint32_t)l);
+        experts(l, k, s->up_x, ticket + (uint32_t)l);
 
         if ((l & 3) == 0) { post(); hear(); }
     }
@@ -1288,7 +1293,7 @@ static void draft_guesses(int at, int k) {
         const place from = s ? d_streams[0] : d_state, before = s ? d_split_b : split_first;
         mix_up(from, d_attn_mix[s], d_attn_mix_scale[s], d_attn_mix_base[s], d_split_a, k); mix_down(from, before, next_x, k, s ? 96 : 16); norm(next_x, WIDE, d_attn_norm[s], normed, half, true, k, 1024);
         matrix(ONE, WIDE, QUERY, d_query_a[s], half, query_low, k, 4, 512, 320, 32, 2); matrix(ONE, WIDE, KEYVALUE, d_keyval[s], half, kv, k, 4, 512, 128, 32, 2);
-        norm(query_low, QUERY, d_query_norm[s], query_low, half, true, k, 320); if (few) matrix(K3_QUERY, QUERY, HEADS * HEAD, d_query_b[s], half, query, k, 4, 512, 8192, 32, 1); else matrix(K5_QUERY, QUERY, HEADS * HEAD, d_query_b[s], half, query, k, 4, 0, 1024, 32, 8); norm(kv, KEYVALUE, d_keyval_norm[s], kv, half, false, k, 128);
+        norm(query_low, QUERY, d_query_norm[s], query_low, half, true, k, 320); if (few) matrix(K3_QUERY, QUERY, HEADS * HEAD, d_query_b[s], half, query, k, 8, 0, 512, 32, 8); else matrix(K5_QUERY, QUERY, HEADS * HEAD, d_query_b[s], half, query, k, 4, 0, 1024, 32, 8); norm(kv, KEYVALUE, d_keyval_norm[s], kv, half, false, k, 128);
         turn(query, 0, HEADS * HEAD * 4, HEAD, HEADS, at, k, false, speed_near); turn(kv, 0, 2048, HEAD, 1, at, k, false, speed_near); round_to(kv, 0, KEYVALUE, k, 1);
         K(D_BACK); C(0, b, 36); B(1, query, 0); B(2, d_window[s], 0); B(3, kv, 0); B(4, partial, 0); T(16384); G(parts, 4, R, 256, 1, 1);
         K(D_BACK_SUM); C(0, b, 36); B(1, partial, 0); B(2, d_sinks[s], 0); B(3, heads, 0); G(HEADS, R, 1, 128, 1, 1);
@@ -1540,13 +1545,13 @@ static int ngram_to_8(const uint16_t *x, uint8_t *code, int8_t *gain) {
     }
     return 0;
 }
+static MTLFunctionConstantValues *constants_of(int k) { MTLFunctionConstantValues *v = [MTLFunctionConstantValues new]; const short n = kernel_is[k].groups ?: 1; [v setConstantValue:&n type:MTLDataTypeShort atIndex:600]; const bool yes = true; [v setConstantValue:&yes type:MTLDataTypeBool atIndex:700]; [v setConstantValue:&yes type:MTLDataTypeBool atIndex:701]; return v; }
 static const char *kernels_make(const char *path) {
     NSError *e = nil; NSString *s = [NSString stringWithContentsOfFile:@(path) encoding:NSUTF8StringEncoding error:&e]; if (!s) return bad("%s is missing", path);
     MTLCompileOptions *o = [MTLCompileOptions new]; o.mathMode = MTLMathModeFast;
     id<MTLLibrary> lib = [gpu newLibraryWithSource:s options:o error:&e]; if (!lib) return bad("the kernels do not compile: %s", e.localizedDescription.UTF8String);
     for (int k = 0; k < KERNELS; k++) {
-        MTLFunctionConstantValues *v = [MTLFunctionConstantValues new]; const short n = kernel_is[k].groups ?: 1; [v setConstantValue:&n type:MTLDataTypeShort atIndex:600]; const bool yes = true; [v setConstantValue:&yes type:MTLDataTypeBool atIndex:700]; [v setConstantValue:&yes type:MTLDataTypeBool atIndex:701];
-        id<MTLFunction> f = [lib newFunctionWithName:@(kernel_is[k].name) constantValues:v error:&e];
+        id<MTLFunction> f = [lib newFunctionWithName:@(kernel_is[k].name) constantValues:constants_of(k) error:&e];
         if (f) kernel[k] = [gpu newComputePipelineStateWithFunction:f error:&e];
         if (!kernel[k]) return bad("the kernel %s: %s", kernel_is[k].name, e.localizedDescription.UTF8String ?: "is not there");
     }
@@ -1650,6 +1655,7 @@ static const char *engine_start(const char *model, const char *kernels, int long
         router_to_8(w, (int8_t *)at_(router8[l])); for (int i = 0; i < NAMES * WIDE; i++) to[i] = (uint16_t)((w[i] + 0x7fff + (w[i] >> 16 & 1)) >> 16); }
     static const uint32_t near_[32] = {0x3f800000, 0x3f3ff911, 0x3f0ff59a, 0x3ed7e89b, 0x3ea1e89b, 0x3e72d423, 0x3e361887, 0x3e088d77, 0x3dcccccd, 0x3d99940d, 0x3d6655c2, 0x3d2cba15, 0x3d0186e3, 0x3cc2434f, 0x3c91ad39, 0x3c5a7bf2, 0x3c23d70a, 0x3bf5b9b0, 0x3bb8449c, 0x3b8a2e77, 0x3b4f3e38, 0x3b1b690d, 0x3ae91528, 0x3aaec98e, 0x3a83126f, 0x3a44948c, 0x3a136a16, 0x39dd1725, 0x39a5cb60, 0x3978a815, 0x393a7753, 0x390bd472},
         far_[32] = {0x3f800000, 0x3f300a3a, 0x3ef21c1f, 0x3ea67d01, 0x3e64f92e, 0x3e1d7475, 0x3dd88cb4, 0x3d94e963, 0x3d4ccccd, 0x3d0cd4fb, 0x3cc1b019, 0x3c8530ce, 0x3c372dbf, 0x3bfbed88, 0x3bad3d5e, 0x3b6e4237, 0x3b147ae1, 0x3ab714e0, 0x3a5ebdb6, 0x3a0530ce, 0x399bb3af, 0x39305978, 0x38be904d, 0x383e9b5f, 0x37a3d70c, 0x36b443d0, 0x3677eba6, 0x362a7be8, 0x35ea77ff, 0x35a13bdc, 0x355dbf30, 0x35187c4d};
+    atexit(let_go); for (int i = 0; i < 4; i++) { const int s = (int[]){SIGHUP, SIGTERM, SIGINT, SIGQUIT}[i]; struct sigaction was; if (!sigaction(s, NULL, &was) && was.sa_handler == SIG_DFL) signal(s, leaves); }
     thread_time_constraint_policy_data_t punctual = {24000, 12000, 24000, true}; thread_policy_set(pthread_mach_thread_np(pthread_self()), THREAD_TIME_CONSTRAINT_POLICY, (thread_policy_t)&punctual, THREAD_TIME_CONSTRAINT_POLICY_COUNT);
     for (int i = 0; i < WORDS; i++) { size_t n; char *s = ds4_token_text(NULL, i, &n); size_t j = 0; while (j < n && isspace((uint8_t)s[j])) j++; is_blank[i] = n && j == n; ends_line[i] = n && s[n - 1] == '\n'; const uint8_t *u = (const uint8_t *)s; starts_digit[i] = n && isdigit(u[0]); starts_letter[i] = n && (isalpha(u[0]) || (u[0] >= 0xC3 && u[0] <= 0xD4)); starts_bare[i] = n && !isspace(u[0]); has_letter[i] = false; for (size_t k = 0; k < n; k++) has_letter[i] |= isalpha(u[k]) || u[k] >= 128; ends_open[i] = n && (isalpha(u[n - 1]) || u[n - 1] == '_' || u[n - 1] == '\'' || (n > 1 && u[n - 2] >= 0xC3 && u[n - 2] <= 0xD4) || (n > 2 && !memcmp(u + n - 3, "\xe2\x80\x99", 3))); free(s); }
     for (int i = 0; i < 256; i++) fading[i] = expf(-(float)i / 30); for (int i = 0; i < LAYERS * NAMES; i++) dear[i] = 1, first_ones[i] = (uint16_t)i;

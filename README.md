@@ -6,9 +6,9 @@ The model's experts take 137 GB at 2 bits a weight. The engine keeps the ones in
 
 | On an M1 Max with 64 GB | |
 | --- | --- |
-| Writes | **38–43 tok/s** in agent sessions |
+| Writes | **41–45 tok/s** in agent sessions |
 | Reads | **250–280 tok/s** |
-| Real bugs fixed from a one-sentence report | **15 of 15**, in 1.5 to 15 minutes each |
+| Real bugs fixed from a one-sentence report | **16 of 17**, in 1.5 to 15 minutes each |
 | Endless loops it leaves by itself | **9 of 10** recorded ones |
 | Context | **200,000 tokens** |
 
