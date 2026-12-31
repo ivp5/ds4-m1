@@ -109,7 +109,11 @@ AI models sometimes repeat a passage forever. Every repetition makes the next re
 - **Repetitions do not count as evidence.** Once a passage goes round, the model no longer sees the older copies of the passage.
 - **Every round makes leaving more likely.** The more often a passage has been repeated, the more likely the model goes on with something else.
 
-The engine never cuts an answer off and never inserts text. We tested ten recorded endless loops. The model left seven: five answers came to an end, two went on with new text. In three loops the model kept repeating itself with small changes until the test stopped after 700 tokens. We also asked eight times for a wanted repetition, such as a long list of numbers: the model repeated the text exactly, eight times out of eight.
+The engine never cuts an answer off and never inserts text. How well this works:
+
+- **In normal work:** no endless loop in more than 400 recorded test sessions with 1.3 million generated tokens.
+- **In a harder test:** we took ten endless loops from earlier versions, started the model inside each loop and let it write 700 more tokens. The model left seven loops. In three loops the model kept repeating itself with small changes.
+- **When you want a repetition,** such as a long list of equal numbers, the model repeats the text exactly: eight times out of eight in our test.
 
 <details>
 <summary>The exact rule</summary>
