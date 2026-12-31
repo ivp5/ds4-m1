@@ -164,6 +164,7 @@ typedef struct {
     bool ngrams_in_ram;
     bool wait_for_every_expert;
     bool keep_experts;
+    ds4_cache_options cache;
     bool read_quickly;
     bool ssd_streaming_cold;
     bool ssd_streaming_full_layers_set;

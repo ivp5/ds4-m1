@@ -1027,6 +1027,14 @@ static agent_config parse_options(int argc, char **argv) {
                 fprintf(stderr, "ds4-agent: --power must be between 1 and 100\n");
                 exit(2);
             }
+        } else if (!strcmp(arg, "--cache-remap") || !strcmp(arg, "--cache-compact") ||
+                   !strcmp(arg, "--cache-rescue-moderate") || !strcmp(arg, "--cache-rescue-high") ||
+                   !strcmp(arg, "--cache-rescue-critical")) {
+            const char *value = need_arg(&i, argc, argv, arg);
+            if (ds4_cache_parse(&c.engine.cache, arg, value) != 1) {
+                fprintf(stderr, "invalid value for %s: %s\n", arg, value);
+                exit(2);
+            }
         } else if (!strcmp(arg, "--keep-experts")) {
             c.engine.keep_experts = on_off_arg(need_arg(&i, argc, argv, arg), arg);
         } else if (!strcmp(arg, "--skip-negligible")) {

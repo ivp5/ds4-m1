@@ -48,3 +48,7 @@ To update: `git pull`, then `make deepseek-setup`. Only new or changed model fil
 - antirez's agent, server and command line. The model looks at pictures.
 - `/defused`, `/blackfrost` and `--tool-advice`.
 - The setup says what is missing and downloads faster.
+
+## Expert cache shrink policy
+
+Added independent `--cache-remap` and `--cache-compact` switches and per-decision moderate, high and critical expert rescue budgets. Both switches default to on. Upgrades invalidate the previous cache watcher generation before removing incompatible shared objects. Unfinished emergency releases retry at a later memory check. The idle scheduler wakes to offer reclaimable buffers to macOS even without new input. The engine now checks for purged buffers before reserving slots for predicted reads and leaves background refill paused after a bulk release. See the expert cache eviction section in README.md for tests and benchmark commands.

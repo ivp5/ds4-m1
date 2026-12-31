@@ -4,3 +4,7 @@
 /trash/
 *.d
 /hands
+
+/test-cache-*
+/ds4-cache-test
+/ds4-server-cache-test

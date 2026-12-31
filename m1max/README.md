@@ -157,3 +157,102 @@ make deepseek-setup
 | `trash_rm.c` | the `rm` that moves files to the Trash |
 | `setup.py`, `MANIFEST` | the files of the model, their sizes and SHA-256 |
 | `licenses/` | Apache 2.0, and the licence of the `/blackfrost` factors |
+
+## Expert cache eviction
+
+When memory pressure requires the cache to shrink, `--cache-remap on|off` selects low-value whole slabs and `--cache-compact on|off` rescues individual valuable experts into surviving slabs. Both default to `on` and can be changed independently. Set both to `off` to use tail release without rescue copies. Remapping moves descriptors and leaves surviving payloads in place. Compaction copies expert payloads.
+
+The copy limits are specified in experts per shrink decision, across all slabs released by that decision. `--cache-rescue-moderate`, `--cache-rescue-high`, and `--cache-rescue-critical` accept decimal integers from 0 to 64 or `off`. Their defaults are 64, 8, and 0 respectively. One expert is 8.5 MiB, so the default limits correspond to 544 MiB, 68 MiB, and zero payload bytes. This limit measures payload copied, not total memory traffic or process RAM. Disabling compaction makes the effective copy limit zero without changing the configured limits. `--ssd-streaming-cache-experts` sets cache capacity and is independent of these per-shrink copy limits. Full release always copies zero experts.
+
+```sh
+./m1max/ds4-agent --ctx 200000 --cache-remap on --cache-compact on \
+  --cache-rescue-moderate 64 --cache-rescue-high 8 --cache-rescue-critical 0
+./m1max/ds4-server --port 8000 --cache-remap on --cache-compact off
+./m1max/ds4 --cache-remap off --cache-compact on \
+  --cache-rescue-moderate 16 --cache-rescue-high off -p "Explain a cache miss."
+./m1max/ds4-agent --cache-remap off --cache-compact off
+```
+
+Run portable policy and parser tests with `make -C m1max test-cache`, and deterministic trace replay with `make -C m1max bench-cache`. These tests do not require weights or Metal.
+
+For a native comparison, build the opt-in injection binary with `make -C m1max cache-native`. With a local pack and a fixed prompt, run from the repository root:
+
+```sh
+mkdir -p misc
+echo 'Answer briefly and precisely. Explain how an LRU cache differs from a cache that scores entries by recent and frequent use. Give one concrete tradeoff.' > misc/cache-prompt.txt
+python3 m1max/bench_cache.py --model models/deepseek_1214 \
+  --prompt-file misc/cache-prompt.txt --output misc/cache-results \
+  --after 8 --protected-retries 4 --trials 3 --tokens 256
+python3 m1max/bench_cache.py --model models/deepseek_1214 \
+  --prompt-file misc/cache-prompt.txt --output misc/cache-exact \
+  --after 8 --protected-retries 4 --trials 1 --tokens 64 \
+  --skip-negligible off --resume-index 12
+python3 m1max/test_cache_server.py --output misc/cache-server
+```
+
+The script runs one process at a time for all four modes and the no-injection, moderate, high and critical scenarios. It starts each trial with an empty application cache, including when `--keep-experts on` is requested. This clears the live test binaries' shared cache. The default injection point is the eighth non-tile checkpoint. Use `--after N` to change it. A protected read can defer a release to a later checkpoint. By default the script stops there. With `--protected-retries N` it retains the rejected attempt and restarts that trial cold up to N times. Only accepted attempts have empty `errors` in the manifest. Use `--resume-index` to require a particular zero-based index for the first token after a release. The script records commands, binary and prompt hashes, wall times, exit codes, stdout, stderr and parsed cache events in the output directory. It rejects missing or deferred releases, unexpected shrinks, inconsistent capacities and rescue counts outside the selected budget.
+
+Inspect the recorded fallback reasons and number of slabs moved before comparing modes. Wall time includes startup. The expert layout at the checkpoint, demand sequence and OS file cache can still differ between live runs. Keep the model, prompt, seed, sampling, context, cache ceiling, speculative settings and `--skip-negligible` fixed. Compare remap against legacy, compact against legacy, and combined against remap.
+
+### Cache validation
+
+Run these commands from the repository root. The third needs a Metal device and uses three real 544 MiB slabs with synthetic contents. It uses a process-specific shared-memory namespace.
+
+```sh
+make -C m1max
+(cd m1max && python3 test_cache_flags.py && python3 test_cache_validation.py)
+make -C m1max test-cache-native
+make -C m1max -B test-cache TESTFLAGS="-std=c99 -D_DEFAULT_SOURCE -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined"
+make -C m1max -B bench-cache
+```
+
+The native fixture checks all four modes with persistence on and off. It exercises a pending reservation, a partial POSIX read during urgent release, an unretained Metal command writing a rescue source, the first predicted read after idle purge, regrowth, stale snapshot rejection and bulk refill suppression. It reopens named buffers across a hole, verifies synthetic payloads, checks missing and duplicate records, and interrupts a child process between invalidation and publication. It also checks cleanup after lock contention with and without a new cache owner. The live test binaries use their own persistent namespace. Normal runs discard incompatible e2 cache objects and use e3.
+
+Set `DS4_CACHE_TRACE=1` to log policy, capacities, shrink latency, deferrals, movement and cumulative demand/SSD statistics to stderr. A first-release time of -1 means no slab was released. Subtract snapshots for the same demand window. SSD bytes count submitted reads, including background work. Wait time covers the existing decode wait counter. Test CLI session generation also reports elapsed time from prompt processing to first output and from the most recent shrink completion to the next output. Keep byte verification separate from timings.
+
+The test builds support `DS4_CACHE_INJECT=moderate|high|critical|cycle`. They inject at the first eligible boundary at or after `DS4_CACHE_AFTER` (default 1). Set `DS4_CACHE_TILE=1` to count prefill tile boundaries instead. Cycle alternates single-slab release and regrowth when room permits. Real pressure handling remains active. Inspect the logs for the requested action, an actual release and the resulting capacity. With a pack and a long prompt, run sequentially:
+
+```sh
+pack=/path/to/deepseek_1214
+prompt=/path/to/long-prompt.txt
+export DS4_CACHE_TRACE=1 DS4_CLI_FORCE_SESSION=1
+run_cache_trial() {
+    ./m1max/ds4-cache-test --model "$pack" --prompt-file "$prompt" --ctx 32768 \
+        --seed 1 --temp 0 --tokens 256 --ssd-streaming-cache-experts 3584 "$@"
+}
+DS4_CACHE_INJECT=cycle run_cache_trial --keep-experts off
+DS4_CACHE_TILE=1 DS4_CACHE_AFTER=20 DS4_CACHE_INJECT=high run_cache_trial --keep-experts on
+DS4_CACHE_VERIFY=1 run_cache_trial --keep-experts on
+DS4_CACHE_INTERRUPT=1 run_cache_trial --keep-experts on  # expect 86 on first occupied invalidation
+DS4_CACHE_VERIFY=1 run_cache_trial --keep-experts on
+DS4_CACHE_INJECT=cycle ./m1max/ds4-server-cache-test --model "$pack" --port 8000 --keep-experts off
+```
+
+Check the number of restored experts before interpreting verification. The watcher may have purged the entire cache under pressure. The loopback server test waits for an actual `cache lend` event before resuming two sessions and checks for `cache takeback` afterward. With persistence off, the scheduler wakes after two idle seconds once outstanding reads drain. macOS decides whether to discard any volatile buffers. The Metal fixture forces a discard separately. Compare output using a fixed route and identical residency before attributing differences to eviction. Approximate routing can change with the resident set.
+
+### Synthetic replay results
+
+On macOS arm64, 50 identical trials per cell replayed 20,000 lookups per trial against 3,584 starting slots. IDs with higher scores were requested more often. Each eighth slot was reversed to put outliers in weak slabs. Misses did not refill the simulated cache. The table shows misses per trial. The control had none.
+
+| Final slots and tier | Both off | Remap only | Compact only | Both on |
+| --- | ---: | ---: | ---: | ---: |
+| 3,520 moderate | 669 | 91 | 10 | 10 |
+| 1,152 high | 16,952 | 10,165 | 16,864 | 10,084 |
+| 1,152 critical | 16,952 | 10,165 | 16,952 | 10,165 |
+
+The combined policy copied eight synthetic experts per moderate and high decision, including the entire 38-slab high reduction. Critical copied zero. Replay prints aggregate counts and median and p95 CPU times for planning and simulated commit. These results do not measure real payload copying, SSD traffic, GPU synchronization, latency to first release or token throughput.
+
+### Live comparison on M1 Max
+
+On a 64 GB M1 Max with the 1214 pack and base `31be445`, the commands above gave these median decode rates in tokens/s. Each cell has three 256-token trials starting with 3,584 slots. One moderate compact-only attempt deferred and was repeated cold. The OS file cache was left warm between trials.
+
+| Pressure and final slots | Both off | Remap only | Compact only | Both on |
+| --- | ---: | ---: | ---: | ---: |
+| None, 3,584 | 37.79 | 38.59 | 38.54 | 38.93 |
+| Moderate, 3,520 | 37.85 | 37.13 | 36.55 | 27.47 |
+| High, 1,152 | 19.81 | 20.44 | 20.24 | 19.48 |
+| Critical, 1,152 | 19.25 | 19.59 | 19.91 | 19.83 |
+
+Approximate outputs differed even across repeated runs of the same mode without shrinking. In the separate exact comparison, all 16 outputs matched byte for byte. That comparison used one 64-token trial per cell. Every injected run resumed at output index 12. For moderate pressure, adding compaction to remapping increased shrink time from 0.053 to 44.722 ms and reduced submitted reads by about 80 MB. These trials do not establish a throughput benefit from compaction.
+
+The low moderate combined rate prompted a follow-up with four pairs of 256-token trials, reversing the order of remap-only and combined each pair. Median decode was 38.16 tokens/s with remapping alone and 37.06 with both enabled. Median shrink time was 0.044 ms and 41.958 ms respectively. The larger slowdown in the grouped run did not repeat. These small samples used approximate routing and different live demand.

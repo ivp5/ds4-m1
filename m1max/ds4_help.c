@@ -179,6 +179,11 @@ static void print_model_runtime(FILE *fp, const help_colors *c,
     opt(fp, c, "--ssd-streaming", "Metal/CUDA/ROCm: opt in to SSD-backed model streaming instead of full residency.");
     opt(fp, c, "--ssd-streaming-cold", "SSD streaming: skip default popularity-based expert-cache preload.");
     opt(fp, c, "--skip-negligible on|off", "Skip experts whose effect is negligible. About twice as fast; no loss seen in task tests, only a small shift in token probabilities. Default: on.");
+    opt(fp, c, "--cache-remap on|off", "Choose lower-value slabs when shrinking. Default: on.");
+    opt(fp, c, "--cache-compact on|off", "Rescue valuable experts before releasing slabs. Default: on.");
+    opt(fp, c, "--cache-rescue-moderate 0-64|off", "Copy budget per moderate shrink in experts. Default: 64.");
+    opt(fp, c, "--cache-rescue-high 0-64|off", "Copy budget per high-pressure shrink in experts. Default: 8.");
+    opt(fp, c, "--cache-rescue-critical 0-64|off", "Copy budget per critical shrink in experts. Default: 0.");
     opt(fp, c, "--keep-experts on|off", "Keep the experts in memory after quitting, up to 6 hours, for a faster next start. Default: off.");
     opt(fp, c, "--ssd-streaming-cache-experts N|NGB", "SSD streaming cache target. N requests dynamic expert slots; NGB also reserves two full prefill layers. Either may be reduced to fit the model, graph, context, and backend working set.");
     opt(fp, c, "--ssd-streaming-full-layers N", "GLM Metal streaming: keep the first N routed layers fully resident. Default: auto from NGB expert budget; use 0 to disable.");

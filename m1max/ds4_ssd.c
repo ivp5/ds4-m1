@@ -13,6 +13,38 @@
 #define MAP_ANONYMOUS MAP_ANON
 #endif
 
+int ds4_cache_parse(ds4_cache_options *o, const char *flag, const char *v) {
+    static const char *names[] = {"--cache-remap", "--cache-compact", "--cache-rescue-moderate", "--cache-rescue-high", "--cache-rescue-critical"};
+    unsigned *fields[] = {&o->remap, &o->compact, &o->moderate, &o->high, &o->critical};
+    int i;
+    for (i = 0; i < 5 && strcmp(flag, names[i]); i++) {}
+    if (i == 5) return 0;
+    if (!v || !*v) return -1;
+    unsigned n = 0;
+    if (i < 2) {
+        if (!strcmp(v, "on")) n = 1;
+        else if (strcmp(v, "off")) return -1;
+    } else if (strcmp(v, "off")) {
+        for (const char *p = v; *p; p++) {
+            if (*p < '0' || *p > '9') return -1;
+            n = n * 10 + (unsigned)(*p - '0');
+            if (n > 64) return -1;
+        }
+    }
+    *fields[i] = n;
+    o->present |= 1u << i;
+    return 1;
+}
+ds4_cache_options ds4_cache_resolve(const ds4_cache_options *o) {
+    ds4_cache_options r = *o;
+    if (!(r.present & 1)) r.remap = 1;
+    if (!(r.present & 2)) r.compact = 1;
+    if (!(r.present & 4)) r.moderate = 64;
+    if (!(r.present & 8)) r.high = 8;
+    if (!(r.present & 16)) r.critical = 0;
+    return r;
+}
+
 static const uint64_t DS4_GIB = 1024ull * 1024ull * 1024ull;
 
 bool ds4_parse_gib_arg(const char *s, uint64_t *bytes) {

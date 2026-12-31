@@ -28,7 +28,7 @@ extern void (*ds4_sleep)(void);
 extern void (*ds4_wake)(int);
 extern void (*ds4_yield)(void);
 extern void (*ds4_idle_soon)(void);
-extern bool (*ds4_spare)(void);
+extern int (*ds4_spare)(void);
 extern bool ds4_keys;
 static int gpu_pipe[2] = {-1, -1};
 
@@ -82,7 +82,7 @@ static void give_way(void) {
             const int i = (now_runs + k) % highest;
             if (tasks[i].state == READY) { go(i); return; }
         }
-        look(ds4_spare && ds4_spare() ? 1 : -1);
+        look(ds4_spare ? ds4_spare() : -1);
     }
 }
 

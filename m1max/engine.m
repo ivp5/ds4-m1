@@ -16,6 +16,8 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include "ds4.h"
+#include "cache_plan.h"
+#include "cache_pressure.h"
 #include "ds4_image.h"
 #include <mach/mach.h>
 #include <mach/mach_host.h>
@@ -155,7 +157,8 @@ static float speed_near[32], speed_far[32];
 
 enum { SLAB = 64, PLACES = LAYERS * NAMES, SLABS = PLACES / SLAB, FLYING = 96, BOOK = 2048, PLAN = 512 };
 static id<MTLBuffer> slab[SLABS]; static uint8_t *slab_at[SLABS]; static uint64_t slab_gpu[SLABS];
-static bool keep_wanted; static struct { uint64_t pack; uint32_t runs; int32_t lies[PLACES]; } *kept;
+static int backing_id[SLABS]; static bool backing_live[SLABS], backing_present[SLABS], backing_starting;
+static bool keep_wanted; static void persist_slot(int p, int expert); static struct { uint64_t pack; uint32_t runs; int32_t lies[PLACES]; } *kept;
 static int places, places_most = PLACES;
 static int32_t place_of[LAYERS * NAMES], holds[PLACES];
 static uint32_t used_at[PLACES], clock_of_layers = 1024;
@@ -728,7 +731,7 @@ static int free_line(void) {
 }
 static void open_line(int32_t e, int kind) {
     const int i = free_line();
-    const int32_t p = room_for(e); if (kept) kept->lies[p] = -1; holds[p] = e; used_at[p] = clock_of_layers - (kind != URGENT); place_of[e] = p | ON_ITS_WAY;
+    const int32_t p = room_for(e); persist_slot(p, -1); holds[p] = e; used_at[p] = clock_of_layers - (kind != URGENT); place_of[e] = p | ON_ITS_WAY;
     flying[i].expert = e; flying[i].place = p; flying[i].kind = kind; flying[i].got = flying[i].asked = 0; flying[i].due = LAYERS; flying[i].turn = ++lines_opened; lines_of[kind]++; reads++; late_reads += kind == LATE; soon_reads += kind == SOON;
 }
 static uint32_t late_piece = PIECE_LATE; static int late_lines = 3;
@@ -802,8 +805,12 @@ static void foresee(int l, int name) {
     const int32_t e = l * NAMES + name; if (place_of[e] >= 0 || lines_of[URGENT] >= sight_queue || lines_of[URGENT] + lines_of[SOON] + lines_of[LATE] >= FLYING / 2) return;
     open_line(e, URGENT); for (int j = 0; j < FLYING; j++) if (flying[j].expert == e) flying[j].due = l; used_at[place_of[e] & ~ON_ITS_WAY] = clock_of_layers + (uint32_t)(l < 6 ? l + 2 : 6); foretold[e] = true; sight_reads++;
 }
+static void take_back(void);
 static void first_ahead(int word) {
     if (!look_set || !sight_first || wait_for_all) return; const uint16_t *v = sight_first + 36 * (size_t)word;
+    // After idle, prediction can reserve a slot before rows_pass reaches
+    // memory_look. Invalidate purged occupants before the first such read.
+    take_back();
     for (int i = 0; i < 6; i++) for (int l = 0; l < 6; l++) { const int e = v[6 * l + i] & 511; const float p = (float)(v[6 * l + i] >> 9) / 127; if (e < NAMES && p >= .3f && p * p * dear[l * NAMES + e] >= sight_floor * price * price) foresee(l, e); }
     bring();
 }
@@ -850,7 +857,8 @@ static void look_ahead(int l, int k) {
     bring();
 }
 static double heard_at, usual[LAYERS + 1][ROWS + 1]; static int run_of; static bool awake, slept, unsure; static uint64_t overslept, naps;
-int ds4_idle_fd = -1; void (*ds4_idle_soon)(void); bool (*ds4_spare)(void), ds4_keys;
+int ds4_idle_fd = -1; void (*ds4_idle_soon)(void); int (*ds4_spare)(void); bool ds4_keys;
+static bool cache_trace, lent;
 static const struct aiocb *in_progress[FLYING];
 static const struct timespec service_again = {0, 4000000};
 static void rest(void) {
@@ -878,16 +886,28 @@ static bool hear_drive(void) {
         const int32_t e = flying[i].expert, p = flying[i].place;
         if (err || aio_return(&flying[i].io) != flying[i].asked) die("the drive gives layer %d's expert %d not whole: %s", e / NAMES, e % NAMES, strerror(err));
         news = true; flying[i].got += flying[i].asked; flying[i].asked = 0; if (flying[i].got < EXPERT) { if (flying[i].kind == LATE && lines_of[LATE] > LATE_MOST) line_back(i); continue; } lines_of[flying[i].kind]--;
-        flying[i].expert = -1; place_of[e] = p; lies_at(e, p); if (kept) kept->lies[p] = e;
+        flying[i].expert = -1; place_of[e] = p; lies_at(e, p); persist_slot(p, e);
         if (e / NAMES == open_layer && open_missing && waits_for[e % NAMES] && (waits_for[e % NAMES] = false, !--open_missing) && !in_tiles) { const double s_ = clock_ms() - stood_from; stood_ms += s_; stood_by[stood_what][stood_beside] += s_; stood_by_n[stood_what][stood_beside]++; __atomic_thread_fence(__ATOMIC_SEQ_CST); say_flag(2 * box_ticket + 2); box_ticket++; open_layer++; unsure = true; }
     }
     return news;
 }
 
-static double worked_at; static void lend(void), take_back(void);
-static bool spare(void) {
-    const double t = clock_ms(); if (ds4_keys && t - worked_at > 1000) worked_at = t, take_back(), post(); ds4_keys = false;
-    if (first_at >= first_n && !(lines_of[LATE] + lines_of[SOON] + lines_of[URGENT])) { if (t - worked_at > 2000) lend(); return false; } late_piece = EXPERT; late_lines = 4; hear_drive(); bring(); late_piece = PIECE_LATE; late_lines = 3; return lines_of[LATE] > 0;
+static double worked_at; static void lend(void);
+// Milliseconds until the scheduler must service I/O or lend idle buffers.
+static int spare(void) {
+    const double t = clock_ms();
+    if (ds4_keys && t - worked_at > 1000) worked_at = t, take_back(), post();
+    ds4_keys = false;
+    if (first_at < first_n || lines_of[LATE] || lines_of[SOON] || lines_of[URGENT]) {
+        late_piece = EXPERT; late_lines = 4; hear_drive(); bring();
+        late_piece = PIECE_LATE; late_lines = 3;
+        return 1;
+    }
+    if (lent || kept) return -1;
+    const double left = 2000 - (t - worked_at);
+    if (left > 0) return (int)ceil(left);
+    lend();
+    return -1;
 }
 static bool hear(void) {
     bool news = hear_drive();
@@ -910,7 +930,13 @@ static struct { double all, wired, squeezed, swapped, anonymous, reusable, free,
 static double swap_first, looked_at, calm_since, asked_back = 1; static int lock_file = -1;
 static uint64_t system_number(const char *name) { uint64_t v = 0; size_t n = sizeof v; return sysctlbyname(name, &v, &n, NULL, 0) ? 0 : n == 4 ? *(uint32_t *)&v : v; }
 static mach_port_t host;
+#ifdef DS4_CACHE_FIXTURE
+static bool freeze_memory;
+#endif
 static void memory_now(void) {
+#ifdef DS4_CACHE_FIXTURE
+    if (freeze_memory) return;
+#endif
     vm_statistics64_data_t v; mach_msg_type_number_t n = HOST_VM_INFO64_COUNT; if (!host) host = mach_host_self(); struct xsw_usage s = {0}; size_t z = sizeof s; const double page = (double)vm_kernel_page_size / GIB;
     if (host_statistics64(host, HOST_VM_INFO64, (host_info64_t)&v, &n)) return; sysctlbyname("vm.swapusage", &s, &z, NULL, 0);
     mem.all = (double)system_number("hw.memsize") / GIB; mem.wired = v.wire_count * page; mem.squeezed = v.compressor_page_count * page; mem.anonymous = v.internal_page_count * page; mem.free = v.free_count * page; mem.files = v.external_page_count * page;
@@ -932,75 +958,454 @@ static int places_that_fit(double own) {
     return left > 0 ? (int)(left * GIB / EXPERT) / SLAB * SLAB : 0;
 }
 
-static const char *kept_name(int i) { static char n[32]; snprintf(n, sizeof n, "/ds4-e2-%d-%d", (int)getuid(), i); return n; }
+static const char *kept_name(int i) { static char n[32];
+#ifdef DS4_CACHE_FIXTURE
+    snprintf(n, sizeof n, "/ds4-f-%d-%d", (int)getpid(), i);
+#elif defined(DS4_CACHE_TEST)
+    snprintf(n, sizeof n, "/ds4-t3-%d-%d", (int)getuid(), i);
+#else
+    snprintf(n, sizeof n, "/ds4-e3-%d-%d", (int)getuid(), i);
+#endif
+    return n;
+}
+static bool kept_fits(int fd, size_t n) {
+    // Darwin rounds POSIX shared objects up to a page and won't resize them.
+    struct stat st;
+    return !fstat(fd, &st) && st.st_size >= (off_t)n && (size_t)st.st_size - n < (size_t)getpagesize();
+}
 static void *kept_room(int i, size_t n) {
-    const int fd = shm_open(kept_name(i), O_RDWR | O_CREAT, 0600); struct stat s; if (fd < 0) return NULL; const bool there = !fstat(fd, &s) && ((size_t)s.st_size >= n || !ftruncate(fd, (off_t)n));
-    void *m = there ? mmap(NULL, n, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0) : MAP_FAILED; close(fd); return m == MAP_FAILED ? NULL : m;
+    const bool metadata = i == SLABS;
+    int fd = metadata || backing_present[i] ? shm_open(kept_name(i), O_RDWR, 0) : -1;
+    if (fd >= 0 && !kept_fits(fd, n)) {
+        close(fd);
+        if (!metadata || shm_unlink(kept_name(i))) return NULL;
+        fd = -1;
+    }
+    const bool fresh = fd < 0;
+    if (fresh) {
+        // Never create zero-filled bytes for a slab with published expert IDs.
+        if (!metadata && backing_present[i]) return NULL;
+        fd = shm_open(kept_name(i), O_RDWR | O_CREAT | O_EXCL, 0600);
+        if (fd < 0) return NULL;
+    }
+    void *m = MAP_FAILED;
+    if (!fresh || !ftruncate(fd, (off_t)n))
+        m = mmap(NULL, n, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    close(fd);
+    if (m == MAP_FAILED) {
+        if (fresh) shm_unlink(kept_name(i));
+        return NULL;
+    }
+    if (metadata && fresh) memset(((typeof(kept))m)->lies, -1, sizeof kept->lies);
+    return m;
+}
+// Unlinking a name alone leaves the previous watcher's mapping alive.
+static bool retire_generation(const char *name) {
+    const int fd = shm_open(name, O_RDWR, 0);
+    if (fd < 0) return errno == ENOENT;
+    if (kept_fits(fd, sizeof *kept)) {
+        typeof(kept) k = mmap(NULL, sizeof *k, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+        if ((void *)k == MAP_FAILED) { close(fd); return false; }
+        __atomic_add_fetch(&k->runs, 1, __ATOMIC_RELEASE);
+        munmap(k, sizeof *k);
+    }
+    close(fd);
+    return true;
 }
 static void kept_gone(void) {
-    const int fd = shm_open(kept_name(SLABS), O_RDWR, 0); if (fd >= 0) { typeof(kept) k = mmap(NULL, sizeof *k, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0); if ((void *)k != MAP_FAILED) k->runs++, munmap(k, sizeof *k); close(fd); }
+    if (!retire_generation(kept_name(SLABS))) return;
     for (int i = 0; i <= SLABS; i++) shm_unlink(kept_name(i));
 }
-static double kept_size(void) { int n = 0; for (int i = 0; i < SLABS; i++) { const int fd = shm_open(kept_name(i), O_RDONLY, 0); if (fd >= 0) n++, close(fd); } return n * (double)SLAB * EXPERT / GIB; }
-static void kept_watch(void) {
-    const uint32_t mine = ++kept->runs; const pid_t of = getpid(); if (fork()) return; setsid(); for (int i = 0; i < 1024; i++) close(i); host = 0; for (int gone = 0; gone < 6 * 3600;) {
-        poll(NULL, 0, 1000); if (kept->runs != mine) _exit(0); if (!gone && !kill(of, 0)) continue; gone++; memory_now(); if (mem.pressure > 1 || mem.free + mem.files < KEEP_FREE + 2) break; }
-    if (kept->runs == mine) kept_gone(); _exit(0);
+static double kept_size(void) {
+    int n = 0;
+    for (int i = 0; i < SLABS; i++) {
+        const int fd = shm_open(kept_name(i), O_RDONLY, 0);
+        if (fd >= 0) { n += kept_fits(fd, (size_t)SLAB * EXPERT); close(fd); }
+    }
+    return n * (double)SLAB * EXPERT / GIB;
 }
+static void kept_cleanup(uint32_t mine) {
+    /* Serialize the final generation check and unlink against engine startup. */
+    struct flock lock = {.l_type = F_WRLCK, .l_whence = SEEK_SET};
+    // A failed startup or a test engine can hold the lock without taking over.
+    while (__atomic_load_n(&kept->runs, __ATOMIC_ACQUIRE) == mine) {
+        if (!fcntl(lock_file, F_SETLK, &lock)) {
+            if (__atomic_load_n(&kept->runs, __ATOMIC_ACQUIRE) == mine) kept_gone();
+            return;
+        }
+        if (errno != EACCES && errno != EAGAIN && errno != EINTR) return;
+        poll(NULL, 0, 250);
+    }
+}
+static void kept_watch(void) {
+    const uint32_t mine = __atomic_add_fetch(&kept->runs, 1, __ATOMIC_RELEASE); const pid_t of = getpid(); if (fork()) return; setsid(); for (int i = 0; i < 1024; i++) if (i != lock_file) close(i); host = 0; for (int gone = 0; gone < 6 * 3600;) {
+        poll(NULL, 0, 1000); if (__atomic_load_n(&kept->runs, __ATOMIC_ACQUIRE) != mine) _exit(0); if (!gone && !kill(of, 0)) continue; gone++; memory_now(); if (mem.pressure > 1 || mem.free + mem.files < KEEP_FREE + 2) break; }
+    kept_cleanup(mine);
+    _exit(0);
+}
+/* Persistent records are keyed by physical object, independent of logical order. */
+static void persist_slot(int p, int expert) {
+    if (kept) {
+        int32_t *record = &kept->lies[backing_id[p / SLAB] * SLAB + p % SLAB];
+#ifdef DS4_CACHE_TEST
+        int32_t old = __atomic_load_n(record, __ATOMIC_SEQ_CST);
+#endif
+        __atomic_store_n(record, expert, __ATOMIC_SEQ_CST);
+#ifdef DS4_CACHE_TEST
+        if (expert < 0 && old >= 0 && getenv("DS4_CACHE_INTERRUPT") && !strcmp(getenv("DS4_CACHE_INTERRUPT"), "1")) _exit(86);
+#endif
+    }
+}
+static void retire_backing(int k) {
+    if (!kept) return;
+    const int id = backing_id[k];
+    for (int j = 0; j < SLAB; j++) __atomic_store_n(&kept->lies[id * SLAB + j], -1, __ATOMIC_RELEASE);
+    munmap(slab_at[k], (size_t)SLAB * EXPERT); shm_unlink(kept_name(id));
+    backing_live[id] = backing_present[id] = false; backing_id[k] = -1;
+}
+static void move_backing(int from, int to) { backing_id[to] = backing_id[from]; backing_id[from] = -1; }
 static bool slab_made(int k) {
-    @autoreleasepool { const size_t n = (size_t)SLAB * EXPERT; if (kept) { slab_at[k] = kept_room(k, n); slab[k] = slab_at[k] ? [gpu newBufferWithBytesNoCopy:slab_at[k] length:n options:MTLResourceStorageModeShared deallocator:nil] : nil; }
-    else slab[k] = [gpu newBufferWithLength:n options:MTLResourceStorageModeShared], slab_at[k] = slab[k].contents;
+    @autoreleasepool { const size_t n = (size_t)SLAB * EXPERT; if (kept) {
+        int id = -1;
+        if (backing_starting) for (int i = 0; i < SLABS; i++) if (backing_present[i] && !backing_live[i]) { id = i; break; }
+        if (id < 0) for (int i = 0; i < SLABS; i++) if (!backing_live[i] && !backing_present[i]) { id = i; break; }
+        if (id < 0) return false;
+        if (!backing_present[id]) for (int j = 0; j < SLAB; j++) kept->lies[id * SLAB + j] = -1;
+        backing_id[k] = id; slab_at[k] = kept_room(id, n);
+        slab[k] = slab_at[k] ? [gpu newBufferWithBytesNoCopy:slab_at[k] length:n options:MTLResourceStorageModeShared deallocator:nil] : nil;
+        if (!slab[k]) {
+            if (slab_at[k]) {
+                munmap(slab_at[k], n);
+                if (!backing_present[id]) shm_unlink(kept_name(id));
+            }
+            slab_at[k] = NULL; backing_id[k] = -1; return false;
+        }
+        backing_live[id] = backing_present[id] = true;
+    } else slab[k] = [gpu newBufferWithLength:n options:MTLResourceStorageModeShared], slab_at[k] = slab[k].contents;
     if (slab[k]) slab_gpu[k] = slab[k].gpuAddress; return slab[k] != nil; }
 }
 static void empties(int k) {
     for (int p = k * SLAB; p < (k + 1) * SLAB; p++) { const int32_t e = holds[p]; if (e >= 0 && place_of[e] == p) place_of[e] = -1, ((uint64_t *)at_(gate_table))[e] = ((uint64_t *)at_(up_table))[e] = ((uint64_t *)at_(down_table))[e] = 0; holds[p] = -1; }
 }
-static bool lent; static uint64_t lent_n, lent_gone;
+static uint64_t lent_n, lent_gone;
 static double lent_out, lent_swap, lent_most, back_ms, back_at, back_first; static bool out_wanted;
 static double experts_out(void) {
     static char here[(size_t)SLAB * EXPERT / 16384]; long n = 0; for (int k = 0; k < places / SLAB; k++) if (!mincore(slab_at[k], (size_t)SLAB * EXPERT, here)) for (size_t i = 0; i < sizeof here; i++) n += !(here[i] & MINCORE_INCORE);
     return (double)n * 16384 / GIB;
 }
-static void lend(void) { if (lent || kept) return; lent = true; lent_n++; if (out_wanted) memory_now(), lent_swap = mem.swapped + mem.squeezed; for (int k = 0; k < places / SLAB; k++) [slab[k] setPurgeableState:MTLPurgeableStateVolatile]; }
+static void lend(void) {
+    if (lent || kept) return;
+    lent = true; lent_n++;
+    if (out_wanted) memory_now(), lent_swap = mem.swapped + mem.squeezed;
+    for (int k = 0; k < places / SLAB; k++)
+        [slab[k] setPurgeableState:MTLPurgeableStateVolatile];
+    if (cache_trace) fprintf(stderr, "cache lend count=%llu slots=%d\n", lent_n, places);
+}
 static void take_back(void) {
     if (!lent) return; lent = false; const double t0 = clock_ms(); if (out_wanted) { const double o = experts_out(); memory_now(); lent_out += o; lent_most = fmax(lent_most, o); lent_swap = mem.swapped + mem.squeezed - lent_swap; }
     for (int k = 0; k < places / SLAB; k++) if ([slab[k] setPurgeableState:MTLPurgeableStateNonVolatile] == MTLPurgeableStateEmpty) { lent_gone += SLAB; empties(k); if (hand > k * SLAB) hand = k * SLAB; first_at = 0; }
+    if (cache_trace) fprintf(stderr, "cache takeback count=%llu purged_slots_total=%llu\n", lent_n, lent_gone);
     back_ms += clock_ms() - t0; back_at = clock_ms();
 }
-static bool slab_goes(void) {
-    const int k = places / SLAB - 1, first = k * SLAB; for (int i = 0; i < FLYING; i++) if (flying[i].expert >= 0 && flying[i].place >= first) return false;
+static ds4_cache_options policy;
+static cache_slot snapshot[PLACES];
+static int snapshot_count;
+static cache_plan shrink_plan;
 
-    empties(k); @autoreleasepool { [(id<MTLResidencySet>)stay removeAllocation:slab[k]]; [(id<MTLResidencySet>)stay commit]; slab[k] = nil; } if (kept) { memset(kept->lies + first, -1, 4 * SLAB); munmap(slab_at[k], (size_t)SLAB * EXPERT); shm_unlink(kept_name(k)); } places = first; if (hand > places) hand = places; return true;
+static void tile_wait(id<MTLCommandBuffer> what);
+_Static_assert(PLACES <= CACHE_PLAN_MAX_SLOTS && SLABS <= CACHE_PLAN_MAX_SLABS, "cache planner capacity");
+
+static uint8_t *payload(int p) { return slab_at[p / SLAB] + (size_t)(p % SLAB) * EXPERT; }
+static bool pending_above(int to) {
+    for (int i = 0; i < FLYING; i++)
+        if (flying[i].expert >= 0 && flying[i].place >= to) return true;
+    return false;
 }
-static bool hear_drive(void);
-static void gives_back(int to) {
-    orders_gone(); [(id<MTLResidencySet>)stay endResidency];
-    first_at = first_n; for (int i = 0; places > to && i < 100000; i++) if (!slab_goes()) { hear_drive(); bring(); usleep(50); }
-    [(id<MTLResidencySet>)stay requestResidency];
+static void retire_slab(int k) {
+    empties(k);
+    @autoreleasepool {
+        [(id<MTLResidencySet>)stay removeAllocation:slab[k]];
+        [(id<MTLResidencySet>)stay commit];
+        slab[k] = nil;
+    }
+    retire_backing(k);
+    slab_at[k] = NULL; slab_gpu[k] = 0;
+}
+static void move_slab(int from, int to) {
+    slab[to] = slab[from]; slab[from] = nil;
+    slab_at[to] = slab_at[from]; slab_at[from] = NULL;
+    slab_gpu[to] = slab_gpu[from]; slab_gpu[from] = 0;
+    move_backing(from, to);
+    for (int j = 0; j < SLAB; j++) {
+        int a = from * SLAB + j, b = to * SLAB + j, e = holds[a];
+        holds[b] = e; used_at[b] = used_at[a]; holds[a] = -1; used_at[a] = 0;
+        // GPU addresses and persisted locations are physical and haven't changed.
+        if (e >= 0) place_of[e] = b;
+    }
+}
+static void rescue(int a, int b) {
+    int e = holds[a], out = holds[b];
+    persist_slot(b, -1);
+    if (out >= 0) {
+        place_of[out] = -1;
+        ((uint64_t *)at_(gate_table))[out] = ((uint64_t *)at_(up_table))[out] = ((uint64_t *)at_(down_table))[out] = 0;
+    }
+    memcpy(payload(b), payload(a), EXPERT);
+    holds[b] = e; used_at[b] = used_at[a]; place_of[e] = b; lies_at(e, b);
+    persist_slot(b, e); persist_slot(a, -1);
+    holds[a] = -1; used_at[a] = 0;
+}
+static bool plan_shrink(int to, int budget, bool urgent) {
+    snapshot_count = places;
+    for (int p = 0; p < places; p++) {
+        int e = holds[p];
+        // The completed queue fence retires GPU use through clock_of_layers.
+        // Keep the normal busy window for moderate actions. Under urgent
+        // pressure only future reservations and unfinished reads remain busy.
+        bool busy = urgent ? used_at[p] > clock_of_layers : used_at[p] >= busy_since;
+        bool reserved = e >= 0 && (place_of[e] != p || busy);
+        snapshot[p] = (cache_slot){ e, e < 0 ? 0 : worth_of(e), used_at[p], reserved };
+    }
+    for (int i = 0; i < FLYING; i++)
+        if (flying[i].expert >= 0) snapshot[flying[i].place].protected_slot = true;
+    return cache_make_plan(&shrink_plan, snapshot, places, to, SLAB, policy.remap, policy.compact, budget);
+}
+static bool snapshot_valid(void) {
+    // Only this thread publishes AIO completions. No servicing between validation and commit.
+    if (places != snapshot_count) return false;
+    for (int p = 0; p < places; p++) {
+        int e = holds[p];
+        if (snapshot[p].expert != e || snapshot[p].recent != used_at[p] ||
+            (e >= 0 && place_of[e] != p &&
+             (!snapshot[p].protected_slot || place_of[e] != (p | ON_ITS_WAY)))) return false;
+    }
+    for (int i = 0; i < FLYING; i++) if (flying[i].expert >= 0) {
+        const int p = flying[i].place;
+        if ((unsigned)p >= (unsigned)places || !snapshot[p].protected_slot ||
+            holds[p] != flying[i].expert || place_of[holds[p]] != (p | ON_ITS_WAY)) return false;
+    }
+    return true;
+}
+static void cache_stats(void) {
+    int resident = 0;
+    for (int p = 0; p < places; ++p) resident += holds[p] >= 0 && place_of[holds[p]] == p;
+    fprintf(stderr, "cache totals slots=%d hits=%llu misses=%llu ssd_bytes=%llu io_wait_ms=%.3f late_reads=%llu soon_reads=%llu resident=%d\n",
+            places, asked_here, asked - asked_here, read_bytes, stood_ms, late_reads, soon_reads, resident);
+}
+#ifdef DS4_CACHE_TEST
+static double cache_resumed_from;
+void cache_test_output(int generated, double elapsed) {
+    if (!cache_trace) return;
+    if (!generated) fprintf(stderr, "cache ttft_ms=%.3f\n", elapsed * 1000);
+    if (cache_resumed_from) {
+        fprintf(stderr, "cache resume_ms=%.3f output_index=%d\n", clock_ms()-cache_resumed_from, generated);
+        cache_resumed_from = 0;
+    }
+}
+#endif
+static bool shrink_cache(int to, enum cache_action tier, int busy) {
+    const double start = clock_ms();
+    const int before = places;
+    const bool bulk = tier != CACHE_MODERATE;
+    int copied = 0, moved = 0, retries = 0;
+    const char *reason = "none";
+    double first = -1;
+    const double initial_swap = mem.swapped;
+    if (bulk) first_at = first_n;
+    // finish_run waits for the last decode submission. During tiled prefill
+    // the expert submission is last on the same queue and post opened a fresh
+    // encoder. Service flag-dependent work while waiting, before clearing handles.
+    id<MTLCommandBuffer> last = ran_n ? ran[(ran_n - 1) & 63] : nil;
+    if (busy >= 0) tile_wait(tile_done[busy]);
+    if (last && (busy < 0 || last != tile_done[busy])) tile_wait(last);
+    last = nil;
+    if (bulk) { orders_gone(); [(id<MTLResidencySet>)stay endResidency]; }
+    int budget = policy.compact ? cache_budget(tier, policy.moderate, policy.high, policy.critical) : 0;
+    bool planned = false;
+    if (to && (policy.remap || budget)) {
+        // Collect ready reads, but never wait for optional work while a safe
+        // tail can be released. A surviving tail would also change coordinates.
+        if (bulk && pending_above(to)) hear_drive();
+        if (!pending_above(to)) planned = plan_shrink(to, budget, bulk) && snapshot_valid();
+        if (!planned) reason = "protected";
+    }
+    if (planned) {
+        const cache_plan *p = &shrink_plan;
+        for (int i = 0; i < p->n_copy; i++) {
+            memory_now();
+            if (mem.swapped > initial_swap + .1 || mem.wired >= mem.all - KEEP_FREE || (tier != CACHE_CRITICAL && mem.pressure >= 4) ||
+                (tier == CACHE_MODERATE && mem.swapped - swap_first >= asked_back)) { reason = "pressure"; break; }
+            rescue(p->src[i], p->dst[i]); copied++;
+        }
+        for (int i = 0; i < p->n_victims; i++) {
+            retire_slab(p->victims[i]);
+            if (!i) first = clock_ms() - start;
+        }
+        for (int i = 0; i < p->n_moves; i++) move_slab(p->moves_from[i], p->moves_to[i]);
+        moved = p->n_moves; places = to; hand = 0;
+        // A bulk release stops speculative refill until growth or recovery.
+        if (place_free() && !bulk) first_at = 0;
+    } else if (bulk || (!policy.remap && !budget)) {
+        // Emergency fallback and the legacy control never score or copy.
+        while (places > to && retries < 100000) {
+            if (pending_above(places - SLAB)) {
+                reason = "aio";
+                if (!bulk) break;
+#ifdef DS4_CACHE_FIXTURE
+                if (freeze_memory) break; // simulate exhaustion of the retry window
+#endif
+                hear_drive(); bring(); usleep(50); retries++; continue;
+            }
+            retire_slab(places / SLAB - 1); places -= SLAB;
+            if (first < 0) first = clock_ms() - start;
+        }
+        if (hand > places) hand = places;
+    }
+    if (bulk) [(id<MTLResidencySet>)stay requestResidency];
+#ifdef DS4_CACHE_TEST
+    if (places < before) cache_resumed_from = clock_ms();
+#endif
+    if (cache_trace) {
+        fprintf(stderr, "cache shrink tier=%s remap=%u compact=%u before=%d after=%d requested=%d released=%d moved=%d rescued=%d bytes=%llu deferred=%d retries=%d reason=%s first_ms=%.3f total_ms=%.3f\n",
+                !to ? "full" : tier == CACHE_MODERATE ? "moderate" : tier == CACHE_HIGH ? "high" : "critical",
+                policy.remap, policy.compact, before, places, (before-to)/SLAB, (before-places)/SLAB,
+                moved, copied, (uint64_t)copied * EXPERT, places != to, retries, reason, first, clock_ms()-start);
+        cache_stats();
+    }
+    return places == to;
 }
 static bool slab_comes(void) {
-    const int k = places / SLAB; if (k == SLABS || !slab_made(k)) return false; for (int p = places; p < places + SLAB; p++) holds[p] = -1; places += SLAB;
+    const int k = places / SLAB; if (k == SLABS || !slab_made(k)) return false; for (int p = places; p < places + SLAB; p++) holds[p] = -1, used_at[p] = 0; places += SLAB;
     @autoreleasepool { [(id<MTLResidencySet>)stay addAllocation:slab[k]]; [(id<MTLResidencySet>)stay commit]; } return true;
 }
-static void tile_wait(id<MTLCommandBuffer> what);
 enum { LEAST = 1152 };
 static void ends_here(double grew) { fprintf(stderr, "\nThis Mac runs out of memory (%.1f GiB held, swap grew by %.1f GiB): the engine ends now to free its own.\n", mem.wired, grew); let_go(); _exit(76); }
-static void waits_for_room(double grew) {
-    fprintf(stderr, "\nThis Mac is short of memory (%.1f GiB held, swap grew by %.1f GiB): waiting for room.\n", mem.wired, grew); gives_back(0); const double from = clock_ms(); double calm = from, last = grew;
+static void waits_for_room(double grew, int busy) {
+    fprintf(stderr, "\nThis Mac is short of memory (%.1f GiB held, swap grew by %.1f GiB): waiting for room.\n", mem.wired, grew); shrink_cache(0, CACHE_WAIT, busy); const double from = clock_ms(); double calm = from, last = grew;
     for (;;) {
         usleep(250000); if (ds4_idle_soon) ds4_idle_soon(); memory_now(); const double t = clock_ms(), g = mem.swapped - swap_first; if (g >= grew + 1 || mem.wired >= mem.all - KEEP_FREE || t - from > 900000) ends_here(g);
+        if (places && !shrink_cache(0, CACHE_WAIT, busy)) { calm = t; continue; }
         if (g > last + .02 || mem.pressure >= 4) calm = t; last = g; if (t - calm > 2000 && memory_left() > (double)LEAST * EXPERT / GIB + .5) break;
     }
     while (places < LEAST && slab_comes()) ; if (places < LEAST) ends_here(last); hand = first_at = 0; swap_first += last; while (first_at < first_n || lines_of[LATE]) { hear_drive(); bring(); usleep(200); }
 }
+#ifdef DS4_CACHE_TEST
+static void check_cache(bool verify_bytes) {
+    static unsigned char chunk[65536];
+    int live = 0, pending = 0;
+    bool seen[SLABS] = {false};
+    if (places % SLAB || hand < 0 || hand > places) die("cache capacity or cursor");
+    for (int k = 0; k < SLABS; k++) {
+        if (k >= places / SLAB) {
+            if (slab[k] || slab_at[k] || slab_gpu[k]) die("cache stale slab %d", k);
+            continue;
+        }
+        if (!slab[k] || slab[k].contents != slab_at[k] || slab[k].gpuAddress != slab_gpu[k] ||
+            ![(id<MTLResidencySet>)stay containsAllocation:slab[k]]) die("cache allocation %d", k);
+        if (kept) {
+            int id = backing_id[k];
+            if ((unsigned)id >= SLABS || seen[id] || !backing_live[id]) die("cache physical ID %d", k);
+            seen[id] = true;
+        }
+    }
+    for (int e = 0; e < PLACES; e++) {
+        int p = place_of[e];
+        if (p >= 0 && ((p & ~ON_ITS_WAY) >= places || holds[p & ~ON_ITS_WAY] != e)) die("cache lost expert %d", e);
+        if ((p < 0 || (p & ON_ITS_WAY)) && (((uint64_t *)at_(gate_table))[e] ||
+            ((uint64_t *)at_(up_table))[e] || ((uint64_t *)at_(down_table))[e])) die("cache stale addresses %d", e);
+    }
+    for (int p = 0; p < places; p++) {
+        int e = holds[p];
+        if (e < 0) { if (p < hand) die("cache cursor skipped %d", p); continue; }
+        if (e >= PLACES || (place_of[e] & ~ON_ITS_WAY) != p) die("cache reverse mapping %d", p);
+        if (place_of[e] & ON_ITS_WAY) { pending++; continue; }
+        uint64_t at = slab_gpu[p / SLAB] + (size_t)(p % SLAB) * EXPERT;
+        if (((uint64_t *)at_(gate_table))[e] != at || ((uint64_t *)at_(up_table))[e] != at + GATE_UP ||
+            ((uint64_t *)at_(down_table))[e] != at + 2 * GATE_UP) die("cache addresses %d", p);
+        if (kept && kept->lies[backing_id[p/SLAB]*SLAB+p%SLAB] != e) die("cache backing %d", p);
+        if (verify_bytes) for (size_t i = 0; i < EXPERT; i += sizeof chunk) {
+            size_t n = EXPERT - i < sizeof chunk ? EXPERT - i : sizeof chunk;
+            if (pread(expert_file[e/NAMES], chunk, n, (off_t)(e%NAMES)*EXPERT+i) != (ssize_t)n ||
+                memcmp(chunk, payload(p)+i, n)) die("cache payload %d", e);
+        }
+        live++;
+    }
+    for (int i = 0; i < FLYING; i++) if (flying[i].expert >= 0) {
+        int p = flying[i].place;
+        if (p < 0 || p >= places || holds[p] != flying[i].expert || place_of[holds[p]] != (p | ON_ITS_WAY) || (flying[i].asked &&
+            flying[i].io.aio_buf != payload(p)+flying[i].got)) die("cache AIO %d", i);
+        pending--;
+    }
+    if (pending) die("cache outstanding read count");
+    if (verify_bytes) fprintf(stderr, "cache verified %d resident experts\n", live);
+}
+static void inject_shrink(int busy) {
+    static int checkpoint, phase, original;
+    const char *mode = getenv("DS4_CACHE_INJECT"), *after = getenv("DS4_CACHE_AFTER");
+    if (!mode || !strcmp(mode, "none") || (busy >= 0) != !!getenv("DS4_CACHE_TILE") || ++checkpoint < (after ? atoi(after) : 1)) return;
+    bool cycle = !strcmp(mode, "cycle");
+    if (!cycle && strcmp(mode,"moderate") && strcmp(mode,"high") && strcmp(mode,"critical"))
+        die("unknown cache injection: %s", mode);
+    if (phase && !cycle) return;
+    if (cycle && (phase & 1)) {
+        memory_now();
+        if (places < original && memory_left() > 3.6 && slab_comes()) first_at = 0;
+        if (places >= original) phase++;
+    } else {
+        original = places; memory_now();
+        enum cache_action a = cycle || !strcmp(mode, "moderate") ? CACHE_MODERATE :
+            !strcmp(mode, "high") ? CACHE_HIGH : CACHE_CRITICAL;
+        int target = a == CACHE_MODERATE ? places - SLAB : LEAST;
+        if (target >= LEAST && target < places) {
+            if (cache_trace) fprintf(stderr, "cache injection checkpoint=%d tier=%s\n", checkpoint, cycle ? "moderate" : mode);
+            /* Match the controller cooldown after a pressure decision. */
+            calm_since = clock_ms();
+            if (shrink_cache(target, a, busy)) phase++;
+        }
+    }
+    check_cache(getenv("DS4_CACHE_VERIFY") != NULL);
+}
+#endif
 static void memory_look(int busy) {
-    static double busy_at, jumped = 1.75; const double t = worked_at = clock_ms(); take_back(); if (t - (busy >= 0 ? busy_at : looked_at) < SLEEP_LOOKS) return; if (busy >= 0) busy_at = t; else looked_at = t; memory_now(); const double grew = mem.swapped - swap_first;
-
-    const bool cliff = mem.wired >= mem.all - KEEP_FREE; if (!cliff && places > LEAST && grew >= fmax(2, jumped + .1)) { if (busy >= 0) tile_wait(tile_done[busy]); gives_back(LEAST); jumped = grew; asked_back = grew + .1; calm_since = t; return; }
-    if (cliff) ends_here(grew); if (grew >= fmax(2, jumped + .25)) { if (busy >= 0) tile_wait(tile_done[busy]); waits_for_room(grew); jumped = 1.75; asked_back = 1; calm_since = clock_ms(); return; }
-    if (busy >= 0 && grew < asked_back) return; const bool tight = busy >= 0 || mem.pressure >= 2 || grew >= asked_back || mem.wired >= mem.all - KEEP_FREE - 1 || mem.free + mem.files < 3.5;
-    if (tight) { calm_since = t; const bool now_ = grew >= asked_back || mem.pressure >= 4; if (places > (now_ ? LEAST : 2077)) { if (busy >= 0) tile_wait(tile_done[busy]); if (now_) gives_back(LEAST); if ((now_ || slab_goes()) && grew >= asked_back) asked_back = grew + .1; } }
-    else if (places < places_most && hand == places && t - calm_since > 30000) {
+    static double busy_at, jumped = 1.75;
+    static enum cache_action pending = CACHE_NONE;
+    const double t = worked_at = clock_ms();
+    take_back();
+#ifdef DS4_CACHE_TEST
+    inject_shrink(busy);
+#endif
+    if (t - (busy >= 0 ? busy_at : looked_at) < SLEEP_LOOKS) return;
+    if (busy >= 0) busy_at = t; else looked_at = t;
+    memory_now();
+    const double grew = mem.swapped - swap_first;
+    enum cache_action action = cache_decide(places, LEAST, busy >= 0, mem.wired >= mem.all - KEEP_FREE,
+        grew, jumped, asked_back, mem.pressure, mem.wired >= mem.all - KEEP_FREE - 1 || mem.free + mem.files < 3.5);
+    if (action == CACHE_EXIT) ends_here(grew);
+    if (action == CACHE_WAIT) {
+        pending = CACHE_NONE; waits_for_room(grew, busy); jumped = 1.75; asked_back = 1; calm_since = clock_ms(); return;
+    }
+    // A bounded AIO drain can finish only part of a bulk release. Keep
+    // the original target and allow a stronger signal to supersede it.
+    if (pending != CACHE_NONE && action > pending) action = pending;
+    if (action != CACHE_GROW) {
+        if (action == CACHE_NONE && busy >= 0 && grew < asked_back) return;
+        calm_since = t;
+        if (action == CACHE_NONE) return;
+        if (action == CACHE_MODERATE) {
+            shrink_cache(places - SLAB, action, busy);
+            return;
+        }
+        const bool jump = cache_jump(places, LEAST, grew, jumped);
+        if (!shrink_cache(LEAST, action, busy)) {
+            pending = action;
+            return;
+        }
+        pending = CACHE_NONE;
+        if (jump) jumped = grew;
+        if (grew >= asked_back) asked_back = grew + .1;
+        return;
+    }
+    if (places < places_most && hand == places && t - calm_since > 30000) {
         const double room_ = fmin(memory_left() - 3, mem.free + fmax(0, mem.files - 3) - KEEP_FREE), gpu_ = ((double)gpu.recommendedMaxWorkingSetSize - (double)gpu.currentAllocatedSize) / GIB;
         if (room_ > 1.5 && gpu_ > 1.6 && mem.wired + .6 < mem.all - KEEP_FREE - 2 && slab_comes()) { calm_since = t - (room_ > 3 ? 29500 : 27000); first_at = 0;
         }
@@ -1557,18 +1962,73 @@ static const char *kernels_make(const char *path) {
     }
     return NULL;
 }
+static const char *restore_slabs(int how_many, id<MTLResidencySet> set) {
+    if (kept) for (int i = 0; i < SLABS; i++) {
+        const int fd = shm_open(kept_name(i), O_RDONLY, 0);
+        backing_present[i] = fd >= 0 && kept_fits(fd, (size_t)SLAB * EXPERT);
+        if (fd >= 0) close(fd);
+        if (fd >= 0 && !backing_present[i]) shm_unlink(kept_name(i));
+        if (!backing_present[i]) for (int j = 0; j < SLAB; j++) kept->lies[i * SLAB + j] = -1;
+    }
+    backing_starting = true;
+    for (int i = 0; i < SLABS && places + SLAB <= how_many; i++) { if (!slab_made(i)) return bad("no memory for the experts"); places += SLAB; [set addAllocation:slab[i]]; }
+    backing_starting = false;
+    for (int p = 0; kept && p < places; p++) {
+        const int32_t x = kept->lies[backing_id[p / SLAB] * SLAB + p % SLAB];
+        if (x >= 0 && x < PLACES && place_of[x] < 0) {
+            holds[p] = x; place_of[x] = p; lies_at(x, p);
+        } else if (x != -1) persist_slot(p, -1);
+    }
+    /* Unmapped old objects cannot become live later with stale metadata. */
+    for (int i = 0; kept && i < SLABS; i++) if (backing_present[i] && !backing_live[i]) { for (int j = 0; j < SLAB; j++) kept->lies[i * SLAB + j] = -1; shm_unlink(kept_name(i)); backing_present[i] = false; }
+    return NULL;
+}
 static const char *experts_open(int how_many) {
+#ifndef DS4_CACHE_TEST
+    /* Old layout used logical indices. It cannot be interpreted by this version. */
+    char old[32];
+    snprintf(old, sizeof old, "/ds4-e2-%d-%d", (int)getuid(), SLABS);
+    if (retire_generation(old)) for (int i = 0; i <= SLABS; i++) {
+        snprintf(old, sizeof old, "/ds4-e2-%d-%d", (int)getuid(), i);
+        shm_unlink(old);
+    }
+#else
+    if (keep_wanted && getenv("DS4_CACHE_COLD")) kept_gone();
+#endif
     if (!keep_wanted) kept_gone(); const double kept_ = keep_wanted ? kept_size() : 0; int fit = 0; for (int i = 0; i < 48 && (fit = places_that_fit((double)work_used / GIB + .2 + 1.9 + 4.9 - kept_)) < 1139; i++) usleep(250000);
     if (fit < 1139) { fprintf(stderr, "Not enough free memory: %d experts fit, 1,139 are the least. Close other programs first.\n", fit); _exit(77); }
     places_most = cache_limit(how_many);
     how_many = fit < places_most ? fit : places_most; if (how_many > SLAB * 56) how_many = SLAB * 56;
     MTLResidencySetDescriptor *d = [MTLResidencySetDescriptor new]; d.initialCapacity = SLABS; NSError *e = nil; id<MTLResidencySet> set = stay = [gpu newResidencySetWithDescriptor:d error:&e];
     memset(place_of, -1, sizeof place_of); memset(holds, -1, sizeof holds); for (int i = 0; i < FLYING; i++) flying[i].expert = -1;
-    if (keep_wanted && (kept = kept_room(SLABS, sizeof *kept))) {
-        uint64_t pack_ = sizeof *kept; struct stat t; for (int l = 0; l < LAYERS; l++) if (!fstat(expert_file[l], &t)) pack_ = pack_ * 1099511628211ull + (uint64_t)t.st_size * 31 + (uint64_t)t.st_mtime; if (kept->pack != pack_) memset(kept->lies, -1, sizeof kept->lies), kept->pack = pack_; kept_watch();
+    if (keep_wanted) {
+        uint64_t pack_ = sizeof *kept;
+        for (int l = 0; l < LAYERS; l++) {
+            struct stat t;
+            if (fstat(expert_file[l], &t)) return bad("cannot identify expert file for layer %d", l);
+            // Replacing one layer can preserve both its length and whole-second mtime.
+            pack_ = pack_ * 1099511628211ull + t.st_ino;
+            pack_ = pack_ * 1099511628211ull + (uint64_t)t.st_size * 31 + (uint64_t)t.st_mtime;
+            pack_ = pack_ * 1099511628211ull + t.st_mtimespec.tv_nsec;
+        }
+        kept = kept_room(SLABS, sizeof *kept);
+        if (!kept) return bad("cannot open persistent expert cache metadata");
+        if (kept->pack != pack_) {
+            memset(kept->lies, -1, sizeof kept->lies);
+            __atomic_store_n(&kept->pack, pack_, __ATOMIC_RELEASE);
+        }
+        kept_watch();
     }
-    for (int i = 0; i < SLABS && places + SLAB <= how_many; i++) { if (!slab_made(i)) return bad("no memory for the experts"); places += SLAB; [set addAllocation:slab[i]]; }
-    for (int p = 0; kept && p < PLACES; p++) { const int32_t x = kept->lies[p]; if (p < places && x >= 0 && x < LAYERS * NAMES && place_of[x] < 0) { holds[p] = x; place_of[x] = p; lies_at(x, p); } else kept->lies[p] = -1; }
+    const char *failure = restore_slabs(how_many, set);
+    if (failure) return failure;
+    if (cache_trace) {
+        fprintf(stderr, "cache start remap=%u compact=%u budgets=%u/%u/%u\n", policy.remap, policy.compact,
+                policy.moderate, policy.high, policy.critical);
+        cache_stats();
+    }
+#ifdef DS4_CACHE_TEST
+    check_cache(getenv("DS4_CACHE_VERIFY") != NULL);
+#endif
     [set commit]; [set requestResidency]; [line_up addResidencySet:set]; box_ticket = 1; open_layer = LAYERS;
     return NULL;
 }
@@ -2759,6 +3219,9 @@ static const char *model_file(const char *given) {
 int ds4_engine_open(ds4_engine **out, const ds4_engine_options *o) {
     char kernels[2400]; int longest = o->context_size > o->placement_ctx_hint ? o->context_size : o->placement_ctx_hint; if (longest < 32768) longest = 32768; beside_me(kernels, sizeof kernels, "kernels.metal");
     const int most = o->ssd_streaming_cache_experts ? (int)o->ssd_streaming_cache_experts : o->ssd_streaming_cache_bytes ? (int)(o->ssd_streaming_cache_bytes / EXPERT) : PLACES;
+    policy = ds4_cache_resolve(&o->cache);
+    cache_trace = getenv("DS4_CACHE_TRACE") != NULL;
+    if (cache_trace) atexit(cache_stats);
     keep_wanted = o->keep_experts; wait_for_all = read_all = o->wait_for_every_expert; if (o->read_quickly) quick_rule = true, read_more = 1; if (o->power_percent >= 1 && o->power_percent < 100) power = o->power_percent; const char *wrong = engine_start(model_file(o->model_path), kernels, longest + 64, most); if (wrong) { fprintf(stderr, "ds4: %s\n", wrong); return 1; } the_engine.open = 1; *out = &the_engine;
     if (o->directional_steering_attn != 0 || o->directional_steering_ffn != 0) {
         FILE *d = o->directional_steering_file ? fopen(o->directional_steering_file, "rb") : NULL; own_there = d && fread(at_(own_ways), 4, LAYERS * WIDE, d) == LAYERS * WIDE; if (d) fclose(d);

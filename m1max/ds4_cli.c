@@ -677,6 +677,10 @@ static int run_sampled_generation(ds4_engine *engine, const cli_config *cfg,
             token_printer_write_text(&printer, piece, piece_len);
             fflush(stdout);
             free(piece);
+#ifdef DS4_CACHE_TEST
+            extern void cache_test_output(int, double);
+            cache_test_output(generated, cli_now_sec() - t_prefill0);
+#endif
             generated++;
             if (generated >= max_tokens || cli_interrupt_requested()) {
                 continue;
@@ -714,6 +718,10 @@ static int run_sampled_generation(ds4_engine *engine, const cli_config *cfg,
             token_printer_write_text(&printer, piece, piece_len);
             fflush(stdout);
             free(piece);
+#ifdef DS4_CACHE_TEST
+            extern void cache_test_output(int, double);
+            cache_test_output(generated, cli_now_sec() - t_prefill0);
+#endif
             generated++;
             if (generated >= max_tokens) break;
         }
@@ -2349,6 +2357,14 @@ static cli_config parse_options(int argc, char **argv) {
             exit(2);
         } else if (!strcmp(arg, "--inspect")) {
             c.inspect = true;
+        } else if (!strcmp(arg, "--cache-remap") || !strcmp(arg, "--cache-compact") ||
+                   !strcmp(arg, "--cache-rescue-moderate") || !strcmp(arg, "--cache-rescue-high") ||
+                   !strcmp(arg, "--cache-rescue-critical")) {
+            const char *value = need_arg(&i, argc, argv, arg);
+            if (ds4_cache_parse(&c.engine.cache, arg, value) != 1) {
+                fprintf(stderr, "invalid value for %s: %s\n", arg, value);
+                exit(2);
+            }
         } else if (!strcmp(arg, "--keep-experts")) {
             c.engine.keep_experts = on_off_arg(need_arg(&i, argc, argv, arg), arg);
         } else if (!strcmp(arg, "--skip-negligible")) {

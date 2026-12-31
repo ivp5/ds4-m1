@@ -15360,6 +15360,14 @@ static server_config parse_options(int argc, char **argv) {
         } else if (!strcmp(arg, "--dir-steering-attn")) {
             c.engine.directional_steering_attn = parse_float_arg(need_arg(&i, argc, argv, arg), arg, -100.0f, 100.0f);
             directional_steering_scale_set = true;
+        } else if (!strcmp(arg, "--cache-remap") || !strcmp(arg, "--cache-compact") ||
+                   !strcmp(arg, "--cache-rescue-moderate") || !strcmp(arg, "--cache-rescue-high") ||
+                   !strcmp(arg, "--cache-rescue-critical")) {
+            const char *value = need_arg(&i, argc, argv, arg);
+            if (ds4_cache_parse(&c.engine.cache, arg, value) != 1) {
+                fprintf(stderr, "invalid value for %s: %s\n", arg, value);
+                exit(2);
+            }
         } else if (!strcmp(arg, "--keep-experts")) {
             c.engine.keep_experts = on_off_arg(need_arg(&i, argc, argv, arg), arg);
         } else if (!strcmp(arg, "--skip-negligible")) {

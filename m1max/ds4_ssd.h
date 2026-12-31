@@ -5,6 +5,15 @@
 #include <stdint.h>
 
 typedef struct {
+    unsigned present;
+    unsigned remap, compact, moderate, high, critical;
+} ds4_cache_options;
+
+/* Returns 1 on success, 0 for an unknown flag, -1 for an invalid value. */
+int ds4_cache_parse(ds4_cache_options *options, const char *flag, const char *value);
+ds4_cache_options ds4_cache_resolve(const ds4_cache_options *options);
+
+typedef struct {
     void *ptr;
     uint64_t bytes;
 } ds4_ssd_memory_lock;
