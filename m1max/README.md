@@ -24,15 +24,15 @@ Measured in whole coding sessions on an M1 Max with 64 GB, December 2026:
 
 ### Bug fixing
 
-Two models got 15 reports about real bugs in open-source projects. Neither model had been tried on these reports before. Every report described the problem in a few sentences, for example: *"When a Markdown file was saved as UTF-8 with a byte order mark, the command line tool shows its first heading as a paragraph with an invisible character in front. […] The tool should drop one such mark at the very beginning."* Both models worked in the ds4 coding agent with the default settings and had one attempt per report. A bug counts as fixed when the tests written by the project's authors pass. Neither model saw those tests.
+Two models got 15 reports about real bugs in open-source projects. The authors fixed the bugs after the release of the model, so neither model could know the answers. Every report described the problem in a few sentences, for example: *"When a Markdown file was saved as UTF-8 with a byte order mark, the command line tool shows its first heading as a paragraph with an invisible character in front. […] The tool should drop one such mark at the very beginning."* Both models worked in the ds4 coding agent, each with its default settings, and had one attempt per report. A bug counts as fixed when the tests written by the project's authors pass. Neither model saw those tests.
 
 | | This version on a 64 GB Mac | Full model through OpenCode Go |
 | --- | --- | --- |
-| Bugs fixed | **13 of 15** | **14 of 15** |
+| Bugs fixed | **14 of 15** | **14 of 15** |
 
-- **Time per report, on average:** this version on a Mac 4 minutes, the full model in the cloud 2 minutes. The limit was 10 minutes.
-- **Amount of text:** the full model wrote about 1.3 times as much as this version per report.
-- **How sure is the result?** 15 reports show large differences only. A repeated test could easily end with one or two bugs more or fewer for either model.
+- **Time per report, on average:** this version on a Mac 2.7 minutes, the full model in the cloud 2.6 minutes. The limit was 10 minutes.
+- **Amount of text:** the full model wrote about 3 times as much as this version per report.
+- **How sure is the result?** 15 reports show large differences only. A repeated test could easily end with one or two bugs more or fewer for either model. We also used these reports to choose the starting level of thinking for this version (level 25), so new reports may give a slightly lower number.
 
 ### Rules in a long conversation
 
@@ -95,7 +95,7 @@ EXLR8 K2 needs 145 GB of GPU memory. Unsloth names 92 GB of memory for UD-IQ2_XX
 
 ### Long texts
 
-We hid six code words in a text of 165,600 tokens. This version found all six code words and named them in the right order.
+We hid six code words in a text of 168,000 tokens. This version found all six code words and named them in the right order.
 
 ### Weak points
 
@@ -152,18 +152,19 @@ OPENCODE_CONFIG_CONTENT='{"provider":{"ds4":{"npm":"@ai-sdk/openai-compatible","
 ```
 
 - **Interfaces:** the server speaks the interfaces of OpenAI (chat, completions, responses) and Anthropic (messages), with streaming, tools and pictures.
+- **How long the model thinks:** your program can send `reasoning_effort` with a number from 1 to 100, or with `low` (50), `high` (75) or `max` (100). A request without `reasoning_effort` gets level 75. Lower levels are faster.
 - **Repeated text:** the server reads a text only once. A repeated request, or a new question about a text the server has already read, is answered at once.
 - **`--tool-advice` (on by default)** adds one sentence to the tool list of your program: call a tool only when the tool is wanted and the inputs are known. With that sentence the model decided right in 16 of 18 cases, without that sentence in 12 of 18 cases.
 
 ## Several conversations
 
 ```sh
-~/ds4-m1/m1max/ds4-server --port 8000 --ctx 100000 --batched-session 2
+~/ds4-m1/m1max/ds4-server --port 8000 --batched-session 2
 ```
 
 - **Separate:** every conversation has a memory of its own. No conversation changes the answers of another conversation.
 - **Speed of all conversations together,** with short texts: 39 tokens per second for two conversations, 46 for four, 53 for six.
-- **Memory:** every additional conversation takes 0.35 GB at `--ctx 100000`.
+- **Memory:** every additional conversation takes 0.1 GB at the start and 0.4 GB when it has grown to 100,000 tokens.
 
 ## --batch on
 

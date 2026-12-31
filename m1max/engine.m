@@ -1,8 +1,18 @@
+/* engine.m -- DeepSeek V4.1 Flash 1214 on Apple silicon: the whole engine in one file and one thread.
 
-//
+   The model has 40 layers. A layer combines four streams of numbers, attends to earlier rows, combines the
+   streams again, and asks one shared expert and six of its 384 others. All experts together are 137 GB. They
+   lie on the drive; those that are needed most often also lie in memory, on shelves.
 
-//
+   Tokens are generated in rounds. A small model predicts some tokens, one evaluation of the large model
+   verifies them all at once, and the first one that is refused is replaced. Long texts are ingested in
+   chapters of 2,048 tokens and pages of 256.
 
+   One loop waits for everything that can happen: the GPU asks for experts, the drive delivers them, a client
+   calls. There are no other threads and no locks.
+
+   First comes everything that keeps a value, allocated once for the life of the program; then the code, in the
+   order in which it runs. */
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #include <Accelerate/Accelerate.h>
@@ -10,2995 +20,9577 @@
 #include <arm_neon.h>
 #include <errno.h>
 #include <fcntl.h>
-#include <math.h>
-#include <stdatomic.h>
-#include <sys/mman.h>
-#include <sys/stat.h>
-#include <unistd.h>
-#include "ds4.h"
-#include "ds4_image.h"
+#include <mach-o/dyld.h>
 #include <mach/mach.h>
 #include <mach/mach_host.h>
-#include <pwd.h>
-#include <sys/sysctl.h>
 #include <mach/mach_time.h>
-#include <poll.h>
 #include <mach/thread_policy.h>
+#include <math.h>
+#include <poll.h>
 #include <pthread.h>
-#include <mach-o/dyld.h>
+#include <pwd.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <sys/sysctl.h>
+#include <unistd.h>
+#include "ds4.h"
 #include "ds4_distributed.h"
-#include "ds4_tp.h"
+#include "ds4_image.h"
 #include "ds4_tool_text.h"
+#include "ds4_tp.h"
 
-enum { LAYERS = 40, WIDE = 5120, STREAMS = 4, STATE = WIDE * STREAMS, WORDS = 129280,
-       HEADS = 64, HEAD = 512, TURNED = 64, QUERY = 1280, GROUPS = 8, OUT = 1024, KEYVALUE = 512, WINDOW = 128,
-       OWNERS = 4, CHOSEN = 512, INDEX_HEADS = 32, INDEX = 128,
-       NAMES = 384, PICKS = 6, INNER = 2304, GATE_UP = 2971648, DOWN = 2969600, EXPERT = 2 * GATE_UP + DOWN,
-       NGRAMS = 2, NGRAM_COLUMNS = 24, NGRAM_WIDE = 256, NGRAM_ROW = 144,
-       ROWS = 6 };
+/* ======== THE MODEL IN NUMBERS ======== */
+enum {
+    LAYERS = 40, ALL_LAYERS = LAYERS + 3,   /* with those of the small model */
+    ROW_WIDTH = 5120,                 /* numbers in one stream of a row */
+    STREAMS = 4,
+    STREAMS_WIDTH = ROW_WIDTH * STREAMS,
+    VOCABULARY_SIZE = 129280,
+    LOWER_LAYERS = 20,                /* a long text goes through these with every row, through the others with its end */
 
-enum { MERGES = 127741, SLOTS_WORD = 1 << 19, PIECE = 1 << 20 };
-static const char *word_at[WORDS];
-static uint32_t word_len[WORDS];
-static int32_t word_slot[SLOTS_WORD];
-static uint64_t pair_slot[SLOTS_WORD];
-static int32_t pair_rank[SLOTS_WORD], pair_word[SLOTS_WORD];
-static uint16_t byte_letter[256];
-static int16_t letter_byte[512];
-static int32_t byte_word[256];
-static uint8_t kind_of[256];
-static uint8_t wide_kind[0x10000];
+    HEADS = 64,                       /* attention */
+    HEAD_WIDTH = 512,
+    ROTATED_WIDTH = 64,               /* so many numbers of a head tell the position */
+    SHORT_QUERY_WIDTH = 1280,
+    KEY_VALUE_WIDTH = 512,
+    OUTPUT_GROUPS = 8,
+    OUTPUT_MIDDLE_WIDTH = 1024,
+    RECENT_ROWS = 128,                /* every layer sees so many earlier rows */
+    RING_ROWS = 256,                  /* they lie in a ring twice as long, so going back destroys nothing */
+    LONG_MEMORIES = 4,                /* of layers 2, 8 and 14 (two rows in one), and of layer 20 for all above it */
+    SELECTED_MEMORIES = 512,          /* a row looks at so many places of a long memory */
+    SEARCH_HEADS = 32,
+    SEARCH_WIDTH = 128,
+    BEST_BLOCK_TOTAL = 2048,          /* in long conversations the upper layers choose among these blocks of eight */
+
+    EXPERTS_PER_LAYER = 384,
+    EXPERTS_PER_ROW = 6,
+    EXPERT_WIDTH = 2304,
+    GATE_BYTES = 2971648,
+    DOWN_BYTES = 2969600,
+    EXPERT_BYTES = 2 * GATE_BYTES + DOWN_BYTES,
+
+    PHRASE_TABLES = 2,                /* the memory of phrases: what the last four tokens usually mean together */
+    PHRASE_COLUMNS = 24,
+    PHRASE_WIDTH = 256,
+    PHRASE_BYTES = 144,
+
+    ROWS_PER_EVALUATION = 6,
+    LONGEST_TEXT = 1 << 20
+};
+
+/* ======== TOKENS ======== */
+enum { MERGES = 127741, TOKEN_TABLE_SIZE = 1 << 19, LONGEST_PIECE = 1 << 20 };
+static const char *token_text[VOCABULARY_SIZE];             /* as the tokenizer writes it */
+static uint32_t token_length[VOCABULARY_SIZE];
+static int32_t token_table[TOKEN_TABLE_SIZE];               /* hash of a text -> token + 1 */
+static uint64_t pair_table[TOKEN_TABLE_SIZE];               /* hash of two tokens -> the pair, */
+static int32_t pair_rank[TOKEN_TABLE_SIZE], merged_token[TOKEN_TABLE_SIZE];   /* its rank, what it becomes */
+static uint16_t letter_of_byte[256];                        /* the letter that stands for a byte, */
+static int16_t byte_of_letter[512];                         /* and back */
+static int32_t token_of_byte[256];
 enum { DIGIT = 1, ALPHA = 2, PUNCT = 4, SPACE = 8, LINE = 16, LETTER = 32, HAN = 64 };
-static const char wide_kinds[] =
-    "O80-84 S85 O86-9f Sa0 Pa1-a9 Pab-ac Oad Pae-b1 Nb2-b3 Pb4 Pb6-b8 Nb9 Pbb Nbc-be Pbf Pd7 Pf7 P2c2-2c5 P2d2-2df P2e5-2eb P2ed P2ef-2ff P375 P37e P384-385 P387 P3f6 P482 P55a-55f P589-58f P5be P5c0 P5c3 P5c6 "
-    "P5f3-5f4 O600-605 P606-60f P61b O61c P61d-61f N660-669 P66a-66d P6d4 O6dd P6de P6e9 N6f0-6f9 P6fd-6fe P700-70d O70f N7c0-7c9 P7f6-7f9 P7fe-7ff P830-83e P85e P888 O890-891 O8e2 P964-965 N966-96f P970 N9e6-9ef "
-    "P9f2-9f3 N9f4-9f9 P9fa-9fb P9fd Na66-a6f Pa76 Nae6-aef Paf0-af1 Nb66-b6f Pb70 Nb72-b77 Nbe6-bf2 Pbf3-bfa Nc66-c6f Pc77 Nc78-c7e Pc7f Pc84 Nce6-cef Pd4f Nd58-d5e Nd66-d78 Pd79 Nde6-def Pdf4 Pe3f Pe4f Ne50-e59 "
-    "Pe5a-e5b Ned0-ed9 Pf01-f17 Pf1a-f1f Nf20-f33 Pf34 Pf36 Pf38 Pf3a-f3d Pf85 Pfbe-fc5 Pfc7-fda N1040-1049 P104a-104f N1090-1099 P109e-109f P10fb P1360-1368 N1369-137c P1390-1399 P1400 P166d-166e S1680 P169b-169c "
-    "P16eb-16ed N16ee-16f0 P1735-1736 P17d4-17d6 P17d8-17db N17e0-17f9 P1800-180a O180e N1810-1819 P1940-1945 N1946-194f N19d0-19da P19de-19ff P1a1e-1a1f N1a80-1a99 P1aa0-1aa6 P1aa8-1aad P1b4e-1b4f N1b50-1b59 "
-    "P1b5a-1b6a P1b74-1b7f N1bb0-1bb9 P1bfc-1bff P1c3b-1c3f N1c40-1c49 N1c50-1c59 P1c7e-1c7f P1cc0-1cc7 P1cd3 P1fbd P1fbf-1fc1 P1fcd-1fcf P1fdd-1fdf P1fed-1fef P1ffd-1ffe S2000-200a O200b-200f P2010-2027 S2028-2029 "
-    "O202a-202e S202f P2030-205e S205f O2060-206f N2070 N2074-2079 P207a-207e N2080-2089 P208a-208e P20a0-20c0 P2100-2101 P2103-2106 P2108-2109 P2114 P2116-2118 P211e-2123 P2125 P2127 P2129 P212e P213a-213b "
-    "P2140-2144 P214a-214d P214f N2150-2182 N2185-2189 P218a-244a N2460-249b P249c-24e9 N24ea-24ff P2500-2775 N2776-2793 P2794-2bff P2ce5-2cea P2cf9-2cfc N2cfd P2cfe-2cff P2d70 P2e00-2e2e P2e30-2fff S3000 "
-    "P3001-3004 N3007 P3008-3020 N3021-3029 P3030 P3036-3037 N3038-303a P303d-303f P309b-309c P30a0 P30fb P3190-3191 N3192-3195 P3196-319f P31c0-31ef P3200-321e N3220-3229 P322a-3247 N3248-324f P3250 N3251-325f "
-    "P3260-327f N3280-3289 P328a-32b0 N32b1-32bf P32c0-33ff P4dc0-4dff Pa490-a4c6 Pa4fe-a4ff Pa60d-a60f Na620-a629 Pa673 Pa67e Na6e6-a6ef Pa6f2-a716 Pa720-a721 Pa789-a78a Pa828-a82b Na830-a835 Pa836-a839 Pa874-a877 "
-    "Pa8ce-a8cf Na8d0-a8d9 Pa8f8-a8fa Pa8fc Na900-a909 Pa92e-a92f Pa95f Pa9c1-a9cd Na9d0-a9d9 Pa9de-a9df Na9f0-a9f9 Naa50-aa59 Paa5c-aa5f Paa77-aa79 Paade-aadf Paaf0-aaf1 Pab5b Pab6a-ab6b Pabeb Nabf0-abf9 Pfb29 "
-    "Pfbb2-fbc2 Pfd3e-fd4f Pfdcf Pfdfc-fdff Pfe10-fe19 Pfe30-fe6b Ofeff Pff01-ff0f Nff10-ff19 Pff1a-ff20 Pff3b-ff40 Pff5b-ff65 Pffe0-ffee Offf9-fffb Pfffc-fffd";
-static int32_t sym_word[PIECE], sym_next[PIECE], sym_prev[PIECE], sym_n;
-static uint64_t sym_heap[2 * PIECE]; static uint32_t sym_heaped;
+static uint8_t ascii_class[256], unicode_class[0x10000];
+/* N digits, P marks and signs, S spaces, O none of these; first and last in hexadecimal. The rest are letters. */
+static const char unicode_class_ranges[] =
+    "O80-84 S85 O86-9f Sa0 Pa1-a9 Pab-ac Oad Pae-b1 Nb2-b3 Pb4 Pb6-b8 Nb9 Pbb Nbc-be Pbf Pd7 Pf7 P2c2-2c5 "
+    "P2d2-2df P2e5-2eb P2ed P2ef-2ff P375 P37e P384-385 P387 P3f6 P482 P55a-55f P589-58f P5be P5c0 P5c3 P5c6 "
+    "P5f3-5f4 O600-605 P606-60f P61b O61c P61d-61f N660-669 P66a-66d P6d4 O6dd P6de P6e9 N6f0-6f9 P6fd-6fe "
+    "P700-70d O70f N7c0-7c9 P7f6-7f9 P7fe-7ff P830-83e P85e P888 O890-891 O8e2 P964-965 N966-96f P970 "
+    "N9e6-9ef "
+    "P9f2-9f3 N9f4-9f9 P9fa-9fb P9fd Na66-a6f Pa76 Nae6-aef Paf0-af1 Nb66-b6f Pb70 Nb72-b77 Nbe6-bf2 "
+    "Pbf3-bfa Nc66-c6f Pc77 Nc78-c7e Pc7f Pc84 Nce6-cef Pd4f Nd58-d5e Nd66-d78 Pd79 Nde6-def Pdf4 Pe3f Pe4f "
+    "Ne50-e59 "
+    "Pe5a-e5b Ned0-ed9 Pf01-f17 Pf1a-f1f Nf20-f33 Pf34 Pf36 Pf38 Pf3a-f3d Pf85 Pfbe-fc5 Pfc7-fda N1040-1049 "
+    "P104a-104f N1090-1099 P109e-109f P10fb P1360-1368 N1369-137c P1390-1399 P1400 P166d-166e S1680 "
+    "P169b-169c "
+    "P16eb-16ed N16ee-16f0 P1735-1736 P17d4-17d6 P17d8-17db N17e0-17f9 P1800-180a O180e N1810-1819 "
+    "P1940-1945 N1946-194f N19d0-19da P19de-19ff P1a1e-1a1f N1a80-1a99 P1aa0-1aa6 P1aa8-1aad P1b4e-1b4f "
+    "N1b50-1b59 "
+    "P1b5a-1b6a P1b74-1b7f N1bb0-1bb9 P1bfc-1bff P1c3b-1c3f N1c40-1c49 N1c50-1c59 P1c7e-1c7f P1cc0-1cc7 "
+    "P1cd3 P1fbd P1fbf-1fc1 P1fcd-1fcf P1fdd-1fdf P1fed-1fef P1ffd-1ffe S2000-200a O200b-200f P2010-2027 "
+    "S2028-2029 "
+    "O202a-202e S202f P2030-205e S205f O2060-206f N2070 N2074-2079 P207a-207e N2080-2089 P208a-208e "
+    "P20a0-20c0 P2100-2101 P2103-2106 P2108-2109 P2114 P2116-2118 P211e-2123 P2125 P2127 P2129 P212e "
+    "P213a-213b "
+    "P2140-2144 P214a-214d P214f N2150-2182 N2185-2189 P218a-244a N2460-249b P249c-24e9 N24ea-24ff "
+    "P2500-2775 N2776-2793 P2794-2bff P2ce5-2cea P2cf9-2cfc N2cfd P2cfe-2cff P2d70 P2e00-2e2e P2e30-2fff "
+    "S3000 "
+    "P3001-3004 N3007 P3008-3020 N3021-3029 P3030 P3036-3037 N3038-303a P303d-303f P309b-309c P30a0 P30fb "
+    "P3190-3191 N3192-3195 P3196-319f P31c0-31ef P3200-321e N3220-3229 P322a-3247 N3248-324f P3250 "
+    "N3251-325f "
+    "P3260-327f N3280-3289 P328a-32b0 N32b1-32bf P32c0-33ff P4dc0-4dff Pa490-a4c6 Pa4fe-a4ff Pa60d-a60f "
+    "Na620-a629 Pa673 Pa67e Na6e6-a6ef Pa6f2-a716 Pa720-a721 Pa789-a78a Pa828-a82b Na830-a835 Pa836-a839 "
+    "Pa874-a877 "
+    "Pa8ce-a8cf Na8d0-a8d9 Pa8f8-a8fa Pa8fc Na900-a909 Pa92e-a92f Pa95f Pa9c1-a9cd Na9d0-a9d9 Pa9de-a9df "
+    "Na9f0-a9f9 Naa50-aa59 Paa5c-aa5f Paa77-aa79 Paade-aadf Paaf0-aaf1 Pab5b Pab6a-ab6b Pabeb Nabf0-abf9 "
+    "Pfb29 "
+    "Pfbb2-fbc2 Pfd3e-fd4f Pfdcf Pfdfc-fdff Pfe10-fe19 Pfe30-fe6b Ofeff Pff01-ff0f Nff10-ff19 Pff1a-ff20 "
+    "Pff3b-ff40 Pff5b-ff65 Pffe0-ffee Offf9-fffb Pfffc-fffd";
+static int32_t piece_token[LONGEST_PIECE], piece_successor[LONGEST_PIECE], piece_predecessor[LONGEST_PIECE];
+static uint64_t pair_heap[2 * LONGEST_PIECE];
+static uint32_t pair_heap_size;
 static int BOS, EOS, SYSTEM, USER, ASSISTANT, THINK, THOUGHT, DSML;
-static struct { const char *text; int *word; size_t n; } special[] = {
-    {"<｜begin▁of▁sentence｜>", &BOS}, {"<｜end▁of▁sentence｜>", &EOS}, {"[gMASK]", &BOS}, {"<|system|>", &SYSTEM}, {"<｜System｜>", &SYSTEM},
-    {"<｜User｜>", &USER}, {"<｜Assistant｜>", &ASSISTANT}, {"<|user|>", &USER}, {"<|assistant|>", &ASSISTANT}, {"<think>", &THINK}, {"</think>", &THOUGHT}, {"｜DSML｜", &DSML} };
-enum { SPECIALS = sizeof special / sizeof *special };
+static struct {
+    const char *text;
+    int *word;
+    size_t n;
+} special_tokens[] = {{"<｜begin▁of▁sentence｜>", &BOS}, {"<｜end▁of▁sentence｜>", &EOS}, {"[gMASK]", &BOS},
+    {"<|system|>", &SYSTEM}, {"<｜System｜>", &SYSTEM}, {"<｜User｜>", &USER},
+    {"<｜Assistant｜>", &ASSISTANT}, {"<|user|>", &USER}, {"<|assistant|>", &ASSISTANT}, {"<think>", &THINK},
+    {"</think>", &THOUGHT}, {"｜DSML｜", &DSML}};
+enum { SPECIALS = sizeof special_tokens / sizeof *special_tokens, FIRST_CONTROL_TOKEN = 128000 };
+static bool vocabulary_ready;
+static char *plain_text;
+static size_t plain_text_size;
+static char joined_letters[2048], token_letters[4096];
+static ds4_tokens joined_tokens;
+/* What a token looks like. */
+static bool token_is_blank[VOCABULARY_SIZE], token_ends_line[VOCABULARY_SIZE], token_has_letter[VOCABULARY_SIZE];
+static bool token_starts_with_letter[VOCABULARY_SIZE], token_starts_without_space[VOCABULARY_SIZE];
+static bool token_ends_inside_word[VOCABULARY_SIZE];
 
-typedef struct { __unsafe_unretained id<MTLBuffer> b; uint64_t at; } place;
-enum { CORE, SPARK, PAIRS, FOLLOWERS, TAUGHT, DENSE, DRAFT, FIRST_LOOK, FILES };
-static struct { const char *name; uint8_t *at; uint64_t bytes; id<MTLBuffer> b; } file[FILES] = {
-    [CORE] = {"DeepSeek-V4.1-Flash-1214.core"}, [SPARK] = {"DeepSeek-V4.1-Flash-1214-DSpark.core"}, [PAIRS] = {"draft/q8.span"}, [FOLLOWERS] = {"draft/next256.dat"}, [TAUGHT] = {"taught/taught2.bin"},
-    [DENSE] = {"dense/dense6_q4s8e.bin"}, [DRAFT] = {"dense/draft9_q4s8e.bin"}, [FIRST_LOOK] = {"dense/joint_q2s.bin"} };
-static const __fp16 *embedding; static const uint16_t *ngram_kv[2];
-static char pack[1024], fault[512];
-static int expert_file[LAYERS], ngram_file;
+/* ======== THE GPU ======== */
+typedef struct {   /* a place in the memory of the GPU; no buffer: in the work buffer */
+    __unsafe_unretained id<MTLBuffer> b;
+    uint64_t at;
+} GpuLocation;
+static id<MTLDevice> gpu_device;
+static id<MTLCommandQueue> gpu_task_queue;
+static id<MTLCommandBuffer> gpu_task;                       /* the one that is being written, */
+static id<MTLComputeCommandEncoder> gpu_operations;         /* and its operations */
+static bool must_wait, may_overlap, list_is_empty;          /* the next operation waits for the last ones; those behind it do not */
+static const GpuLocation NOWHERE;
+static id<MTLCommandBuffer> sent_gpu_tasks[64];             /* since the last wait */
+static int sent_gpu_task_count;
+static double gpu_milliseconds;
+static int gpu_power_percent = 100;
 
-static place last_norm, output,
-    attn_mix[LAYERS], attn_mix_base[LAYERS], attn_mix_scale[LAYERS], attn_norm[LAYERS], ffn_mix[LAYERS], ffn_mix_base[LAYERS], ffn_mix_scale[LAYERS], ffn_norm[LAYERS],
-    sinks[LAYERS], query_a[LAYERS], query_b[LAYERS], query_norm[LAYERS], keyval[LAYERS], keyval_norm[LAYERS], out_a[LAYERS], out_b[LAYERS],
-    router[LAYERS], router_bias[LAYERS], router_bias_vl[LAYERS], shared_gate[LAYERS], shared_up[LAYERS], shared_down[LAYERS],
-    ngram_q_norm[LAYERS], ngram_k_norm[LAYERS], pool_kv[LAYERS], pool_norm[LAYERS], pool_gate[LAYERS], index_k[LAYERS], index_norm[LAYERS], index_q[LAYERS], index_radius[LAYERS],
+/* The work buffer holds everything the GPU works in. It is laid out once, at the start. */
+static const uint64_t LARGEST_WORK_SIZE = 16ull << 30;      /* addresses; what is laid out is what counts */
+static uint8_t *work_address;
+static id<MTLBuffer> work_buffer;
+static uint64_t work_size;
 
-    d_attn_mix[3], d_attn_mix_base[3], d_attn_mix_scale[3], d_attn_norm[3], d_ffn_mix[3], d_ffn_mix_base[3], d_ffn_mix_scale[3], d_ffn_norm[3], d_sinks[3], d_query_a[3], d_query_b[3], d_query_norm[3],
-    d_keyval[3], d_keyval_norm[3], d_out_a[3], d_out_b[3], d_router[3], d_router_bias[3], d_shared_gate[3], d_shared_up[3], d_shared_down[3], d_main, d_main_norm, d_last_norm, d_sure;
-static const struct { const char *name; place *to; } weight[] = {
-    {"output_norm", &last_norm}, {"output", &output},
-    {"blk.%.hc_attn_fn", attn_mix}, {"blk.%.hc_attn_base", attn_mix_base}, {"blk.%.hc_attn_scale", attn_mix_scale}, {"blk.%.attn_norm", attn_norm},
-    {"blk.%.hc_ffn_fn", ffn_mix}, {"blk.%.hc_ffn_base", ffn_mix_base}, {"blk.%.hc_ffn_scale", ffn_mix_scale}, {"blk.%.ffn_norm", ffn_norm}, {"blk.%.attn_sinks", sinks},
-    {"blk.%.attn_q_a", query_a}, {"blk.%.attn_q_b", query_b}, {"blk.%.attn_q_a_norm", query_norm}, {"blk.%.attn_kv", keyval}, {"blk.%.attn_kv_a_norm", keyval_norm}, {"blk.%.attn_output_a", out_a}, {"blk.%.attn_output_b", out_b},
-    {"blk.%.ffn_gate_inp", router}, {"blk.%.exp_probs_b", router_bias}, {"blk.%.exp_probs_b_vl", router_bias_vl}, {"blk.%.ffn_gate_shexp", shared_gate}, {"blk.%.ffn_up_shexp", shared_up}, {"blk.%.ffn_down_shexp", shared_down},
-    {"blk.%.engram_q_norm", ngram_q_norm}, {"blk.%.engram_k_norm", ngram_k_norm}, {"blk.%.attn_compressor_kv", pool_kv}, {"blk.%.attn_compressor_norm", pool_norm},
-    {"blk.%.attn_compressor_gate", pool_gate}, {"blk.%.indexer.attn_k", index_k}, {"blk.%.indexer.k_norm", index_norm}, {"blk.%.indexer.attn_q_b", index_q}, {"blk.%.indexer.proj", index_radius},
-    {"mtp.%.hc_attn_fn", d_attn_mix}, {"mtp.%.hc_attn_base", d_attn_mix_base}, {"mtp.%.hc_attn_scale", d_attn_mix_scale}, {"mtp.%.attn_norm", d_attn_norm},
-    {"mtp.%.hc_ffn_fn", d_ffn_mix}, {"mtp.%.hc_ffn_base", d_ffn_mix_base}, {"mtp.%.hc_ffn_scale", d_ffn_mix_scale}, {"mtp.%.ffn_norm", d_ffn_norm}, {"mtp.%.attn_sinks", d_sinks},
-    {"mtp.%.attn_q_a", d_query_a}, {"mtp.%.attn_q_b", d_query_b}, {"mtp.%.attn_q_a_norm", d_query_norm}, {"mtp.%.attn_kv", d_keyval}, {"mtp.%.attn_kv_a_norm", d_keyval_norm}, {"mtp.%.attn_output_a", d_out_a}, {"mtp.%.attn_output_b", d_out_b},
-    {"mtp.%.ffn_gate_inp", d_router}, {"mtp.%.exp_probs_b", d_router_bias}, {"mtp.%.ffn_gate_shexp", d_shared_gate}, {"mtp.%.ffn_up_shexp", d_shared_up}, {"mtp.%.ffn_down_shexp", d_shared_down},
-    {"mtp.0.main_proj", &d_main}, {"mtp.0.main_norm", &d_main_norm}, {"mtp.2.norm", &d_last_norm}, {"mtp.2.confidence_head.proj", &d_sure} };
+/* The kernels: in kernels.metal the same names stand in small letters. Those of a line that end in a number are used by that number. */
+#define FOR_2_TO_6_ROWS(K, name) K(name##_2) K(name##_3) K(name##_4) K(name##_5) K(name##_6)
+#define FOR_PANELS(K, name) K(name##_16) K(name##_32) K(name##_48) K(name##_64)
+#define KERNEL_LIST(K) \
+    K(NORMALIZE) K(NORMALIZE_WITH_HALVES) K(TURN_BY_POSITION) K(REDUCE_PRECISION) K(CONVERT_TO_HALVES) K(REPLICATE) \
+    FOR_2_TO_6_ROWS(K, OWN_MATRIX) FOR_2_TO_6_ROWS(K, SHARED_MATRIX) FOR_2_TO_6_ROWS(K, OUTPUT_MATRIX) \
+    FOR_2_TO_6_ROWS(K, VOCABULARY_MATRIX) FOR_2_TO_6_ROWS(K, HEAD_GROUPS) FOR_2_TO_6_ROWS(K, MATRIX_PAIR) \
+    FOR_2_TO_6_ROWS(K, ROUTER_MATRIX) FOR_2_TO_6_ROWS(K, F16_MATRIX) \
+    K(PACK_COLUMNS) FOR_PANELS(K, WHOLE_MATRIX) FOR_PANELS(K, SPLIT_MATRIX) FOR_PANELS(K, PAGE_HEAD_GROUPS) K(ADD_PARTS) \
+    K(PAGE_ROUTER_MATRIX) K(PAGE_F16_MATRIX) \
+    K(BALANCE_SHARES) K(COMBINE_STREAMS) K(DISTRIBUTE_TO_STREAMS) K(BEGIN_NEXT_HALF) K(MEASURE_STREAMS) K(PAGE_MIXER) K(PAGE_MIXER_SUM) \
+    K(FINISH_SHORT_QUERY) K(FINISH_QUERIES) K(STORE_KEYS_VALUES) K(ATTEND) K(FINISH_HEADS) K(PAGE_ATTEND) \
+    K(SCORE_MEMORIES) K(SCORE_INSIDE_BLOCKS) K(HIDE_MEMORIES) K(HIDE_LATER_PLACES) K(HIDE_INSIDE_BLOCKS) \
+    K(FIND_PEAKS_OF_EIGHT) K(FIND_PEAKS_OF_BLOCKS) K(GATHER_BLOCK_SCORES) K(SELECT_BEST) K(MERGE_PAIRS) \
+    K(CHOOSE_EXPERTS) K(WAIT_FOR_FLAG) K(CUT_INTO_BIT_PLANES) K(EXPERT_GATES_2) K(EXPERT_GATES_4) K(MULTIPLY_EXPERTS_DOWN) K(ADD_SIX_EXPERTS) \
+    K(PAGE_GATES_1) K(PAGE_GATES_2) K(PAGE_GATES_4) K(CUT_MIDDLE_INTO_PLANES) K(PAGE_EXPERTS_DOWN) K(ADD_PAGE_EXPERTS) K(APPLY_GATE) \
+    K(KEEP_FOR_SMALL_MODEL) K(SMALL_CHOOSE_EXPERTS) K(SMALL_EXPERT_GATES) K(SMALL_EXPERTS_DOWN) K(ADD_SMALL_EXPERTS) K(SMALL_VOCABULARY) \
+    K(DECODE_PHRASES) FOR_2_TO_6_ROWS(K, PHRASE_MATRIX) K(PAGE_PHRASE_MATRIX) K(ADD_PHRASES) \
+    K(MEASURE_DIRECTIONS) K(ADD_CORRECTIONS) K(ADD_DIRECTION) K(SUBTRACT_CURVED_DIRECTION) \
+    K(PICTURE_MATRIX) K(PICTURE_NORMALIZE) K(PICTURE_SPLIT_THREE) K(PICTURE_ATTEND) K(PICTURE_ROUND) K(PICTURE_ADD_BIAS) \
+    K(PICTURE_BIAS_AND_ADD) K(PICTURE_ADD) K(PICTURE_GATE) K(PICTURE_ACTIVATION) K(PICTURE_MERGE_NINE)
+#define AS_ENUMERATOR(name) name,
+#define AS_TEXT(name) #name,
+enum { KERNEL_LIST(AS_ENUMERATOR) KERNELS };
+static const char *const kernel_names[KERNELS] = {KERNEL_LIST(AS_TEXT)};
+static id<MTLComputePipelineState> pipelines[KERNELS];
 
-static uint64_t ngram_rows[NGRAMS], ngram_prime[NGRAMS][NGRAM_COLUMNS], ngram_mult[NGRAMS][4];
-static uint32_t ngram_word[WORDS], ngram_words, ngram_blank;
-static const uint8_t *head_at, *head_end;
-static const uint8_t *words_at, *merges_at;
+/* ======== FILES ======== */
+enum { CORE, SPARK, PAIRS, FOLLOWERS, TAUGHT, DENSE, DRAFT, FIRST_LOOK, FILES };   /* from DENSE on the GPU reads them */
+static struct {
+    const char *name;
+    uint8_t *at;
+    uint64_t bytes;
+    id<MTLBuffer> b;
+} model_files[FILES] = {[CORE] = {"DeepSeek-V4.1-Flash-1214.core"},
+    [SPARK] = {"DeepSeek-V4.1-Flash-1214-DSpark.core"},
+    [PAIRS] = {"draft/q8.span"},
+    [FOLLOWERS] = {"draft/next256.dat"},
+    [TAUGHT] = {"taught/taught2.bin"},
+    [DENSE] = {"dense/dense6_q4s8e.bin"},
+    [DRAFT] = {"dense/draft9_q4s8e.bin"},
+    [FIRST_LOOK] = {"dense/joint_q2s.bin"}};
+static char model_folder[1024], problem_message[512];
+static int expert_files[LAYERS], phrase_file;
+static const uint8_t *header_cursor, *header_end, *header_tokens, *header_merges;
+static const uint8_t header_value_sizes[13] = {1, 1, 2, 2, 4, 4, 4, 1, 0, 0, 8, 8, 8};
+static const __fp16 *token_vectors;                         /* read by the processor where they lie */
+static const uint16_t *phrase_projection[2];
+static const float *router_in_file[LAYERS];
 
-static id<MTLDevice> gpu;
-static id<MTLCommandQueue> line_up;
-static id<MTLBuffer> work; static uint64_t work_used;
-static const uint64_t WORK_MOST = 16ull << 30;
+/* The matrices and norms by layer. The small model is three more layers of the same make: 40, 41 and 42. */
+static GpuLocation final_norm, vocabulary_matrix, small_input_matrix, small_input_norm, small_final_norm;
+static GpuLocation attention_mixer[ALL_LAYERS], attention_mixer_base[ALL_LAYERS], attention_mixer_scale[ALL_LAYERS], attention_norm[ALL_LAYERS],
+    expert_mixer[ALL_LAYERS], expert_mixer_base[ALL_LAYERS], expert_mixer_scale[ALL_LAYERS], expert_norm[ALL_LAYERS],
+    query_matrix_a[ALL_LAYERS], query_matrix_b[ALL_LAYERS], query_norm[ALL_LAYERS], key_value_matrix[ALL_LAYERS], key_value_norm[ALL_LAYERS],
+    attention_output_a[ALL_LAYERS], attention_output_b[ALL_LAYERS], attention_sinks[ALL_LAYERS], router_matrix[ALL_LAYERS], router_bias[ALL_LAYERS],
+    shared_expert_gate[ALL_LAYERS], shared_expert_up[ALL_LAYERS], shared_expert_down[ALL_LAYERS];
+static GpuLocation router_bias_picture[LAYERS], phrase_query_norm[LAYERS], phrase_key_norm[LAYERS], memory_value_matrix[LAYERS], memory_norm[LAYERS],
+    memory_gate_matrix[LAYERS], search_key_matrix[LAYERS], search_key_norm[LAYERS], search_query_matrix[LAYERS], search_radius_matrix[LAYERS];
+#define IN_BOTH_MODELS(name, matrices) {"blk.%." name, matrices}, {"mtp.%." name, matrices + LAYERS}
+static const struct {
+    const char *name;
+    GpuLocation *to;
+} matrix_table[] = {{"output_norm", &final_norm}, {"output", &vocabulary_matrix}, {"mtp.0.main_proj", &small_input_matrix},
+    {"mtp.0.main_norm", &small_input_norm}, {"mtp.2.norm", &small_final_norm},
+    IN_BOTH_MODELS("hc_attn_fn", attention_mixer), IN_BOTH_MODELS("hc_attn_base", attention_mixer_base),
+    IN_BOTH_MODELS("hc_attn_scale", attention_mixer_scale), IN_BOTH_MODELS("attn_norm", attention_norm),
+    IN_BOTH_MODELS("hc_ffn_fn", expert_mixer), IN_BOTH_MODELS("hc_ffn_base", expert_mixer_base),
+    IN_BOTH_MODELS("hc_ffn_scale", expert_mixer_scale), IN_BOTH_MODELS("ffn_norm", expert_norm),
+    IN_BOTH_MODELS("attn_q_a", query_matrix_a), IN_BOTH_MODELS("attn_q_b", query_matrix_b), IN_BOTH_MODELS("attn_q_a_norm", query_norm),
+    IN_BOTH_MODELS("attn_kv", key_value_matrix), IN_BOTH_MODELS("attn_kv_a_norm", key_value_norm),
+    IN_BOTH_MODELS("attn_output_a", attention_output_a), IN_BOTH_MODELS("attn_output_b", attention_output_b),
+    IN_BOTH_MODELS("attn_sinks", attention_sinks), IN_BOTH_MODELS("ffn_gate_inp", router_matrix), IN_BOTH_MODELS("exp_probs_b", router_bias),
+    IN_BOTH_MODELS("ffn_gate_shexp", shared_expert_gate), IN_BOTH_MODELS("ffn_up_shexp", shared_expert_up),
+    IN_BOTH_MODELS("ffn_down_shexp", shared_expert_down), {"blk.%.exp_probs_b_vl", router_bias_picture},
+    {"blk.%.engram_q_norm", phrase_query_norm}, {"blk.%.engram_k_norm", phrase_key_norm}, {"blk.%.attn_compressor_kv", memory_value_matrix},
+    {"blk.%.attn_compressor_norm", memory_norm}, {"blk.%.attn_compressor_gate", memory_gate_matrix}, {"blk.%.indexer.attn_k", search_key_matrix},
+    {"blk.%.indexer.k_norm", search_key_norm}, {"blk.%.indexer.attn_q_b", search_query_matrix}, {"blk.%.indexer.proj", search_radius_matrix}};
 
-enum { FIRST_MIX, SPREAD, MIX_DOWN, PLAIN_NORM, SINKHORN, NORM, NORM_HALF, MATRIX_F16_1, TURN, TURN_TABLE, ANGLES, ROUND, COPY, COPY_HALF, HALVES, POOL_TWO, SCORE_FEW, TOP_FEW, TOP, OCTETS, BLOCK_PEAKS, BLOCK_ROWS, BLOCK_SCORES, BLOCKS_GONE,
-       BACK, BACK_ALL, BACK_ALL_SUM, NGRAM_ADD, ROUTER, GATE, WAIT, PLANES, BUILD, JOIN, SUM_SIX,
-       K2_FIRST, K3_FIRST, K4_FIRST, K5_ONE, K6_ONE, K2_TWO, K3_TWO, K3_GATE_UP, K4_TWO, K5_TWO, K6_TWO, K2_QUERY, K3_QUERY, K4_QUERY, K5_QUERY, K6_QUERY,
-       K2_OUT_A, K3_OUT_A, K4_OUT_A, K5_OUT_A, K6_OUT_A, K2_OUT_B, K3_OUT_B, K4_OUT_B, K5_OUT_B, K6_OUT_B, K2_ROUTE, K3_ROUTE, K4_ROUTE, K5_ROUTE, K6_ROUTE, K2_DOWN, K3_DOWN, K4_DOWN, K5_DOWN, K6_DOWN,
-       K2_NGRAM, K3_NGRAM, K4_NGRAM, K5_NGRAM, K6_NGRAM, K2_F16, K3_F16, K4_F16, K5_F16, K6_F16, K2_F16_4, K3_F16_4, K4_F16_4, K5_F16_4, K6_F16_4, K2_WORDS, K3_WORDS, K4_WORDS, K5_WORDS, K6_WORDS,
-       FIR_UP_2, FIR_UP_4,
-       MATRIX_F32, RING_MIX, K2_ONE, K3_ONE, K4_ONE, D_BACK, D_BACK_SUM, D_ROUTER, D_UP, D_PLANES, D_DOWN_, D_WORDS, D_WORDS3,
-       T_MIX, T_MIX_SUM, T_TURNED, T_SPLIT, T_SPLIT_SUM, T_WHOLE, T_BACK, T_OUT_X, T_OUT_A, T_OUT_B, T_OUT_SUM, T_ROUTE, T_UP_1, T_UP_2, T_UP_4, T_PLANES, T_DOWN, T_NGRAM, T_HIDE, T_PACK, T_SCORES, T_F16_2, T_F16_4, T_ROPE, LEAN, LEAN_FAR, LEAN_ADD, NGRAM_OPEN, ONCE_OUT, MIX_NEXT, SUM_READY, SIZED, LOW_READY, KEYS_READY, QUERY_READY, HEADS_READY, GATE_READY, QUERY_HALVES,
-       V_MATRIX, V_ROUND, V_ADD_BIAS, V_NORM, V_THREE, V_LOOK, V_BIAS_ADD, V_SWIGLU, V_ADD, V_THREE_BY_THREE, V_GELU, CURVED_B, FEW_S16, FEW_S32, FEW_W16, FEW_W32, SUM_ALL, OUT16A, OUT16B, OUT32A, OUT32B, OUT48A, OUT48B, OUT64A, OUT64B, FEW_S48, FEW_W48, KERNELS };
-static id<MTLComputePipelineState> kernel[KERNELS];
-static const struct { const char *name; short groups; } kernel_is[KERNELS] = {
-    [SUM_ALL] = {"sum_all"},
-    [FEW_S16] = {"thin_16_0_1"}, [FEW_S32] = {"thin_32_0_1"}, [FEW_W16] = {"thin_16_0_0"}, [FEW_W32] = {"thin_32_0_0"},
-    [FIRST_MIX] = {"kernel_llms_hc_pre_fused_rows"}, [SPREAD] = {"kernel_llms_hc_expand4_v4b"}, [MIX_DOWN] = {"kernel_llms_hc_weighted_sum_v4b"},
-    [PLAIN_NORM] = {"kernel_rms_norm_f32_4"}, [SINKHORN] = {"kernel_dsv4_hc_split_sinkhorn"}, [NORM] = {"kernel_rms_norm_mul_f32_4_b"}, [NORM_HALF] = {"kernel_rms_norm_mul_f32_4_hx"}, [MATRIX_F16_1] = {"kernel_mul_mv_f16_f32_4", 8},
-    [TURN] = {"kernel_llms_dsv41_rope_rows"}, [TURN_TABLE] = {"kernel_llms_dsv41_rope_tab"}, [ANGLES] = {"kernel_llms_rope_table"}, [ROUND] = {"kernel_dsv41_quantize"}, [COPY] = {"kernel_cpy_contig_f16_f16_bits_4"}, [COPY_HALF] = {"kernel_cpy_contig_f32_f16_4"},
-    [HALVES] = {"kernel_llms_f32_to_f16_rows", 1}, [POOL_TWO] = {"kernel_dsv41_pool2"}, [SCORE_FEW] = {"kernel_glm_indexer_score_one_direct"}, [TOP_FEW] = {"kernel_argsort_f32_i32_desc_shuffle"}, [TOP] = {"kernel_llms_topk_radix"}, [OCTETS] = {"score_octets"}, [BLOCK_PEAKS] = {"block_peaks"}, [BLOCK_ROWS] = {"block_rows"}, [BLOCK_SCORES] = {"block_scores"}, [BLOCKS_GONE] = {"blocks_gone"},
-    [BACK] = {"llms_mqa7_partial"}, [BACK_ALL] = {"kernel_llms_att2_r16qjh16"}, [BACK_ALL_SUM] = {"kernel_llms_att_reduce_v3"}, [NGRAM_ADD] = {"kernel_llms_engram_add_par"},
-    [ROUTER] = {"llms_router41"}, [GATE] = {"kernel_swiglu_flat_f32_hx"}, [WAIT] = {"llms_db_wait"}, [PLANES] = {"kernel_llms_bs64_xplanes_par"}, [BUILD] = {"kernel_build749"}, [JOIN] = {"llms_join713"}, [SUM_SIX] = {"llms_sum6_add"},
-    [K2_FIRST] = {"kernel_llms_q4l_mv_k2_r4_bxh_d2s", 258}, [K3_FIRST] = {"kernel_llms_q4l_mv_k3_d2s_a8b4", 258}, [K4_FIRST] = {"kernel_llms_q4l_mv_k4_d2s_a4b4", 258}, [K5_ONE] = {"kernel_llms_q4l_mv_k5_r4_bxh", 258}, [K6_ONE] = {"kernel_llms_q4l_mv_k6_r4_bxh", 258},
-    [K2_TWO] = {"kernel_llms_q4l_mv_k2_d2m_a8b8", 258}, [K3_TWO] = {"kernel_llms_q4l_mv_k3_d2m_a8b4", 258}, [K3_GATE_UP] = {"kernel_llms_q4l_mv_k3_d2m_a8b8", 258}, [K4_TWO] = {"kernel_llms_q4l_mv_k4_d2m_a4b4", 258}, [K5_TWO] = {"kernel_llms_q4l_mv_k5_d2m_rsg4", 4}, [K6_TWO] = {"kernel_llms_q4l_mv_k6_d2m_rsg4", 4},
-    [K2_QUERY] = {"query_wide_2"}, [K3_QUERY] = {"query_wide_3"}, [K4_QUERY] = {"query_wide_4"}, [K5_QUERY] = {"kernel_m1_fixed_qb5"}, [K6_QUERY] = {"kernel_m1_fixed_qb6"},
-    [K2_OUT_A] = {"kernel_duplex2_a"}, [K3_OUT_A] = {"kernel_duplex3_a"}, [K4_OUT_A] = {"kernel_duplex_a"}, [K5_OUT_A] = {"kernel_duplex5_a"}, [K6_OUT_A] = {"kernel_duplex6_a"},
-    [K2_OUT_B] = {"kernel_duplex2_b"}, [K3_OUT_B] = {"kernel_duplex3_b"}, [K4_OUT_B] = {"kernel_duplex_b"}, [K5_OUT_B] = {"kernel_duplex5_b"}, [K6_OUT_B] = {"kernel_duplex6_b"},
-    [K2_ROUTE] = {"kernel_llms_mx8_mv_k2_r4", 4}, [K3_ROUTE] = {"kernel_llms_mx8_mv_k3_r2", 4}, [K4_ROUTE] = {"kernel_llms_mx8_mv_k4_r2", 4}, [K5_ROUTE] = {"kernel_llms_mx8_mv_k5_r2", 4}, [K6_ROUTE] = {"kernel_llms_mx8_mv_k6_r2", 4},
-    [K2_DOWN] = {"kernel_llms_q4l_mv_k2_r8_bxh_rsg4", 4}, [K3_DOWN] = {"kernel_llms_q4l_mv_k3_r4_bxh_rsg4", 4}, [K4_DOWN] = {"kernel_llms_q4l_mv_k4_r4_bxh_rsg4", 4}, [K5_DOWN] = {"kernel_llms_q4l_mv_k5_r4_bxh_rsg4", 4}, [K6_DOWN] = {"kernel_llms_q4l_mv_k6_r4_bxh_rsg4", 4},
-    [K2_NGRAM] = {"m1_x8_c2r4"}, [K3_NGRAM] = {"m1_x8_c4r4"}, [K4_NGRAM] = {"m1_x8_f4r4"}, [K5_NGRAM] = {"m1_x8_f5r4"}, [K6_NGRAM] = {"m1_x8_f6r4"},
-    [K2_F16] = {"kernel_llms_f16_mv_k2_r4", 2}, [K3_F16] = {"kernel_llms_f16_mv_k3_r2", 2}, [K4_F16] = {"kernel_llms_f16_mv_k4_r2", 2}, [K5_F16] = {"kernel_llms_f16_mv_k5_r2", 2}, [K6_F16] = {"kernel_llms_f16_mv_k6_r2", 2},
-    [K2_F16_4] = {"kernel_llms_f16_mv_k2_r4", 4}, [K3_F16_4] = {"kernel_llms_f16_mv_k3_r2", 4}, [K4_F16_4] = {"kernel_llms_f16_mv_k4_r2", 4}, [K5_F16_4] = {"kernel_llms_f16_mv_k5_r2", 4}, [K6_F16_4] = {"kernel_llms_f16_mv_k6_r2", 4},
-    [K2_WORDS] = {"kernel_llms_q4l_mv_k2_r8_fxh", 258}, [K3_WORDS] = {"kernel_llms_q4l_mv_k3_r8_fxh", 258}, [K4_WORDS] = {"kernel_llms_q4l_mv_k4_r4_fxh", 258}, [K5_WORDS] = {"kernel_llms_q4l_mv_k5_r4_fxh", 258}, [K6_WORDS] = {"kernel_llms_q4l_mv_k6_r4_fxh", 258},
-    [FIR_UP_2] = {"kernel_fir725_two"}, [FIR_UP_4] = {"kernel_fir739_post"},
-    [MATRIX_F32] = {"kernel_mul_mv_f32_f32_4", 8}, [RING_MIX] = {"kernel_ds4_ring_mix"}, [K2_ONE] = {"kernel_llms_q4l_mv_k2_r4_bxh", 258}, [K3_ONE] = {"kernel_llms_q4l_mv_k3_r4_bxh", 258}, [K4_ONE] = {"kernel_llms_q4l_mv_k4_r4_bxh", 258},
-    [D_BACK] = {"llms_mqa_partial"}, [D_BACK_SUM] = {"llms_mqa_reduce"}, [D_ROUTER] = {"llms_draft_route"}, [D_UP] = {"kernel_llms_bs64_k1_p5_f32"}, [D_PLANES] = {"kernel_llms_g32d_xplanes"}, [D_DOWN_] = {"kernel_llms_g32d_down1_p5_f32"}, [D_WORDS] = {"llms_q2s_k5_ix"}, [D_WORDS3] = {"llms_q2s_k3_ix"},
-    [T_MIX] = {"llms_mix24"}, [T_MIX_SUM] = {"llms_mix24_sum"}, [T_TURNED] = {"packed_columns"}, [T_SPLIT] = {"split_columns"}, [T_SPLIT_SUM] = {"fold_columns"}, [T_WHOLE] = {"whole_columns"}, [T_BACK] = {"kernel_llms_att2_h32pv2"},
-    [OUT16A]={"out_16_0"}, [OUT16B]={"out_16_1"}, [OUT32A]={"out_32_0"}, [OUT32B]={"out_32_1"},
-    [OUT48A]={"out_48_0"}, [OUT48B]={"out_48_1"}, [OUT64A]={"out_64_0"}, [OUT64B]={"out_64_1"},
-    [FEW_S48]={"thin_48_0_1"}, [FEW_W48]={"thin_48_0_0"},
-    [T_OUT_X] = {"kernel_llms_duo933_x"}, [T_OUT_A] = {"kernel_llms_duo933_a2"}, [T_OUT_B] = {"kernel_llms_duo933_s2"}, [T_OUT_SUM] = {"kernel_llms_duo933_end"}, [T_ROUTE] = {"kernel_llms_router_bf16_tile32"}, [T_UP_1] = {"kernel_fir739_k1_p4_f32_prompt6"}, [T_UP_2] = {"kernel_fir739_k2_p4_f32_prompt6"}, [T_UP_4] = {"kernel_fir739_k4_p4_f32_prompt6"},
-    [T_PLANES] = {"kernel_llms_g32d_xplanes"}, [T_DOWN] = {"kernel_fir739_packet"}, [T_NGRAM] = {"m1_x8_g64"}, [T_HIDE] = {"llms_minus_inf_tails"}, [T_PACK] = {"m1_ix_pack"}, [T_SCORES] = {"m1_ix_scores"},
-    [T_F16_2] = {"kernel_llms_mul_mv_f16_f32_sgmt32a_k4r2"}, [T_F16_4] = {"kernel_llms_mul_mv_f16_f32_sgmt32a_k4r4"}, [T_ROPE] = {"kernel_dsv41_rope"}, [CURVED_B] = {"kernel_ds41_curved_b"}, [LEAN] = {"lean"}, [LEAN_FAR] = {"lean_far"}, [LEAN_ADD] = {"lean_add"}, [NGRAM_OPEN] = {"ngram_open"}, [ONCE_OUT] = {"once_out"}, [MIX_NEXT] = {"mix_next"}, [SUM_READY] = {"sum_ready"}, [SIZED] = {"sized"}, [LOW_READY] = {"low_ready"}, [KEYS_READY] = {"keys_ready"}, [QUERY_READY] = {"query_ready"}, [HEADS_READY] = {"heads_ready"}, [QUERY_HALVES] = {"query_halves"}, [GATE_READY] = {"gate_ready"},
-    [V_MATRIX] = {"kernel_glm53_mul_mm_bf16_f32"}, [V_ROUND] = {"kernel_deepseek4_vision_round_bf16"}, [V_ADD_BIAS] = {"kernel_glm53_vision_add_bias"}, [V_NORM] = {"kernel_glm53_vision_rms_bf16"}, [V_THREE] = {"kernel_deepseek4_vision_qkv_rope"}, [V_LOOK] = {"kernel_glm53_vision_attention"},
-    [V_BIAS_ADD] = {"kernel_deepseek41_vision_bias_residual"}, [V_SWIGLU] = {"kernel_deepseek41_vision_swiglu_split"}, [V_ADD] = {"kernel_deepseek4_vision_add_residual"}, [V_THREE_BY_THREE] = {"kernel_deepseek4_vision_aligner_reorder"}, [V_GELU] = {"kernel_deepseek4_vision_gelu_bias"} };
-static id<MTLCommandBuffer> run; static id<MTLComputeCommandEncoder> now;
-static float speed_near[32], speed_far[32];
+/* What tuning has added: norms and routers are corrected at the start, and every dense matrix has directions
+   that are added beside it. Columns, rows, directions, where its numbers begin. */
+enum { L_QUERY_A, L_KEYS, L_QUERY_B, L_OUT, L_GATE, L_UP, L_DOWN, CORRECTION_KINDS };
+static const uint32_t correction_shapes[CORRECTION_KINDS][4] = {{ROW_WIDTH, SHORT_QUERY_WIDTH, 1, 0},
+    {ROW_WIDTH, KEY_VALUE_WIDTH, 1, 6400}, {SHORT_QUERY_WIDTH, HEADS *HEAD_WIDTH, 1, 12032},
+    {4096, ROW_WIDTH, 16, 46080}, {ROW_WIDTH, EXPERT_WIDTH, 1, 193536}, {ROW_WIDTH, EXPERT_WIDTH, 1, 200960},
+    {EXPERT_WIDTH, ROW_WIDTH, 1, 208384}};
+static GpuLocation correction_vectors[LAYERS], correction_amount_rows;
+static float corrected_router[EXPERTS_PER_LAYER * ROW_WIDTH];
+typedef struct {   /* of a layer, in taught2.bin */
+    __fp16 attention_norm[ROW_WIDTH], expert_norm[ROW_WIDTH], router_unit[EXPERTS_PER_LAYER];
+    int8_t router[EXPERTS_PER_LAYER][ROW_WIDTH];
+    float directions[215808];
+} LayerCorrections;
 
-enum { SLAB = 64, PLACES = LAYERS * NAMES, SLABS = PLACES / SLAB, FLYING = 96, BOOK = 2048, PLAN = 512 };
-static id<MTLBuffer> slab[SLABS]; static uint8_t *slab_at[SLABS]; static uint64_t slab_gpu[SLABS];
-static bool keep_wanted; static struct { uint64_t pack; uint32_t runs; int32_t lies[PLACES]; } *kept;
-static int places, places_most = PLACES;
-static int32_t place_of[LAYERS * NAMES], holds[PLACES];
-static uint32_t used_at[PLACES], clock_of_layers = 1024;
-enum { URGENT, SOON, LATE, ON_ITS_WAY = 0x40000000, PIECE_LATE = 1 << 20, PIECE_DUE = 3 << 20 };
-static struct { struct aiocb io; int32_t expert, place, kind, due; uint32_t got, asked, turn; } flying[FLYING]; static int lines_of[3]; static uint32_t lines_opened;
-static uint32_t box_ticket, flag_said; static int open_layer, open_rows, open_missing;
-static id stay;
-static place gate_table, up_table, down_table;
-static place plans, flag, flag_marks, box, words_of_rows;
-static uint64_t reads, read_bytes, asked, asked_here;
+/* ======== PHRASES ======== the rows of two tables, chosen by hashes of the last four tokens */
+enum { PHRASE_GROUPS = PHRASE_COLUMNS / 8, RAW_PHRASE_ROWS = 4096, PHRASE_TABLE_SIZE = 2 * RAW_PHRASE_ROWS,
+       PHRASE_MATRIX_BYTES = PHRASE_COLUMNS * PHRASE_WIDTH * 5 * ROW_WIDTH };
+static uint64_t phrase_row_counts[PHRASE_TABLES], phrase_primes[PHRASE_TABLES][PHRASE_COLUMNS];
+static uint64_t phrase_factors[PHRASE_TABLES][4], phrase_column_offsets[PHRASE_TABLES][PHRASE_COLUMNS];
+static uint32_t phrase_token_of[VOCABULARY_SIZE], phrase_vocabulary_size, phrase_blank;
+static GpuLocation raw_phrase_rows[PHRASE_TABLES];          /* as they come from the drive; a row read once is kept: */
+static uint16_t phrase_table[PHRASE_TABLES][PHRASE_GROUPS][PHRASE_TABLE_SIZE];   /* hash -> row + 1 */
+static uint64_t phrase_names[PHRASE_TABLES][PHRASE_GROUPS][RAW_PHRASE_ROWS];
+static const struct {
+    const char *name;
+    uint64_t *to;
+} phrase_facts[] = {{"deepseek41.engram.rows", phrase_row_counts}, {"deepseek41.engram.primes", phrase_primes[0]},
+    {"deepseek41.engram.multipliers", phrase_factors[0]}};   /* in the header of the model */
+static int phrase_first_row, phrase_next_row;
+static int next_phrase_position = -1, announced_phrase_position = -1;   /* asked for while the small model works */
+static struct {
+    int start, count, announced[PHRASE_TABLES], ready[PHRASE_TABLES];
+} phrase_plans[2];                                          /* of this chapter and the next one; replaced as a whole, never in part */
+static int phrase_side;
+/* ---- Experts on shelves. All 15,360 experts lie on the drive, 8.9 MB each. Those that are needed
+   most often also lie in memory, on shelves of 64 slots; one shelf is one buffer of the GPU. The
+   slots are numbered through, and shelves are added and removed at the end. */
+enum {
+    EXPERTS_PER_SHELF = 64,
+    EXPERT_TOTAL = LAYERS * EXPERTS_PER_LAYER,
+    SHELF_TOTAL = EXPERT_TOTAL / EXPERTS_PER_SHELF,
+    FEWEST_SLOTS = 1152,      /* so few experts still write */
+    GENTLE_SLOTS = 2077,      /* a mere shortage takes no more than what lies above this */
+    SLOTS_AT_START = 3584,    /* the others come while the engine works */
+    SLOTS_LEFT_VACANT = 8,    /* cancelled deliveries leave a few, and the next ones take them */
+    ON_ITS_WAY = 0x40000000   /* added to slot_of_expert until the expert has arrived */
+};
+static id<MTLBuffer> shelf_buffer[SHELF_TOTAL];
+static uint8_t *shelf_address[SHELF_TOTAL];
+static uint64_t shelf_gpu_address[SHELF_TOTAL];
+static int slot_count, slot_limit = EXPERT_TOTAL;
+static int slot_of_expert[EXPERT_TOTAL];      /* -1: it lies on the drive only */
+static int expert_in_slot[EXPERT_TOTAL];      /* -1: vacant */
+static uint32_t slot_last_needed[EXPERT_TOTAL];
+static uint32_t layer_clock = 1024, oldest_busy_clock;   /* what was needed since then the GPU may still read */
+static int vacant_slots[EXPERT_TOTAL], vacant_slot_count;
+static bool shelves_are_lent;
+static GpuLocation gate_addresses, up_addresses, down_addresses;   /* of every expert, for the GPU; 0: absent */
+static id resident_buffers;
 
-enum { TILE = 256, RING = 256, LONGEST = 1 << 20 };
-static place streams[2], next_x, normed, half, mixes, split_attn, split_ffn, split_first, scratch_a, scratch_b, scratch_c, half_low, draft_sees, tails_b,
-    query, query_low, kv, heads, partial, low, block, scores, odds, picked, picked_weight, chosen, index_query, index_radius_of, index_scores, index_key, pooled, pool_rows, turn_table,
-    planes_a, planes_b, middle, tails, ngram_in, out_odds,
-    router8[LAYERS], ngram8[NGRAMS], sight8[2][LAYERS], ahead[2];
-static place d_state, d_flat, d_quarter, d_split_a, d_split_b, d_streams[2], d_bias, d_mid[3], d_order, d_odds, d_gate_bank[3], d_up_bank[3], d_down_bank[3];
-static id<MTLBuffer> d_experts; static bool d_on;
-static float counted[2][5][10][2];
+/* The usual demand decides the rank of an expert: 0 is needed most. */
+static float usual_demand[EXPERT_TOTAL], recent_demand[EXPERT_TOTAL], demand_decay[256];
+static uint32_t recent_demand_time[EXPERT_TOTAL], generated_row_count;
+static uint16_t experts_by_rank[EXPERT_TOTAL], rank_of_expert[EXPERT_TOTAL];
+static uint64_t shelved_ranks[EXPERT_TOTAL / 64];   /* one bit for every expert that has a slot */
 
-enum { PICTURES = 64, BARE = 1 << 19, HEADS_B = 1 << 18, EIGHT = 8, MARKS = 12, MARK_KV = LAYERS + 3, TALKS = 64 };
-typedef struct { float t, p, m, penalty; int k; } draw_rule;
-struct ds4_session { int ctx, seen, row; bool live; };
+/* --keep-experts on: the shelves are shared memory and outlive the program. */
+static bool keep_shelves_after_exit;
+static struct {
+    uint64_t files_fingerprint;
+    uint32_t users;
+    int32_t expert_in_slot[EXPERT_TOTAL];
+} *shared_shelves;
+
+/* ---- Deliveries: experts on their way from the drive into a slot. */
+enum { DELIVERY_TOTAL = 96, UNFINISHED_FILLER_LIMIT = 8, EARLY_PIECE_BYTES = 3 << 20, FILLER_PIECE_BYTES = 1 << 20 };
+enum {
+    URGENT,    /* a layer waits for it, or will */
+    EARLY,     /* the next layer of a page will ask for it */
+    FILLER,    /* it fills a vacant slot when the drive has nothing better to do */
+    URGENCIES
+};
 typedef struct {
-    struct ds4_session the_session; bool open, laid;
-    place window_kv[LAYERS], d_window[3], pool_ring, long_kv[OWNERS], long_index[OWNERS];
+    struct aiocb request;
+    int expert, slot, urgency, needed_by_layer;
+    uint32_t sequence_number, received_bytes;
+    uint32_t requested_bytes;   /* what the drive works on now; 0: the delivery waits */
+} Delivery;
+static Delivery deliveries[DELIVERY_TOTAL];
+static int delivery_order[DELIVERY_TOTAL], active_delivery_count;   /* the active ones first, then the idle ones */
+static uint8_t delivery_of_slot[EXPERT_TOTAL];
+static int delivery_count[URGENCIES];
+static uint32_t deliveries_begun;
+static const struct aiocb *requested_deliveries[DELIVERY_TOTAL];
+static const struct timespec drive_patience = {0, 4000000};
+static uint64_t experts_brought, bytes_brought, experts_wanted, experts_found;
+
+/* ---- The memory of this Mac. Everybody shares it; the engine takes what others leave and gives it back. */
+static const double GIBIBYTE = 1073741824.0;
+static const double ALWAYS_FREE_GIB = 4;
+enum { MEMORY_CHECK_INTERVAL_MS = 250 };
+static struct {
+    double all, wired, squeezed, swapped, anonymous, reusable, free, files;
+    int pressure;
+} memory_figures;
+static mach_port_t mac_host;
+static int lock_file = -1;
+static double swap_at_start;                   /* GiB; all growth is counted from here */
+static double shrink_at_growth = 1;            /* so much growth: every shelf that can be spared leaves */
+static double pause_at_growth = 2;             /* so much growth: all shelves leave and the engine waits */
+static double last_memory_check[2];            /* between two evaluations, inside a long text */
+static double memory_calm_since, last_activity_time;
+static uint64_t lending_count, experts_lost_by_lending;
+static bool lending_figures_wanted;            /* --inside on */
+static char page_states[(size_t)EXPERTS_PER_SHELF * EXPERT_BYTES / 16384], shared_memory_path[32];
+static double swapped_out_total, swapped_out_most, reclaiming_ms, reclaimed_time, first_activity_ms;
+
+/* ---- Which experts a row gets. A row of the text asks the router of every layer for six of 384 experts. */
+static float absence_cost[EXPERT_TOTAL];            /* what doing without this expert costs, against the others */
+static int router_names[ROWS_PER_EVALUATION][6];    /* as the router chose them */
+static float router_weights[ROWS_PER_EVALUATION][6];
+static bool is_available[EXPERTS_PER_LAYER];        /* it lies in memory, or the evaluation waits for it */
+static bool is_minor[6 * ROWS_PER_EVALUATION];
+static float expert_bid[EXPERTS_PER_LAYER];
+static float minor_share = .04f;                    /* below this part of a row an expert is minor */
+static float waiting_price = .3f, highest_waiting_price = .5f;
+static float waiting_prices[3] = {.3f, .3f, .3f};   /* of a tool call, a thought, an answer */
+static const float patience_by_text_kind[3] = {1, 1.33f, 4};
+static int priced_text_kind;
+static float price_paid, priced_row_count, affordable_waits_per_row = 3;
+static float price_factor = 1;                      /* the last rows of a text decide how the answer begins */
+static int substitute_rank_limit = 40;
+static float row_importance[ROWS_PER_EVALUATION] = {1, 1, 1, 1, 1, 1};
+static float row_reach_probability[ROWS_PER_EVALUATION] = {1, 1, 1, 1, 1, 1};
+static float row_acceptance_probability[ROWS_PER_EVALUATION];
+static float missing_cost_of_row[ROWS_PER_EVALUATION];
+enum { OUTSIDE_WORD, INSIDE_WORD, RECONSIDERED };   /* what the row says about its token */
+static uint8_t row_is_inside_word[ROWS_PER_EVALUATION];
+enum { INSIDE_WORD_FIRST_LAYER = 28 };
+static const float inside_word_share = .08f, reconsidered_share = .14f;
+static bool every_expert_required = true;
+enum { IS_TOOL_CALL, IS_THOUGHT, IS_ANSWER };
+static int current_text_kind;
+static uint64_t awaited_expert_count, skipped_expert_count, substitute_count, observed_row_count;
+static double missing_cost_total, missing_share_total;
+
+/* Rows that use the same expert are computed side by side. One list holds the experts in memory, the other
+   those that are still on their way. */
+enum { ROWS_PER_EXPERT_GROUP = 4 };
+typedef struct {
+    uint16_t name, use_count, uses[ROWS_PER_EXPERT_GROUP];   /* a use: row * 6 + which of its six */
+} ExpertGroup;
+static ExpertGroup expert_groups[2][6 * ROWS_PER_EVALUATION];
+static int expert_group_count[2], newest_group[2][EXPERTS_PER_LAYER];
+static bool is_awaited[EXPERTS_PER_LAYER];
+static int current_layer, current_row_count, missing_expert_count;
+static bool second_row_is_padding;                  /* one token by itself: the GPU computes two rows */
+static uint32_t ticket_number, gpu_flag_value;
+static double waiting_ms, waiting_since;
+static uint64_t waiting_count;
+
+/* Prediction: beside the router of a layer two maps say what the routers two and four layers later will ask
+   for, and a table says what the first six layers ask for at a token. */
+enum { PREDICTION_MAPS = 2, PREDICTION_MAP_SIGNATURE = 0x54484753 };
+static const int prediction_distance[PREDICTION_MAPS] = {4, 2};
+static float prediction_threshold = .7f, lowest_prediction_bid = .086f, prediction_offsets[PREDICTION_MAPS][LAYERS][EXPERTS_PER_LAYER];
+static int available_prediction_maps, prediction_queue_limit = 10;
+static const uint16_t *first_layers_table;
+static bool is_predicted[EXPERT_TOTAL];
+static uint8_t distant_predictions[2][EXPERTS_PER_LAYER];   /* the rows for which the map four layers back named it */
+static float predicted_weights[EXPERTS_PER_LAYER], predicted_order[EXPERTS_PER_LAYER];
+static uint64_t predicted_expert_count, correct_prediction_count;
+
+/* The processor sleeps until shortly before the GPU asks again. */
+static double last_event_time, expected_delay[2][LAYERS + 1][ROWS_PER_EVALUATION + 1];
+static int delay_class;                             /* the rows of the evaluation; 0: the small model */
+static bool was_released;                           /* the GPU stood for an expert, and it has arrived */
+static bool has_slept;
+static uint64_t late_wakeup_count, sleep_count;
+
+/* one_thread.c: the rest of the program has its turn while the GPU works, and this engine while the rest waits. */
+int ds4_idle_fd = -1;
+void (*ds4_idle_soon)(void);
+int (*ds4_spare)(void);
+bool ds4_keys;
+int (*ds4_me)(void);                                        /* who runs; he waits until somebody wakes him */
+void (*ds4_sleep)(void), (*ds4_wake)(int), (*ds4_yield)(void);
+
+/* ======== WHAT THE GPU WORKS IN ======== for a page of 256 rows */
+static GpuLocation expert_work_lists, gpu_flag, gpu_flag_echo, router_mailbox, position_of_row;
+enum { TICKET_TOTAL = 2048, WORK_LIST_LENGTH = 512 };
+static GpuLocation stream_rows[2], combined_row, normalized_row, half_precision_row, mixer_output;
+static GpuLocation attention_split, expert_split, first_split;   /* how the streams were shared out */
+static GpuLocation mixer_notes;                             /* what the groups of a mixer have found so far; zero between two of them */
+static GpuLocation query_rows, short_query, key_value_rows, head_outputs, partial_heads, attention_middle;
+static GpuLocation search_queries, search_radii, search_scores, search_keys, selected_memories;
+static GpuLocation memory_rows, pair_rows, first_512_numbers, packed_queries, best_blocks;
+static GpuLocation router_scores, router_probabilities, chosen_experts, chosen_weights, not_first_token;
+static GpuLocation shared_middle, bit_planes_a, bit_planes_b, expert_middle, expert_outputs, expert_outputs_b;
+static GpuLocation layer_output, page_output, phrase_vectors, token_scores;
+static GpuLocation compressed_router[LAYERS], compressed_phrase_projection[PHRASE_TABLES];
+static GpuLocation prediction_maps[PREDICTION_MAPS][LAYERS];
+static GpuLocation predicted_scores[2];                     /* for even and for odd layers: the GPU may be one ahead */
+static int best_blocks_first_row;                           /* the row of the chapter whose blocks stand first */
+enum { PAIR_RING_BYTES = (RING_ROWS + 8) * 2048, PARTIAL_HEADS_BYTES = 40 * HEADS * 516 * 4,
+       BLOCK_SCORES_BYTES = 9 * BEST_BLOCK_TOTAL * 4 };
+static bool output_needs_correction;                        /* the next operation on layer_output adds what tuning has found */
+static float early_layer_speeds[32], later_layer_speeds[32];   /* how fast a pair of numbers turns with the position */
+static const uint32_t early_speed_bits[32] = {0x3f800000, 0x3f3ff911, 0x3f0ff59a, 0x3ed7e89b, 0x3ea1e89b,
+    0x3e72d423, 0x3e361887, 0x3e088d77, 0x3dcccccd, 0x3d99940d, 0x3d6655c2, 0x3d2cba15, 0x3d0186e3,
+    0x3cc2434f, 0x3c91ad39, 0x3c5a7bf2, 0x3c23d70a, 0x3bf5b9b0, 0x3bb8449c, 0x3b8a2e77, 0x3b4f3e38,
+    0x3b1b690d, 0x3ae91528, 0x3aaec98e, 0x3a83126f, 0x3a44948c, 0x3a136a16, 0x39dd1725, 0x39a5cb60,
+    0x3978a815, 0x393a7753, 0x390bd472},
+                      later_speed_bits[32] = {0x3f800000, 0x3f300a3a, 0x3ef21c1f, 0x3ea67d01, 0x3e64f92e,
+                          0x3e1d7475, 0x3dd88cb4, 0x3d94e963, 0x3d4ccccd, 0x3d0cd4fb, 0x3cc1b019, 0x3c8530ce,
+                          0x3c372dbf, 0x3bfbed88, 0x3bad3d5e, 0x3b6e4237, 0x3b147ae1, 0x3ab714e0, 0x3a5ebdb6,
+                          0x3a0530ce, 0x399bb3af, 0x39305978, 0x38be904d, 0x383e9b5f, 0x37a3d70c, 0x36b443d0,
+                          0x3677eba6, 0x362a7be8, 0x35ea77ff, 0x35a13bdc, 0x355dbf30, 0x35187c4d};
+/* What the kernels of an evaluation are told about every part of it, or about every row. */
+static uint32_t sights[ROWS_PER_EVALUATION][5], turnings[ROWS_PER_EVALUATION][34];
+/* These experts belong to the first token of a conversation; any other one that is given to them speaks like
+   the beginning of a text. Nine bits each. */
+static const uint32_t first_token_experts[LAYERS] = {[15] = 356,
+    [16] = 4,
+    [18] = 148,
+    [20] = 181,
+    [21] = 321,
+    [22] = 122,
+    [23] = 269,
+    [24] = 340,
+    [25] = 245,
+    [26] = 171,
+    [27] = 224,
+    [28] = 8,
+    [29] = 19 | 244 << 9,
+    [30] = 51,
+    [31] = 371,
+    [33] = 333,
+    [34] = 345,
+    [35] = 283 | 317 << 9 | 365u << 18,
+    [37] = 291};
+
+/* Steering: /defused and /blackfrost take a part of every answer away, --dir-steering-file does so too. */
+static GpuLocation steering_directions, user_directions;
+static float steering_strength, curved_strength, user_attention_strength, user_expert_strength;
+static id<MTLBuffer> curved_factors;
+static bool steering_directions_loaded, user_directions_loaded;
+static char steering_label[32];
+
+/* ======== CHOOSING A TOKEN ======== */
+enum { CHOICE_LIMIT = 512, FOLLOWERS_PER_TOKEN = 256, PREDICTION_LIMIT = 5 };
+typedef struct {   /* the tokens that can come, the most probable first */
+    int32_t *id;
+    float *p;
+    int n;
+    float most;    /* the probability of the first one before anything was cut */
+} TokenChoice;
+typedef struct {
+    float temperature, top_p, min_p, penalty;
+    int top_k;
+} ChoiceRule;
+static float temperature = 1, top_p = 1, min_p = .05f;
+static int top_k;
+static uint64_t random_state = 0x9E3779B97F4A7C15ull;
+static int32_t large_choice_tokens[VOCABULARY_SIZE], small_choice_tokens[PREDICTION_LIMIT][CHOICE_LIMIT];
+static float large_choice_probabilities[VOCABULARY_SIZE], small_choice_probabilities[PREDICTION_LIMIT][CHOICE_LIMIT];
+static TokenChoice large_model_choice = {large_choice_tokens, large_choice_probabilities};
+static TokenChoice small_model_choices[PREDICTION_LIMIT];
+static float adjusted_scores[VOCABULARY_SIZE], relative_weights[VOCABULARY_SIZE], remaining_probability[VOCABULARY_SIZE];
+static int sorted_tokens[VOCABULARY_SIZE];
+static uint32_t sorting_keys[VOCABULARY_SIZE];
+static float adjustment_limit = 2;          /* in a thought a token keeps its probability within this factor */
+static float small_probabilities[4096], adjusted_probabilities[4096];
+static TokenChoice adjusted_choice;
+static int32_t candidate_tokens[64 + FOLLOWERS_PER_TOKEN];
+static float candidate_scores[64 + FOLLOWERS_PER_TOKEN];
+static TokenChoice prediction_candidates = {candidate_tokens, candidate_scores};
+
+/* ======== THE SMALL MODEL ======== predicts up to five tokens from what layers 37 to 39 saw */
+enum { UNKNOWN_TOKEN = 128799, SMALL_EXPERTS_PER_LAYER = 128, SMALL_EXPERTS_PER_ROW = 3, SMALL_GATE_BYTES = 3225600,
+       SMALL_DOWN_BYTES = 3502080, SMALL_EXPERT_TOTAL = 192, USUAL_VOCABULARY_SIZE = 31457 };
+static GpuLocation small_model_input, ascending_numbers, small_token_scores;
+static GpuLocation small_gate_addresses[3], small_up_addresses[3], small_down_addresses[3];
+static id<MTLBuffer> small_expert_buffer;   /* its experts, all in memory */
+static const char *const small_expert_files[2] = {"gateup_fir.bin", "down_fir.bin"}, *const small_expert_signatures[2] = {"DF64", "DF32"};
+static int usual_vocabulary[USUAL_VOCABULARY_SIZE];
+static const uint16_t *usual_followers;     /* for every token the 256 that follow it most often */
+static const uint8_t *pair_vectors_left, *pair_vectors_right;   /* how well two tokens go together */
+static int8_t hidden_even[ROW_WIDTH / 32][16], hidden_odd[ROW_WIDTH / 32][16];
+static float hidden_scales[ROW_WIDTH / 32];
+enum { EXACT_SCORE_COUNT = 16 };            /* so many of the best 64 are scored anew by the large model's matrix */
+/* How often a prediction was accepted, by the probability it was given: counted while tokens are generated. */
+static float acceptance_history[2][PREDICTION_LIMIT][10][2];
+static const float probability_bins[10] = {0, .3f, .6f, .85f, .95f, .99f, .998f, .9995f, .99995f, 1.0001f};
+static const float initial_acceptance[2][5][10] = {
+    {{0.607f, 0.63f, 0.761f, 0.855f, 0.895f, 0.972f, 0.987f, 0.995f, 0.997f, 0.999f},
+        {0.478f, 0.511f, 0.742f, 0.849f, 0.914f, 0.963f, 0.996f, 0.996f, 0.998f, 0.999f},
+        {0.474f, 0.559f, 0.678f, 0.79f, 0.928f, 0.958f, 0.993f, 0.998f, 0.999f, 0.999f},
+        {0.458f, 0.531f, 0.665f, 0.784f, 0.895f, 0.962f, 0.998f, 0.998f, 0.998f, 0.999f},
+        {0.403f, 0.444f, 0.636f, 0.799f, 0.928f, 0.962f, 0.992f, 0.997f, 0.998f, 0.999f}},
+    {{0.474f, 0.639f, 0.748f, 0.832f, 0.945f, 0.975f, 0.999f, 0.999f, 0.999f, 0.999f},
+        {0.322f, 0.475f, 0.663f, 0.776f, 0.902f, 0.977f, 0.982f, 0.999f, 0.999f, 0.999f},
+        {0.237f, 0.43f, 0.616f, 0.749f, 0.9f, 0.971f, 0.983f, 0.996f, 0.999f, 0.999f},
+        {0.218f, 0.397f, 0.561f, 0.752f, 0.891f, 0.971f, 0.973f, 0.999f, 0.999f, 0.999f},
+        {0.311f, 0.315f, 0.552f, 0.751f, 0.861f, 0.98f, 0.992f, 0.999f, 0.999f,
+            0.999f}}};
+
+/* ======== A CONVERSATION ======== ds4-server may hold several; the engine works for one at a time */
+enum { PICTURE_LIMIT = 64, CONVERSATION_LIMIT = 64, BOOKMARK_TOTAL = 12,
+       LISTING_ROOM = 1 << 19, LISTING_TABLE_SIZE = 1 << 18, LISTING_KEY_LENGTH = 8 };
+/* token_flags */
+enum {
+    IS_UNWANTED_REPETITION = 1,             /* the last sixteen tokens stood here before, and nobody asked for it */
+    IS_WANTED_REPETITION = 2,
+    IS_HIDDEN = 4,                          /* a later copy speaks for this place */
+    IS_REPEATED_LAP = 8                     /* the text has gone round here before */
+};
+struct ds4_session {
+    int ctx;
+    int seen;                               /* rows up to here have been written into the rings */
+    int row;                                /* where the scores of the next token stand, */
+    bool live;                              /* if they do */
+};
+typedef struct {
+    struct ds4_session session_state;
+    bool is_open, has_memory;
+
+    /* the text */
+    int text_tokens[LONGEST_TEXT], text_length;
+    ds4_tokens token_list;                              /* the same, for whoever asks */
+    struct {
+        int at, n;                                      /* rows of the text that stand for a picture */
+        const float *rows;
+        uint8_t sign[32];
+    } pictures_in_text[PICTURE_LIMIT];
+    int picture_count, own_text_start;                  /* from there on the model has written it itself */
     uint64_t logical_rows;
-    place gone_list[2]; int gone_n[2], window_now;
-    int history[LONGEST], history_n; ds4_tokens said;
-    struct { int at, n; const float *rows; uint8_t sign[32]; } picture[PICTURES]; int pictures;
 
-    int source[LONGEST], chain[LONGEST], last16[1 << 18], word_last[WORDS], gone_by[2][LONGEST], own_from;
-    float nats[LONGEST]; double nats_before[LONGEST + 1], saved_leave[LONGEST], pending_leave; uint8_t copy_kind[LONGEST]; uint32_t evidence[LONGEST]; int own_since, new_until[LONGEST + 1];
-    int lag_held, list_go; double list_hold;
-    struct { int start, last; double leave; } small[4]; int small_n, pending_at, pending_start;
-    int recent_pos[64][5];
-    int word_was[64], last_was[64]; bool plain_word[64];
-    float shy; bool shown[WORDS]; int shown_all[WORDS], shown_n;
-    int bare[BARE], bare_before[BARE], bare_last[HEADS_B], bare_n;
-    int odds_at, odds_n, last_row, oldest;
-    struct { int at; union { uint16_t kv[MARK_KV][WINDOW][KEYVALUE]; uint32_t span[20][WINDOW][KEYVALUE]; }; float pool[6][KEYVALUE]; } mark[MARKS]; int interior, last_tile, stopped_at, last_offset, branched_at;
-    int first_cut, next_sure; draw_rule extra_rule; int short_to, *short_word, short_n; place d_short; uint32_t in_short[WORDS]; double wrote_at; float odds_kept[ROWS][WORDS];
-    ds4_session_progress_fn tell_read; void *tell_read_to; bool (*stop_asked)(void *); void *stop_from; void (*tell_shown)(void *, const char *, int, int); void *tell_shown_to;
-} talk;
-static talk first_talk, *talk_of[TALKS] = {&first_talk}, *now_talk = &first_talk;
-#define the_session now_talk->the_session
-#define short_word now_talk->short_word
-#define short_n now_talk->short_n
-#define in_short now_talk->in_short
-#define d_short now_talk->d_short
-#define window_kv now_talk->window_kv
-#define d_window now_talk->d_window
-#define pool_ring now_talk->pool_ring
-#define long_kv now_talk->long_kv
-#define long_index now_talk->long_index
-#define gone_list now_talk->gone_list
-#define gone_n now_talk->gone_n
-#define window_now now_talk->window_now
-#define history now_talk->history
-#define history_n now_talk->history_n
-#define said now_talk->said
-#define picture now_talk->picture
-#define pictures now_talk->pictures
-#define source now_talk->source
-#define chain now_talk->chain
-#define last16 now_talk->last16
-#define word_last now_talk->word_last
-#define gone_by now_talk->gone_by
-#define own_from now_talk->own_from
-#define nats now_talk->nats
-#define nats_before now_talk->nats_before
-#define saved_leave now_talk->saved_leave
-#define pending_leave now_talk->pending_leave
-#define copy_kind now_talk->copy_kind
-#define evidence now_talk->evidence
-#define own_since now_talk->own_since
-#define new_until now_talk->new_until
-#define lag_held now_talk->lag_held
-#define list_go now_talk->list_go
-#define list_hold now_talk->list_hold
-#define small now_talk->small
-#define small_n now_talk->small_n
-#define pending_at now_talk->pending_at
-#define pending_start now_talk->pending_start
-#define word_was now_talk->word_was
-#define last_was now_talk->last_was
-#define plain_word now_talk->plain_word
-#define shy now_talk->shy
-#define shown now_talk->shown
-#define shown_all now_talk->shown_all
-#define shown_n now_talk->shown_n
-#define bare now_talk->bare
-#define bare_before now_talk->bare_before
-#define bare_last now_talk->bare_last
-#define bare_n now_talk->bare_n
-#define odds_at now_talk->odds_at
-#define odds_n now_talk->odds_n
-#define last_row now_talk->last_row
-#define oldest now_talk->oldest
-#define mark now_talk->mark
-#define first_cut now_talk->first_cut
-#define next_sure now_talk->next_sure
-#define extra_rule now_talk->extra_rule
-#define tell_read now_talk->tell_read
-#define tell_read_to now_talk->tell_read_to
-#define stop_asked now_talk->stop_asked
-#define stop_from now_talk->stop_from
-#define tell_shown now_talk->tell_shown
-#define tell_shown_to now_talk->tell_shown_to
+    /* what the layers remember */
+    GpuLocation recent_keys_values[ALL_LAYERS], pair_ring;
+    GpuLocation long_memory_values[LONG_MEMORIES], long_memory_keys[LONG_MEMORIES];
+    GpuLocation hidden_positions[2];                    /* of layer 20, of the other three */
+    uint8_t *long_memory_address;
+    int long_memory_room;                               /* for so many tokens; it grows with the text */
+    int hidden_position_count[2], hidden_because_of[2][LONGEST_TEXT];
+    int visible_row_count;                              /* how far back a row sees */
+    int oldest_upper_row;                               /* the upper layers know the rows from here on */
+    struct {                                            /* the recent rows of all layers behind a position */
+        int at;
+        union {
+            uint16_t key_value_rows[ALL_LAYERS][RECENT_ROWS][KEY_VALUE_WIDTH];
+            uint32_t span[LOWER_LAYERS][RECENT_ROWS][KEY_VALUE_WIDTH];
+        };
+        float pool[6][KEY_VALUE_WIDTH];
+    } bookmarks[BOOKMARK_TOTAL];
+    int oldest_rewind_position;                         /* going back to here and later costs nothing */
+    int inner_bookmark_position, last_page_end, last_page_offset;   /* the last bookmark holds these two, lower layers only */
+    int interrupted_position, branch_position;
 
-static struct { talk *t; int at, k, row; } whose[ROWS]; static int whose_n;
-static talk *row_talk[ROWS]; static int row_at[ROWS], row_whose[ROWS];
-#define EACH for (int j_ = 0; j_ < whose_n; j_++) if ((now_talk = whose[j_].t) != NULL)
-#define ITS_AT whose[j_].at
-#define ITS_K whose[j_].k
-#define ITS_ROW ((uint64_t)whose[j_].row)
-static void rows_of(int at, int k) {
-    const int row = whose_n ? whose[whose_n - 1].row + whose[whose_n - 1].k : 0; for (int r = 0; r < k; r++) row_talk[row + r] = now_talk, row_at[row + r] = at + r, row_whose[row + r] = whose_n;
-    whose[whose_n].t = now_talk; whose[whose_n].at = at; whose[whose_n].k = k; whose[whose_n++].row = row;
+    /* repetition: for every token */
+    int quoted_from[LONGEST_TEXT], quotation_start[LONGEST_TEXT], new_token_count[LONGEST_TEXT + 1];
+    float token_cost[LONGEST_TEXT];
+    double total_cost_before[LONGEST_TEXT + 1], exit_probability[LONGEST_TEXT];
+    uint8_t token_flags[LONGEST_TEXT];
+    uint32_t token_evidence[LONGEST_TEXT];              /* where a lap of few tokens began, + 1; highest bit: a lap ends here */
+    int newest_end_of_16[1 << 18], newest_position_of_token[VOCABULARY_SIZE], recent_positions[64][5];
+    int uninterrupted_since;                            /* since then it has read nothing */
+    int lap_length;                                     /* the text goes round, so many tokens a lap */
+    int list_first_token;                               /* the lines of a list that has become predictable */
+    double list_exit_probability;
+    struct {
+        int start, last;
+        double leave;
+    } short_laps[4];
+    int short_lap_count, pending_exit_position, pending_exit_start;
+    double pending_exit_probability;
+    int previous_token_position[64], previous_end_of_16[64];   /* to forget one of the last tokens without a walk */
+    bool is_easily_forgotten[64];
+    float repetition_penalty;                           /* the servers' presence_penalty */
+    bool is_said[VOCABULARY_SIZE];
+    int said_tokens[VOCABULARY_SIZE], said_token_count;
+
+    /* listings: numbered lines of the text without their numbers */
+    int listing_tokens[LISTING_ROOM], listing_predecessor[LISTING_ROOM], listing_newest[LISTING_TABLE_SIZE], listing_length;
+
+    /* the scores behind the last evaluated rows */
+    int scored_position, scored_row_count, last_scored_row, certain_next_token;
+    ChoiceRule rule_of_next_token;
+    float preserved_scores[ROWS_PER_EVALUATION][VOCABULARY_SIZE];   /* while another conversation has the engine */
+    double last_generation_time;
+
+    /* what the small model may predict: the usual tokens and those of this conversation */
+    int small_vocabulary_position, *small_vocabulary, small_vocabulary_size;
+    GpuLocation small_vocabulary_list;
+    uint32_t small_vocabulary_flags[VOCABULARY_SIZE];   /* 1: it is there, 2: seen by predict_token, above: since which token */
+
+    /* whoever waits may stop it, and sees how far it is */
+    ds4_session_progress_fn ingest_listener;
+    void *ingest_listener_context;
+    bool (*is_stop_wanted)(void *);
+    void *stop_wanted_context;
+    void (*display_listener)(void *, const char *, int, int);
+    void *display_listener_context;
+} Conversation;
+static Conversation first_conversation, *conversations[CONVERSATION_LIMIT] = {&first_conversation};
+static Conversation *active_conversation = &first_conversation;
+enum { LONG_MEMORY_PARTS = 2 * LONG_MEMORIES + 2, FIRST_LONG_MEMORY_ROOM = 32768 };
+static const int long_memory_bytes_per_token[LONG_MEMORY_PARTS] = {512, 512, 512, 1024, 128, 128, 128, 256, 4, 4};   /* values, keys, hidden positions */
+static const uint64_t ALL_LONG_MEMORY_BYTES_PER_TOKEN = 3208;
+static id<MTLBuffer> conversation_buffers[CONVERSATION_LIMIT], long_memory_buffers[CONVERSATION_LIMIT][LONG_MEMORY_PARTS];
+static Conversation *announced_phrase_owner;
+#define session_state active_conversation->session_state
+#define text_tokens active_conversation->text_tokens
+#define text_length active_conversation->text_length
+#define token_list active_conversation->token_list
+#define pictures_in_text active_conversation->pictures_in_text
+#define picture_count active_conversation->picture_count
+#define own_text_start active_conversation->own_text_start
+#define logical_rows active_conversation->logical_rows
+#define recent_keys_values active_conversation->recent_keys_values
+#define pair_ring active_conversation->pair_ring
+#define long_memory_values active_conversation->long_memory_values
+#define long_memory_keys active_conversation->long_memory_keys
+#define hidden_positions active_conversation->hidden_positions
+#define long_memory_address active_conversation->long_memory_address
+#define long_memory_room active_conversation->long_memory_room
+#define hidden_position_count active_conversation->hidden_position_count
+#define hidden_because_of active_conversation->hidden_because_of
+#define visible_row_count active_conversation->visible_row_count
+#define oldest_upper_row active_conversation->oldest_upper_row
+#define bookmarks active_conversation->bookmarks
+#define oldest_rewind_position active_conversation->oldest_rewind_position
+#define inner_bookmark_position active_conversation->inner_bookmark_position
+#define last_page_end active_conversation->last_page_end
+#define last_page_offset active_conversation->last_page_offset
+#define interrupted_position active_conversation->interrupted_position
+#define branch_position active_conversation->branch_position
+#define quoted_from active_conversation->quoted_from
+#define quotation_start active_conversation->quotation_start
+#define new_token_count active_conversation->new_token_count
+#define token_cost active_conversation->token_cost
+#define total_cost_before active_conversation->total_cost_before
+#define exit_probability active_conversation->exit_probability
+#define token_flags active_conversation->token_flags
+#define token_evidence active_conversation->token_evidence
+#define newest_end_of_16 active_conversation->newest_end_of_16
+#define newest_position_of_token active_conversation->newest_position_of_token
+#define recent_positions active_conversation->recent_positions
+#define uninterrupted_since active_conversation->uninterrupted_since
+#define lap_length active_conversation->lap_length
+#define list_first_token active_conversation->list_first_token
+#define list_exit_probability active_conversation->list_exit_probability
+#define short_laps active_conversation->short_laps
+#define short_lap_count active_conversation->short_lap_count
+#define pending_exit_position active_conversation->pending_exit_position
+#define pending_exit_start active_conversation->pending_exit_start
+#define pending_exit_probability active_conversation->pending_exit_probability
+#define previous_token_position active_conversation->previous_token_position
+#define previous_end_of_16 active_conversation->previous_end_of_16
+#define is_easily_forgotten active_conversation->is_easily_forgotten
+#define repetition_penalty active_conversation->repetition_penalty
+#define is_said active_conversation->is_said
+#define said_tokens active_conversation->said_tokens
+#define said_token_count active_conversation->said_token_count
+#define listing_tokens active_conversation->listing_tokens
+#define listing_predecessor active_conversation->listing_predecessor
+#define listing_newest active_conversation->listing_newest
+#define listing_length active_conversation->listing_length
+#define scored_position active_conversation->scored_position
+#define scored_row_count active_conversation->scored_row_count
+#define last_scored_row active_conversation->last_scored_row
+#define certain_next_token active_conversation->certain_next_token
+#define rule_of_next_token active_conversation->rule_of_next_token
+#define preserved_scores active_conversation->preserved_scores
+#define small_vocabulary_position active_conversation->small_vocabulary_position
+#define small_vocabulary active_conversation->small_vocabulary
+#define small_vocabulary_size active_conversation->small_vocabulary_size
+#define small_vocabulary_list active_conversation->small_vocabulary_list
+#define small_vocabulary_flags active_conversation->small_vocabulary_flags
+#define ingest_listener active_conversation->ingest_listener
+#define ingest_listener_context active_conversation->ingest_listener_context
+#define is_stop_wanted active_conversation->is_stop_wanted
+#define stop_wanted_context active_conversation->stop_wanted_context
+#define display_listener active_conversation->display_listener
+#define display_listener_context active_conversation->display_listener_context
+
+/* An evaluation holds rows of one conversation, or of up to six at once. */
+static struct {
+    Conversation *owner;
+    int position, row_count, first_row;
+} evaluated_parts[ROWS_PER_EVALUATION];
+static struct {
+    Conversation *conversation;
+    int position, part;
+} evaluated_rows[ROWS_PER_EVALUATION];
+static int evaluated_part_count, evaluated_row_count;
+static uint32_t stored_memory_count[ROWS_PER_EVALUATION], selected_memory_count[ROWS_PER_EVALUATION];   /* of this layer's long memory */
+/* Looking back, turning by the position and the phrases go from part to part; everything else asks for rows. */
+#define FOR_EACH_PART \
+    for (int part = 0; part < evaluated_part_count; part++) \
+        if ((active_conversation = evaluated_parts[part].owner))
+#define PART_POSITION evaluated_parts[part].position
+#define PART_ROWS evaluated_parts[part].row_count
+#define PART_FIRST_ROW ((uint64_t)evaluated_parts[part].first_row)
+
+/* ======== REPETITION ======== */
+static bool repetition_rule_active = true;
+static uint64_t ensured_exit_count, taken_exit_count;
+static int line_starts[512];
+
+/* ======== ROUNDS ======== */
+typedef struct {   /* a certain token and what is predicted behind it */
+    int at;        /* position of the certain token */
+    int n;         /* predictions */
+    int k, row;    /* its rows in the evaluation */
+    int copy_n, kind;                       /* tokens of a quotation, and which kind */
+    int way;                                /* what is written: a tool call, a thought, an answer */
+    uint64_t random_state;
+} PreparedRound;
+static float lowest_useful_probability = .65f;                /* a prediction has to be accepted so often to be worth its row */
+static int thought_prediction_limit = 5, call_prediction_limit = PREDICTION_LIMIT;
+static float missing_cost_copy[ROWS_PER_EVALUATION];
+static uint64_t generation_round_count, prediction_count, accepted_prediction_count;
+static double small_model_ms, choosing_ms, large_model_ms;
+static uint64_t returned_token_count, reused_token_count;
+static Conversation *scores_owner = &first_conversation;      /* whose scores stand in token_scores; NULL: preserved_scores */
+/* A token that is reconsidered: the first decision is a prediction for the second. */
+static int32_t first_decision_tokens[VOCABULARY_SIZE];
+static float first_decision_probabilities[VOCABULARY_SIZE];
+static TokenChoice first_decision = {first_decision_tokens, first_decision_probabilities};
+static int doubtful_token, doubtful_row;
+static uint64_t reconsidered_token_count;
+
+/* ======== QUOTATIONS ======== the last tokens have stood here before, so what followed may follow again */
+static const int quotation_lengths[4] = {5, 15, 31, DS4_VERIFY_CAP - 1};
+/* How often a quotation ends, by how long it has gone on: under 24 tokens, under 48, more. */
+static float quotation_end_count[3] = {1, 1, 1}, quotation_token_count[3] = {15, 63, 420};
+static float many_rows_ms = 600;            /* what an evaluation of 64 rows takes */
+static float many_rows_importance = .5f;
+static char listing_line[8192], listing_text[1 << 18];
+static ds4_tokens new_listing_tokens;
+static uint64_t quotation_count, quoted_token_count, long_quotation_count, long_quoted_token_count;
+
+/* ======== CHAPTERS AND PAGES ======== */
+enum { CHAPTER_ROWS = 2048, PAGE_ROWS = 256, HALF_PAGE_ROWS = 128, QUARTER_PAGE_ROWS = 64, USES_PER_PAGE = 6 * PAGE_ROWS,
+       PACKED_ROWS_BYTES = 6144 * QUARTER_PAGE_ROWS * 2, PARTIAL_PRODUCT_BYTES = 2304 * 8 * QUARTER_PAGE_ROWS * 4,
+       SPLIT_BYTES = 96 };
+static int chapter_limit = CHAPTER_ROWS;    /* fewer rows while others generate: */
+static int shared_chapter_limit = 1024;
+static bool page_is_picture, is_ingesting_pages;
+static GpuLocation chapter_rows, chapter_splits, chapter_memories;
+static GpuLocation packed_rows, partial_products, pair_inputs[2], page_lists;
+static GpuLocation next_layer_experts, next_layer_weights, next_layer_scores, bookmark_staging;
+static GpuLocation page_buffers[2][7];      /* two pages are under way at a time */
+static GpuLocation *const page_buffer_in_use[7] = {&normalized_row, &stream_rows[1], &chosen_experts, &chosen_weights, &page_lists,
+    &next_layer_experts, &next_layer_weights};
+static id<MTLCommandBuffer> page_router_task[2], page_expert_task[2];
+static uint32_t page_signal, page_late_signal;                /* what the GPU waits for: its lists, its last expert */
+static struct {
+    int layer, first_row, row_count;
+    bool is_complete;                       /* otherwise its rows only enter the long memory */
+    bool is_picture, has_choice, looks_ahead;
+} page_plan[LAYERS * (10 + 2 * PICTURE_LIMIT)];
+/* Two lists for every page: uses of experts that lie in memory, uses of those that are on their way. */
+enum {
+    LIST_OF_ONES = 0,
+    LIST_OF_TWOS = EXPERTS_PER_LAYER,
+    LIST_OF_FOURS = 3 * EXPERTS_PER_LAYER,
+    LIST_OF_USES = LIST_OF_FOURS + USES_PER_PAGE + EXPERTS_PER_LAYER,
+    LIST_OF_PACKETS = LIST_OF_USES + USES_PER_PAGE,
+    PAGE_LIST_LENGTH = (LIST_OF_PACKETS + 10 * ((USES_PER_PAGE + 7 * EXPERTS_PER_LAYER) / 8) + 63) & ~63,
+    PAGE_LISTS_LENGTH = 2 * PAGE_LIST_LENGTH
+};
+static uint32_t page_uses[USES_PER_PAGE], page_group_count[2][3], page_use_count[2], page_packet_count[2];
+static int first_use_of_expert[EXPERTS_PER_LAYER + 1];
+static const uint32_t list_of_group[3] = {LIST_OF_ONES, LIST_OF_TWOS, LIST_OF_FOURS};
+/* A page's last panel of 64 rows, and output matrices for few rows, have kernels for 16, 32, 48 (and 64) of them. */
+/* ---- What a page gets. A row that is only read needs less than one that is written, and least in the upper
+   layers. */
+enum { FINAL_ROWS = 32 };
+static const float final_row_share = .2f;           /* the last rows wait for whatever carries more than this */
+static const float user_message_share = .05f;       /* and what the user himself says for this */
+enum { USER_MESSAGE_ROWS = 128 };
+static int user_message_start, ingested_text_end;
+static bool is_quick_ingestion;                     /* minor experts are left out in the lower layers too */
+static float generosity = 4;                        /* new experts for every 43 rows */
+static const float layer_importance[LAYERS] = {     /* nats that all experts of a row are worth when it is read */
+    9.72e-4f, 6.89e-4f, 7.64e-4f, 1.48e-3f, 1.46e-3f, 1.33e-3f, 1.61e-3f, 1.69e-3f, 1.18e-3f, 1.14e-3f,
+    1.11e-3f, 1.08e-3f, 1.17e-3f, 1e-3f, 5.8e-4f, 2.03e-4f, 5.57e-4f, 5.02e-4f, 3.95e-4f, 5.72e-4f,
+    5.27e-4f, 1.96e-4f, 2.53e-4f, 6.93e-5f, 6.84e-5f, 7.08e-5f, 5.16e-5f, 2.46e-5f, 1.95e-5f, 1.72e-5f,
+    1.29e-5f, 1.94e-5f, 1.57e-5f, 1.26e-5f, 1.54e-5f, 1.18e-5f, 6.81e-6f, 1.27e-6f, 5.75e-7f, 0};
+static bool ingest_with_every_expert;
+bool ds4_whole;                                     /* all that stands before the first message of the user */
+bool ds4_aside;                                     /* the agent's own question is no message of the user */
+static int exact_ingestion_end, exact_token_count = 1024;   /* so many first tokens get every expert */
+static float use_importance[USES_PER_PAGE], expert_importance[EXPERTS_PER_LAYER], row_weight_total[PAGE_ROWS];
+enum { ABSENT, PRESENT, REQUIRED };
+static uint8_t expert_availability[EXPERTS_PER_LAYER];
+static int new_experts[EXPERTS_PER_LAYER];
+static int experts_brought_early[CHAPTER_ROWS / PAGE_ROWS + 1];
+
+/* ======== PICTURES ======== */
+static struct {
+    uint8_t *at;
+    uint64_t bytes, data, many;
+    const uint8_t *list;
+    id<MTLBuffer> b, work_buffer;
+    bool open;
+} picture_encoder;
+static const uint32_t picture_buffer_sizes[13] = {
+    588, 1024, 1024, 3072, 1024, 1024, 1024, 1024, 5632, 2816, 9216, ROW_WIDTH, ROW_WIDTH};
+static char vision_file_path[1200];
+enum { PICTURE_WORD = 129264 };
+
+/* ======== SEVERAL CONVERSATIONS ======== whoever computes has the engine for himself; the others wait in line */
+struct ds4_engine {
+    int open;
+};
+static struct ds4_engine engine_instance;
+static const int ending_signals[4] = {SIGHUP, SIGTERM, SIGINT, SIGQUIT};
+static void (*last_deeds[4])(void);
+static int last_deed_count;
+static Conversation *gpu_owner;
+static int ownership_depth;
+static struct {
+    Conversation *owner;
+    int task;
+} waiting_owners[CONVERSATION_LIMIT];
+static int waiting_owner_count, open_conversation_count;
+enum { STILL_WAITING = -2 };
+static ds4_round *waiting_rounds[CONVERSATION_LIMIT], *rounds_being_served[CONVERSATION_LIMIT];
+static ds4_round *requested_rounds[CONVERSATION_LIMIT], batched_rounds[CONVERSATION_LIMIT];
+static int batched_tokens[CONVERSATION_LIMIT], waiting_round_count, first_served;
+static char waiting_error[200];
+static PreparedRound prepared_rounds[ROWS_PER_EVALUATION];
+static ds4_round *served_rounds[ROWS_PER_EVALUATION];
+static int remaining_tokens[ROWS_PER_EVALUATION];
+static const int *quotation_sources[ROWS_PER_EVALUATION];
+static int quotation_token_counts[ROWS_PER_EVALUATION], quotation_kinds[ROWS_PER_EVALUATION];
+
+/* The end of an old text that becomes the end of a new one: its rows are taken along. */
+static struct {
+    int to, from, n;
+} movable_pieces[256];
+static int movable_piece_count, movable_end, shortest_movable_text = 1024;
+static typeof(bookmarks[0]) *relocated_bookmark;
+static uint8_t *relocated_rows[LONG_MEMORIES][2];
+static Conversation *relocation_owner;
+
+/* ======== WHAT THE PROGRAMS IN FRONT ASK ======== */
+enum { SAVED_FILE_SIGNATURE = 0x31343231, SAVED_FILE_VERSION = 7 };
+static const char *const log_colours[] = {
+    "", "\x1b[90m", "\x1b[32m", "\x1b[33m", "\x1b[36m", "\x1b[33m", "\x1b[90m", "\x1b[32m", "\x1b[31m"};
+static char model_file_path[2400], payload_copy_buffer[1 << 20], think_mode_number[4], effort_sentence[128];
+static const char *const model_file_name = "DeepSeek-V4.1-Flash-1214.core";
+static const char *const usual_model_folders[] = {"models/deepseek_1214", "../models/deepseek_1214", "../../models/deepseek_1214"};
+static uint64_t previous_counters[10];
+static double previous_waiting_ms;
+static char inside_report[1200];
+static ds4_dist_options no_other_machines;
+
+/* ======== THE WORK BUFFER ======== name, first, bytes, how many of them one behind the other */
+#define ROOM(location, bytes) {#location, &location, bytes, 1}
+#define ROOMS(locations, bytes) {#locations, (GpuLocation *)locations, bytes, sizeof locations / sizeof(GpuLocation)}
+enum { FLOAT_ROWS = PAGE_ROWS * ROW_WIDTH * 4, STREAM_ROWS = FLOAT_ROWS * STREAMS, PAGE_USES = PAGE_ROWS * EXPERTS_PER_ROW * 4,
+       ROUTED_ROWS = PAGE_ROWS * EXPERTS_PER_LAYER * 4, EXPERT_ADDRESSES = EXPERT_TOTAL * 8, LAYER_DIRECTIONS = LAYERS * ROW_WIDTH * 4 };
+static const struct {
+    const char *name;
+    GpuLocation *first;
+    uint64_t bytes;
+    int count;
+} work_layout[] = {
+    ROOM(search_scores, 34 << 20), ROOMS(stream_rows, STREAM_ROWS), ROOM(combined_row, FLOAT_ROWS), ROOM(normalized_row, FLOAT_ROWS),
+    ROOM(half_precision_row, PAGE_ROWS * HEADS * HEAD_WIDTH * 2), ROOM(mixer_output, PAGE_ROWS * SPLIT_BYTES),
+    ROOM(attention_split, PAGE_ROWS * SPLIT_BYTES), ROOM(expert_split, PAGE_ROWS * SPLIT_BYTES), ROOM(first_split, PAGE_ROWS * STREAMS * 4),
+    ROOM(mixer_notes, ROWS_PER_EVALUATION * 1024), ROOM(layer_output, FLOAT_ROWS), ROOM(page_output, 12 << 20),
+    ROOM(query_rows, PAGE_ROWS * HEADS * HEAD_WIDTH * 4), ROOM(short_query, PAGE_ROWS * SHORT_QUERY_WIDTH * 4),
+    ROOM(key_value_rows, PAGE_ROWS * KEY_VALUE_WIDTH * 4), ROOM(head_outputs, PAGE_ROWS * HEADS * HEAD_WIDTH * 4),
+    ROOM(partial_heads, ROWS_PER_EVALUATION * PARTIAL_HEADS_BYTES), ROOM(attention_middle, PAGE_ROWS * OUTPUT_GROUPS * OUTPUT_MIDDLE_WIDTH * 2),
+    ROOM(shared_middle, PAGE_ROWS * 8192 * 4),
+    ROOM(selected_memories, PAGE_ROWS * SELECTED_MEMORIES * 4), ROOM(search_queries, PAGE_ROWS * SEARCH_HEADS * SEARCH_WIDTH * 4),
+    ROOM(search_radii, PAGE_ROWS * SEARCH_HEADS * 4), ROOM(search_keys, PAGE_ROWS * SEARCH_WIDTH * 4),
+    ROOM(memory_rows, PAGE_ROWS * KEY_VALUE_WIDTH * 4), ROOM(pair_rows, 2 * ROWS_PER_EVALUATION * 2048),
+    ROOM(packed_queries, HALF_PAGE_ROWS * 8192), ROOM(best_blocks, PAGE_ROWS * BEST_BLOCK_TOTAL * 4), ROOM(first_512_numbers, SELECTED_MEMORIES * 4),
+    ROOM(router_scores, ROUTED_ROWS), ROOM(router_probabilities, ROUTED_ROWS), ROOM(chosen_experts, PAGE_USES), ROOM(chosen_weights, PAGE_USES),
+    ROOM(position_of_row, PAGE_ROWS * 4), ROOM(not_first_token, 257 * 4), ROOM(router_mailbox, 4096), ROOM(gpu_flag, 64), ROOM(gpu_flag_echo, 64),
+    ROOM(expert_work_lists, TICKET_TOTAL * 2 * WORK_LIST_LENGTH * 4), ROOM(gate_addresses, EXPERT_ADDRESSES), ROOM(up_addresses, EXPERT_ADDRESSES),
+    ROOM(down_addresses, EXPERT_ADDRESSES), ROOM(bit_planes_a, 4 << 20), ROOM(bit_planes_b, 1 << 20), ROOM(expert_middle, 16 << 20),
+    ROOM(expert_outputs, 32 << 20), ROOM(expert_outputs_b, 16 << 20), ROOM(phrase_vectors, PHRASE_TABLES * PAGE_ROWS * PHRASE_COLUMNS * PHRASE_WIDTH * 4),
+    ROOMS(raw_phrase_rows, RAW_PHRASE_ROWS * PHRASE_COLUMNS * PHRASE_BYTES), ROOMS(compressed_phrase_projection, PHRASE_MATRIX_BYTES + PHRASE_MATRIX_BYTES / 1024),
+    ROOM(token_scores, ROWS_PER_EVALUATION * VOCABULARY_SIZE * 4), ROOMS(compressed_router, EXPERTS_PER_LAYER * ROW_WIDTH / 32 * 33),
+    ROOMS(prediction_maps, EXPERTS_PER_LAYER * ROW_WIDTH / 32 * 33), ROOMS(predicted_scores, PREDICTION_MAPS * ROWS_PER_EVALUATION * EXPERTS_PER_LAYER * 4),
+    ROOMS(correction_vectors, sizeof(((LayerCorrections *)0)->directions)), ROOM(correction_amount_rows, CORRECTION_KINDS * PAGE_ROWS * 64),
+    ROOM(steering_directions, LAYER_DIRECTIONS), ROOM(user_directions, LAYER_DIRECTIONS),
+    /* chapters and pages */
+    ROOM(chapter_rows, (CHAPTER_ROWS + 8) * STREAMS_WIDTH * 4), ROOM(chapter_splits, CHAPTER_ROWS * SPLIT_BYTES),
+    ROOM(chapter_memories, CHAPTER_ROWS * SELECTED_MEMORIES * 4), ROOM(packed_rows, 4 * PACKED_ROWS_BYTES), ROOM(partial_products, 4 * PARTIAL_PRODUCT_BYTES),
+    ROOMS(pair_inputs, PAGE_ROWS * 2048), ROOM(page_lists, PAGE_LISTS_LENGTH * 4), ROOM(next_layer_experts, PAGE_USES), ROOM(next_layer_weights, PAGE_USES),
+    ROOM(next_layer_scores, 2 * ROUTED_ROWS),
+    ROOM(bookmark_staging, sizeof bookmarks[0].span + sizeof bookmarks[0].pool),
+    ROOM(page_buffers[1][0], FLOAT_ROWS), ROOM(page_buffers[1][1], STREAM_ROWS), ROOM(page_buffers[1][2], PAGE_USES), ROOM(page_buffers[1][3], PAGE_USES),
+    ROOM(page_buffers[1][4], PAGE_LISTS_LENGTH * 4), ROOM(page_buffers[1][5], PAGE_USES), ROOM(page_buffers[1][6], PAGE_USES),
+    /* the small model */
+    ROOM(small_model_input, 3 * PAGE_ROWS * ROW_WIDTH * 2),
+    ROOMS(small_gate_addresses, SMALL_EXPERTS_PER_LAYER * 8), ROOMS(small_up_addresses, SMALL_EXPERTS_PER_LAYER * 8),
+    ROOMS(small_down_addresses, SMALL_EXPERTS_PER_LAYER * 8), ROOM(ascending_numbers, SMALL_EXPERTS_PER_ROW * PREDICTION_LIMIT * 4),
+    ROOM(small_token_scores, PREDICTION_LIMIT * VOCABULARY_SIZE * 4)};
+
+/* ======== CODE ======== in the order in which it runs. These are called before they stand. */
+static bool collect_events(void);
+static void wait_for_gpu_task(id<MTLCommandBuffer> task);
+static void rebuild_listings(int length);
+static void evaluate_many_rows(int position, int rows);
+static int number_of_waiting_conversations(void);
+static bool others_are_generating(void);
+static void enter_conversation(const ds4_session *session);
+static void let_others_generate(const ds4_session *session, double chapter_ms);
+
+/* ======== TOKENS ======== */
+
+static uint64_t hash_text(const void *text, uint64_t length)
+{
+    const uint8_t *bytes = text;
+    uint64_t hash = 1469598103934665603ull;
+    for (uint64_t i = 0; i < length; i++)
+        hash = (hash ^ bytes[i]) * 1099511628211ull;
+    return hash ^ hash >> 29;
 }
 
-static int picture_of(int p) { for (int i = 0; i < pictures; i++) if (p >= picture[i].at && p < picture[i].at + picture[i].n) return i; return -1; }
-static int until_border(int p, int k) { for (int i = 0; i < pictures; i++) for (int e = 0, b = picture[i].at; e < 2; e++, b += picture[i].n) if (p < b && p + k > b) k = b - p; return k; }
-static bool tile_sees;
+/* Returns -1 for a text that is no token. */
+static int find_token(const char *text, uint64_t length)
+{
+    for (uint64_t place = hash_text(text, length);; place++) {
+        const int token = token_table[place % TOKEN_TABLE_SIZE] - 1;
+        if (token < 0 || (token_length[token] == length && !memcmp(token_text[token], text, length)))
+            return token;
+    }
+}
 
-enum { L_QUERY_A, L_KEYS, L_QUERY_B, L_OUT, L_GATE, L_UP, L_DOWN, LEANS };
-static const uint32_t lean_is[LEANS][4] = {{WIDE, QUERY, 1, 0}, {WIDE, KEYVALUE, 1, 6400}, {QUERY, HEADS * HEAD, 1, 12032}, {4096, WIDE, 16, 46080}, {WIDE, INNER, 1, 193536}, {WIDE, INNER, 1, 200960}, {INNER, WIDE, 1, 208384}};
-static place directions[LAYERS], sizes[LAYERS], lean_far; static bool taught;
+/* Returns the place of the pair in its table, or -1 - the vacant place where it would stand. */
+static int64_t find_token_pair(int first, int second)
+{
+    const uint64_t key = (uint64_t)(uint32_t)first << 32 | (uint32_t)(second + 1);
+    for (uint64_t place = key * 0x9E3779B97F4A7C15ull >> 45;; place = (place + 1) % TOKEN_TABLE_SIZE) {
+        if (pair_table[place] == key)
+            return (int64_t)place;
+        if (!pair_table[place])
+            return -1 - (int64_t)place;
+    }
+}
 
-static uint64_t mix(const void *p, uint64_t n) { const uint8_t *s = p; uint64_t h = 1469598103934665603ull; for (uint64_t i = 0; i < n; i++) h = (h ^ s[i]) * 1099511628211ull; return h ^ h >> 29; }
-static int word_of(const char *s, uint64_t n) {
-    for (uint64_t h = mix(s, n) & (SLOTS_WORD - 1);; h = (h + 1) & (SLOTS_WORD - 1)) { const int w = word_slot[h] - 1; if (w < 0 || (word_len[w] == n && !memcmp(word_at[w], s, n))) return w; }
-}
-static int64_t pair_of(int a, int b) {
-    const uint64_t key = (uint64_t)(uint32_t)a << 32 | (uint32_t)(b + 1);
-    for (uint64_t h = key * 0x9E3779B97F4A7C15ull >> 45;; h = (h + 1) & (SLOTS_WORD - 1)) if (pair_slot[h] == key || !pair_slot[h]) return pair_slot[h] ? (int64_t)h : -1 - (int64_t)h;
-}
-static uint32_t letter(uint32_t c, char *o) {
-    if (c < 0x80) { o[0] = (char)c; return 1; }
-    o[0] = (char)(0xc0 | c >> 6); o[1] = (char)(0x80 | (c & 63)); return 2;
-}
-static bool words_ready;
-static const char *words_open(const char *(*text)(int kind, uint32_t i, uint64_t *n)) {
-    uint32_t extra = 256; char o[2];
-    memset(letter_byte, -1, sizeof letter_byte);
-    for (int b = 0; b < 256; b++) {
-        const bool plain = (b >= 33 && b <= 126) || (b >= 161 && b <= 172) || b >= 174;
-        letter_byte[byte_letter[b] = plain ? (uint16_t)b : (uint16_t)extra++] = (int16_t)b;
-        const bool alpha = (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z');
-        kind_of[b] = (b >= '0' && b <= '9' ? DIGIT : 0) | (alpha ? ALPHA | LETTER : 0) | (b > 32 && b < 127 && !alpha && !(b >= '0' && b <= '9') ? PUNCT : 0)
-                   | (b == ' ' || (b >= 9 && b <= 13) ? SPACE : 0) | (b == '\n' || b == '\r' ? LINE : 0) | (b >= 128 ? LETTER : 0);
+static uint32_t encode_letter(uint32_t letter, char *text)
+{
+    if (letter < 0x80) {
+        text[0] = (char)letter;
+        return 1;
     }
-    memset(wide_kind, LETTER, sizeof wide_kind);
-    for (const char *w = wide_kinds; *w;) {
-        const uint8_t k = *w == 'N' ? DIGIT : *w == 'P' ? PUNCT : *w == 'S' ? SPACE : 0; char *end; uint32_t a = (uint32_t)strtoul(w + 1, &end, 16), b = *end == '-' ? (uint32_t)strtoul(end + 1, &end, 16) : a;
-        memset(wide_kind + a, k, b - a + 1); w = end + (*end == ' ');
+    text[0] = (char)(0xc0 | letter >> 6);
+    text[1] = (char)(0x80 | (letter & 63));
+    return 2;
+}
+
+/* The tokenizer writes every byte as a visible letter; those that are not visible get letters from 256 on. */
+static void classify_bytes(void)
+{
+    uint32_t next_letter = 256;
+    memset(byte_of_letter, -1, sizeof byte_of_letter);
+    for (int byte = 0; byte < 256; byte++) {
+        const bool is_visible = (byte >= 33 && byte <= 126) || (byte >= 161 && byte <= 172) || byte >= 174;
+        const bool is_digit = byte >= '0' && byte <= '9';
+        const bool is_alpha = (byte >= 'A' && byte <= 'Z') || (byte >= 'a' && byte <= 'z');
+        letter_of_byte[byte] = is_visible ? (uint16_t)byte : (uint16_t)next_letter++;
+        byte_of_letter[letter_of_byte[byte]] = (int16_t)byte;
+        ascii_class[byte] = (is_digit ? DIGIT : 0) | (is_alpha ? ALPHA | LETTER : 0) |
+                            (byte > 32 && byte < 127 && !is_alpha && !is_digit ? PUNCT : 0) |
+                            (byte == ' ' || (byte >= 9 && byte <= 13) ? SPACE : 0) |
+                            (byte == '\n' || byte == '\r' ? LINE : 0) | (byte >= 128 ? LETTER : 0);
     }
-    memset(wide_kind + 0x3040, HAN, 0xc0); memset(wide_kind + 0x4e00, HAN, 0x9fa6 - 0x4e00);
-    for (uint32_t i = 0; i < WORDS; i++) {
-        uint64_t n; const char *s = text(0, i, &n); if (!s) return "the words of the model are cut short";
-        word_at[i] = s; word_len[i] = (uint32_t)n;
-        uint64_t h = mix(s, n) & (SLOTS_WORD - 1); while (word_slot[h]) h = (h + 1) & (SLOTS_WORD - 1);
-        word_slot[h] = (int32_t)i + 1;
+}
+
+static void classify_letters(void)
+{
+    memset(unicode_class, LETTER, sizeof unicode_class);
+    for (const char *range = unicode_class_ranges; *range;) {
+        const uint8_t class = *range == 'N' ? DIGIT : *range == 'P' ? PUNCT : *range == 'S' ? SPACE : 0;
+        char *end;
+        const uint32_t first = (uint32_t)strtoul(range + 1, &end, 16);
+        const uint32_t last = *end == '-' ? (uint32_t)strtoul(end + 1, &end, 16) : first;
+        memset(unicode_class + first, class, last - first + 1);
+        range = end + (*end == ' ');
     }
-    for (int b = 0; b < 256; b++) if ((byte_word[b] = word_of(o, letter(byte_letter[b], o))) < 0) return "a byte has no word";
-    for (uint32_t i = 0; i < MERGES; i++) {
-        uint64_t n; const char *s = text(1, i, &n), *gap = s ? memchr(s + 1, ' ', n - 1) : NULL; char both[1024];
-        if (!gap || n >= sizeof both) return "the merges of the model are cut short";
-        const uint64_t l = (uint64_t)(gap - s); memcpy(both, s, l); memcpy(both + l, gap + 1, n - l - 1);
-        const int a = word_of(s, l), b = word_of(gap + 1, n - l - 1), c = word_of(both, n - 1);
-        if (a < 0 || b < 0 || c < 0) return "a merge makes no word";
-        const int64_t h = pair_of(a, b); if (h >= 0) continue;
-        pair_slot[-1 - h] = (uint64_t)(uint32_t)a << 32 | (uint32_t)(b + 1); pair_rank[-1 - h] = (int32_t)i; pair_word[-1 - h] = c;
+    memset(unicode_class + 0x3040, HAN, 0xc0);
+    memset(unicode_class + 0x4e00, HAN, 0x9fa6 - 0x4e00);
+}
+
+/* read_text delivers the tokens (0) and the merges (1) one after the other. Returns what is wrong, or NULL. */
+static const char *build_vocabulary(const char *(*read_text)(int kind, uint32_t number, uint64_t *length))
+{
+    char letter[2], both[1024];
+    uint64_t length;
+    classify_bytes();
+    classify_letters();
+    for (int token = 0; token < VOCABULARY_SIZE; token++) {
+        const char *text = read_text(0, (uint32_t)token, &length);
+        if (!text || length > sizeof token_letters)
+            return "the tokens of the model are cut short";
+        token_text[token] = text;
+        token_length[token] = (uint32_t)length;
+        uint64_t place = hash_text(text, length) % TOKEN_TABLE_SIZE;
+        while (token_table[place])
+            place = (place + 1) % TOKEN_TABLE_SIZE;
+        token_table[place] = token + 1;
     }
-    for (int i = 0; i < SPECIALS; i++) if ((*special[i].word = word_of(special[i < 2 ? i : i].text, special[i].n = strlen(special[i].text))) < 0 && i != 2 && i != 3 && i != 7 && i != 8) return "a mark of the conversation has no word";
-    for (int i = 0; i < SPECIALS; i++) { const int w = word_of(special[i].text, special[i].n); if (w >= 0) *special[i].word = w; }
-    words_ready = true; return NULL;
-}
-static void sym_offer(int i) {
-    const int j = sym_next[i]; if (j < 0) return;
-    const int64_t h = pair_of(sym_word[i], sym_word[j]); if (h < 0) return;
-    const uint64_t v = (uint64_t)pair_rank[h] << 32 | (uint32_t)i;
-    uint32_t k = sym_heaped++; for (; k && sym_heap[(k - 1) >> 1] > v; k = (k - 1) >> 1) sym_heap[k] = sym_heap[(k - 1) >> 1];
-    sym_heap[k] = v;
-}
-static void piece(const uint8_t *s, uint32_t n, ds4_tokens *out) {
-    for (uint32_t i = 0; i < n; i++) { sym_word[i] = byte_word[s[i]]; sym_prev[i] = (int)i - 1; sym_next[i] = i + 1 < n ? (int)i + 1 : -1; }
-    sym_heaped = 0; for (uint32_t i = 0; i + 1 < n; i++) sym_offer((int)i);
-    while (sym_heaped) {
-        const uint64_t top = sym_heap[0], v = sym_heap[--sym_heaped];
-        for (uint32_t k = 0, c;; k = c) { c = 2 * k + 1; if (c + 1 < sym_heaped && sym_heap[c + 1] < sym_heap[c]) c++; if (c >= sym_heaped || sym_heap[c] >= v) { sym_heap[k] = v; break; } sym_heap[k] = sym_heap[c]; }
-        const int i = (int)(uint32_t)top, j = sym_word[i] < 0 ? -1 : sym_next[i]; if (j < 0) continue;
-        const int64_t h = pair_of(sym_word[i], sym_word[j]); if (h < 0 || pair_rank[h] != (int32_t)(top >> 32)) continue;
-        sym_word[i] = pair_word[h]; sym_word[j] = -1; sym_next[i] = sym_next[j]; if (sym_next[i] >= 0) sym_prev[sym_next[i]] = i;
-        sym_offer(i); if (sym_prev[i] >= 0) sym_offer(sym_prev[i]);
+    for (int byte = 0; byte < 256; byte++)
+        if ((token_of_byte[byte] = find_token(letter, encode_letter(letter_of_byte[byte], letter))) < 0)
+            return "a byte has no token";
+    for (int rank = 0; rank < MERGES; rank++) {   /* 'left right' */
+        const char *text = read_text(1, (uint32_t)rank, &length);
+        const char *gap = text ? memchr(text + 1, ' ', length - 1) : NULL;
+        if (!gap || length >= sizeof both)
+            return "the merges of the model are cut short";
+        const uint64_t left = (uint64_t)(gap - text), right = length - left - 1;
+        memcpy(both, text, left);
+        memcpy(both + left, gap + 1, right);
+        const int first = find_token(text, left), second = find_token(gap + 1, right), merged = find_token(both, left + right);
+        if (first < 0 || second < 0 || merged < 0)
+            return "a merge makes no token";
+        const int64_t place = -1 - find_token_pair(first, second);
+        if (place < 0)
+            continue;
+        pair_table[place] = (uint64_t)(uint32_t)first << 32 | (uint32_t)(second + 1);
+        pair_rank[place] = rank;
+        merged_token[place] = merged;
     }
-    for (int i = 0; i >= 0 && n; i = sym_next[i]) ds4_tokens_push(out, sym_word[i]);
+    for (int i = 0; i < SPECIALS; i++) {   /* some marks have a second spelling, and one of the two is a token */
+        special_tokens[i].n = strlen(special_tokens[i].text);
+        *special_tokens[i].word = -1;
+    }
+    for (int i = 0; i < SPECIALS; i++) {
+        const int token = find_token(special_tokens[i].text, special_tokens[i].n);
+        if (token >= 0)
+            *special_tokens[i].word = token;
+    }
+    for (int i = 0; i < SPECIALS; i++)
+        if (*special_tokens[i].word < 0)
+            return "a mark of the conversation has no token";
+    vocabulary_ready = true;
+    return NULL;
 }
-static uint32_t letter_at(const uint8_t *s, uint64_t left, uint32_t *c) {
-    const uint32_t a = s[0], n = a < 0x80 ? 1 : (a & 0xe0) == 0xc0 ? 2 : (a & 0xf0) == 0xe0 ? 3 : (a & 0xf8) == 0xf0 ? 4 : 1;
-    if (n == 1 || n > left) { *c = a; return 1; }
-    *c = n == 2 ? (a & 31) << 6 | (s[1] & 63) : n == 3 ? (a & 15) << 12 | (s[1] & 63u) << 6 | (s[2] & 63) : (a & 7) << 18 | (s[1] & 63u) << 12 | (s[2] & 63u) << 6 | (s[3] & 63);
-    return n;
+
+/* ---- merging: the pair with the lowest rank first, and of equal ones the first in the text */
+static void enqueue_token_pair(int first)
+{
+    const int second = piece_successor[first];
+    const int64_t place = second < 0 ? -1 : find_token_pair(piece_token[first], piece_token[second]);
+    if (place < 0)
+        return;
+    const uint64_t entry = (uint64_t)pair_rank[place] << 32 | (uint32_t)first;
+    uint32_t i = pair_heap_size++;
+    for (; i && pair_heap[(i - 1) / 2] > entry; i = (i - 1) / 2)
+        pair_heap[i] = pair_heap[(i - 1) / 2];
+    pair_heap[i] = entry;
 }
-static uint8_t kind_at(const uint8_t *s, uint64_t left, uint32_t *step) {
-    uint32_t c; if (*s < 128) { *step = 1; return kind_of[*s]; }
-    *step = letter_at(s, left, &c); return *step == 1 || c >= 0x10000 ? c - 0x1f000 < 0xb00 ? PUNCT : LETTER : wide_kind[c];
+
+static uint64_t dequeue_token_pair(void)
+{
+    const uint64_t lowest = pair_heap[0], entry = pair_heap[--pair_heap_size];
+    uint32_t i = 0;
+    for (;;) {
+        uint32_t child = 2 * i + 1;
+        if (child + 1 < pair_heap_size && pair_heap[child + 1] < pair_heap[child])
+            child++;
+        if (child >= pair_heap_size || pair_heap[child] >= entry)
+            break;
+        pair_heap[i] = pair_heap[child];
+        i = child;
+    }
+    pair_heap[i] = entry;
+    return lowest;
 }
-static void words(const char *text, uint64_t n, ds4_tokens *out) {
-    const uint8_t *s = (const uint8_t *)text; uint32_t step, m; uint8_t k, next;
-    #define KIND(at) ((at) < n ? kind_at(s + (at), n - (at), &m) : 0)
-    #define RUN(kinds) while (KIND(q) & (kinds)) q += m
-    for (uint64_t p = 0, q; p < n; p = q) {
-        k = kind_at(s + p, n - p, &step); next = KIND(p + step); q = p + step;
-        if (k & DIGIT) for (int i = 1; i < 3 && KIND(q) & DIGIT; i++) q += m;
-        else if (k & HAN) RUN(HAN);
-        else if (s[p] < 128 && k & PUNCT && next & ALPHA) RUN(ALPHA);
-        else if (k & LETTER || (!(k & (LINE | PUNCT)) && next & LETTER)) RUN(LETTER);
-        else if (k & PUNCT || (s[p] == ' ' && next & PUNCT)) { RUN(PUNCT); RUN(LINE); }
-        else if (k & SPACE) {
-            uint64_t line = k & LINE ? q : 0, last = p; while (KIND(q) & SPACE) { last = q; q += m; if (kind_of[s[last]] & LINE) line = q; }
-            if (line) q = line; else if (last > p && q < n && !(KIND(q) & (DIGIT | HAN))) q = last;
+
+static void merge_into_tokens(const uint8_t *text, int length, ds4_tokens *tokens)
+{
+    for (int i = 0; i < length; i++) {
+        piece_token[i] = token_of_byte[text[i]];
+        piece_predecessor[i] = i - 1;
+        piece_successor[i] = i + 1 < length ? i + 1 : -1;
+    }
+    pair_heap_size = 0;
+    for (int i = 0; i + 1 < length; i++)
+        enqueue_token_pair(i);
+    while (pair_heap_size) {
+        const uint64_t entry = dequeue_token_pair();
+        const int first = (int)(uint32_t)entry, second = piece_token[first] < 0 ? -1 : piece_successor[first];
+        const int64_t place = second < 0 ? -1 : find_token_pair(piece_token[first], piece_token[second]);
+        if (place < 0 || pair_rank[place] != (int32_t)(entry >> 32))
+            continue;   /* one of the two has been merged meanwhile */
+        piece_token[first] = merged_token[place];
+        piece_token[second] = -1;
+        piece_successor[first] = piece_successor[second];
+        if (piece_successor[first] >= 0)
+            piece_predecessor[piece_successor[first]] = first;
+        enqueue_token_pair(first);
+        if (piece_predecessor[first] >= 0)
+            enqueue_token_pair(piece_predecessor[first]);
+    }
+    for (int i = length ? 0 : -1; i >= 0; i = piece_successor[i])
+        ds4_tokens_push(tokens, piece_token[i]);
+}
+
+/* ---- cutting a text into pieces, as DeepSeek's tokenizer does; no merge crosses a cut */
+
+/* Returns how many bytes the letter has. */
+static uint32_t decode_letter(const uint8_t *text, uint64_t left, uint32_t *letter)
+{
+    const uint32_t first = text[0];
+    const uint32_t length = (first & 0xe0) == 0xc0 ? 2 : (first & 0xf0) == 0xe0 ? 3 : (first & 0xf8) == 0xf0 ? 4 : 1;
+    *letter = first;
+    if (length == 1 || length > left)
+        return 1;
+    *letter &= 0x7f >> length;
+    for (uint32_t i = 1; i < length; i++)
+        *letter = *letter << 6 | (text[i] & 63);
+    return length;
+}
+
+static uint8_t classify_letter(const uint8_t *text, uint64_t left, uint32_t *length)
+{
+    uint32_t letter;
+    *length = 1;
+    if (*text < 128)
+        return ascii_class[*text];
+    *length = decode_letter(text, left, &letter);
+    if (*length == 1)
+        return LETTER;
+    if (letter >= 0x10000)
+        return letter - 0x1f000 < 0xb00 ? PUNCT : LETTER;
+    return unicode_class[letter];
+}
+
+static void append_text_as_tokens(const char *text, uint64_t length, ds4_tokens *tokens)
+{
+    const uint8_t *bytes = (const uint8_t *)text;
+    uint32_t step;
+#define CLASS_AT(position) ((position) < length ? classify_letter(bytes + (position), length - (position), &step) : 0)
+#define SKIP_ALL(classes) while (CLASS_AT(end) & (classes)) end += step
+    for (uint64_t start = 0, end; start < length; start = end) {
+        const uint8_t class = CLASS_AT(start);
+        end = start + step;
+        const uint8_t next = CLASS_AT(end);
+        if (class & DIGIT) {
+            for (int digits = 1; digits < 3 && CLASS_AT(end) & DIGIT; digits++)
+                end += step;
+        } else if (class & HAN) {
+            SKIP_ALL(HAN);
+        } else if (bytes[start] < 128 && class & PUNCT && next & ALPHA) {
+            SKIP_ALL(ALPHA);
+        } else if (class & LETTER || (!(class & (LINE | PUNCT)) && next & LETTER)) {
+            SKIP_ALL(LETTER);
+        } else if (class & PUNCT || (bytes[start] == ' ' && next & PUNCT)) {
+            SKIP_ALL(PUNCT);
+            SKIP_ALL(LINE);
+        } else if (class & SPACE) {
+            /* white space ends behind its last line; without a line its last blank belongs to the next word */
+            uint64_t behind_line = class & LINE ? end : 0, last = start;
+            while (CLASS_AT(end) & SPACE) {
+                last = end;
+                end += step;
+                if (ascii_class[bytes[last]] & LINE)
+                    behind_line = end;
+            }
+            if (behind_line)
+                end = behind_line;
+            else if (last > start && end < length && !(CLASS_AT(end) & (DIGIT | HAN)))
+                end = last;
         }
-        for (uint64_t a = p; a < q; a += PIECE) piece(s + a, (uint32_t)(q - a < PIECE ? q - a : PIECE), out);
+        for (uint64_t part = start; part < end; part += LONGEST_PIECE)
+            merge_into_tokens(bytes + part, (int)(end - part < LONGEST_PIECE ? end - part : LONGEST_PIECE), tokens);
     }
-}
-void ds4_tokens_push(ds4_tokens *t, int w) { if (t->len == t->cap) t->v = realloc(t->v, sizeof(int) * (size_t)(t->cap = t->cap ? 2 * t->cap : 64)); t->v[t->len++] = w; }
-void ds4_tokens_free(ds4_tokens *t) { free(t->v); *t = (ds4_tokens){0}; }
-void ds4_tokens_copy(ds4_tokens *to, const ds4_tokens *from) { to->len = 0; for (int i = 0; i < from->len; i++) ds4_tokens_push(to, from->v[i]); }
-bool ds4_tokens_starts_with(const ds4_tokens *t, const ds4_tokens *with) { return t->len >= with->len && !memcmp(t->v, with->v, sizeof(int) * (size_t)with->len); }
-void ds4_tokenize_text(ds4_engine *e, const char *text, ds4_tokens *out) { if (text) words(text, strlen(text), out); }
-bool ds4_text_is_mark(const char *p) { if (*p != '<' && *p != '[' && *(const uint8_t *)p != 0xef) return false; for (int i = 0; i < SPECIALS; i++) if (!strncmp(p, special[i].text, special[i].n ? special[i].n : strlen(special[i].text))) return true; return false; }
-static char *plain; static size_t plain_room;
-void ds4_tokenize_rendered_chat(ds4_engine *e, const char *text, ds4_tokens *out) {
-    if (!text) return; if (plain_room <= strlen(text)) plain = realloc(plain, plain_room = 2 * strlen(text) + 1); char *o = plain;
-    for (const char *p = text; *p;) {
-        if (*p == DS4_AS_TEXT && ds4_text_is_mark(p + 1)) { *o++ = p[1]; p += 2; continue; }
-        int i = SPECIALS; if (*p == '<' || *p == '[' || *(const uint8_t *)p == 0xef) for (i = 0; i < SPECIALS && strncmp(p, special[i].text, special[i].n); i++);
-        if (i == SPECIALS) { *o++ = *p++; continue; }
-        words(plain, (uint64_t)(o - plain), out); o = plain; ds4_tokens_push(out, *special[i].word); p += special[i].n;
-    }
-    words(plain, (uint64_t)(o - plain), out);
-}
-char *ds4_token_text(ds4_engine *e, int w, size_t *len) {
-    const uint32_t n = w >= 0 && w < WORDS ? word_len[w] : 0; const uint8_t *s = n ? (const uint8_t *)word_at[w] : NULL; char *o = malloc(n + 1); size_t k = 0; uint32_t c;
-    if (n >= 3 && memmem(s, n, "｜", 3)) { memcpy(o, s, n); k = n; }
-    else for (uint32_t i = 0; i < n;) { i += letter_at(s + i, n - i, &c); if (c < 512 && letter_byte[c] >= 0) o[k++] = (char)letter_byte[c]; }
-    o[k] = 0; if (len) *len = k; return o;
+#undef CLASS_AT
+#undef SKIP_ALL
 }
 
-int ds4_think_mode_level(ds4_think_mode m) { return (unsigned)m < DS4_THINK_LEVEL_BASE || (unsigned)m > DS4_THINK_LEVEL_BASE + 100u ? -1 : (int)m - DS4_THINK_LEVEL_BASE; }
+void ds4_tokens_push(ds4_tokens *tokens, int token)
+{
+    if (tokens->len == tokens->cap) {
+        tokens->cap = tokens->cap ? 2 * tokens->cap : 64;
+        tokens->v = realloc(tokens->v, sizeof(int) * (size_t)tokens->cap);
+    }
+    tokens->v[tokens->len++] = token;
+}
 
-static int effort_1214(ds4_think_mode m) {
-    switch (m) {
-        case DS4_THINK_LOW: return 50;
-        case DS4_THINK_MEDIUM:
-        case DS4_THINK_HIGH: return 75;
-        case DS4_THINK_MAX: return 100;
-        default: return ds4_think_mode_level(m);
+void ds4_tokens_free(ds4_tokens *tokens)
+{
+    free(tokens->v);
+    *tokens = (ds4_tokens){0};
+}
+
+void ds4_tokens_copy(ds4_tokens *to, const ds4_tokens *from)
+{
+    to->len = 0;
+    for (int i = 0; i < from->len; i++)
+        ds4_tokens_push(to, from->v[i]);
+}
+
+bool ds4_tokens_starts_with(const ds4_tokens *tokens, const ds4_tokens *beginning)
+{
+    return tokens->len >= beginning->len && !memcmp(tokens->v, beginning->v, sizeof(int) * (size_t)beginning->len);
+}
+
+void ds4_tokenize_text(ds4_engine *engine, const char *text, ds4_tokens *tokens)
+{
+    if (text)
+        append_text_as_tokens(text, strlen(text), tokens);
+}
+
+/* Returns SPECIALS where no mark of the conversation stands. */
+static int find_mark(const char *text)
+{
+    int i = 0;
+    if (*text != '<' && *text != '[' && *(const uint8_t *)text != 0xef)
+        return SPECIALS;
+    while (i < SPECIALS && strncmp(text, special_tokens[i].text, strlen(special_tokens[i].text)))
+        i++;
+    return i;
+}
+
+bool ds4_text_is_mark(const char *text)
+{
+    return find_mark(text) < SPECIALS;
+}
+
+/* A text in which the marks of the conversation stand as words. A mark behind DS4_AS_TEXT is text. */
+void ds4_tokenize_rendered_chat(ds4_engine *engine, const char *text, ds4_tokens *tokens)
+{
+    if (!text)
+        return;
+    if (plain_text_size <= strlen(text)) {
+        plain_text_size = 2 * strlen(text) + 1;
+        plain_text = realloc(plain_text, plain_text_size);
+    }
+    char *end = plain_text;
+    while (*text) {
+        if (*text == DS4_AS_TEXT && ds4_text_is_mark(text + 1)) {
+            *end++ = text[1];
+            text += 2;
+            continue;
+        }
+        const int mark = find_mark(text);
+        if (mark == SPECIALS) {
+            *end++ = *text++;
+            continue;
+        }
+        append_text_as_tokens(plain_text, (uint64_t)(end - plain_text), tokens);
+        ds4_tokens_push(tokens, *special_tokens[mark].word);
+        text += special_tokens[mark].n;
+        end = plain_text;
+    }
+    append_text_as_tokens(plain_text, (uint64_t)(end - plain_text), tokens);
+}
+
+/* What a token says, in at most token_length[token] bytes. Returns how many. */
+static size_t write_token_bytes(int token, char *to)
+{
+    const uint8_t *text = (const uint8_t *)token_text[token];
+    const uint32_t length = token_length[token];
+    size_t count = 0;
+    if (length >= 3 && memmem(text, length, "｜", 3)) {   /* a mark is written as it is */
+        memcpy(to, text, length);
+        return length;
+    }
+    for (uint32_t i = 0, letter; i < length;) {
+        i += decode_letter(text + i, length - i, &letter);
+        if (letter < 512 && byte_of_letter[letter] >= 0)
+            to[count++] = (char)byte_of_letter[letter];
+    }
+    return count;
+}
+
+/* The caller frees it. */
+char *ds4_token_text(ds4_engine *engine, int token, size_t *length)
+{
+    const bool is_known = token >= 0 && token < VOCABULARY_SIZE;
+    char *text = malloc(is_known ? token_length[token] + 1 : 1);
+    const size_t count = is_known ? write_token_bytes(token, text) : 0;
+    text[count] = 0;
+    if (length)
+        *length = count;
+    return text;
+}
+
+/* What the rules for predictions and repetition ask about a token. */
+static void describe_tokens(void)
+{
+    for (int token = 0; token < VOCABULARY_SIZE; token++) {
+        const size_t length = write_token_bytes(token, token_letters);
+        const uint8_t *bytes = (const uint8_t *)token_letters, *end = bytes + length;
+        size_t blanks = 0;
+        while (blanks < length && isspace(bytes[blanks]))
+            blanks++;
+        for (size_t i = 0; i < length; i++)
+            token_has_letter[token] |= isalpha(bytes[i]) || bytes[i] >= 128;
+        if (length) {
+            token_is_blank[token] = blanks == length;
+            token_ends_line[token] = end[-1] == '\n';
+            token_starts_with_letter[token] = isalpha(bytes[0]) || (bytes[0] >= 0xC3 && bytes[0] <= 0xD4);
+            token_starts_without_space[token] = !isspace(bytes[0]);
+            token_ends_inside_word[token] = isalpha(end[-1]) || end[-1] == '_' || end[-1] == '\'' ||
+                                            (length > 1 && end[-2] >= 0xC3 && end[-2] <= 0xD4) ||
+                                            (length > 2 && !memcmp(end - 3, "’", 3));
+        }
     }
 }
-bool ds4_think_mode_enabled(ds4_think_mode m) { return effort_1214(m) > 0; }
-const char *ds4_deepseek41_reasoning_effort_text(ds4_think_mode m) {
-    static char t[128]; const int level = effort_1214(m); if (level <= 0) return NULL;
-    snprintf(t, sizeof t, "Reasoning Effort: %d (range 1-100, the higher the value, the more thorough the reasoning)\n\n", level); return t;
+
+/* ======== THE TOKENS OF A CONVERSATION ======== */
+
+int ds4_think_mode_level(ds4_think_mode mode)
+{
+    const int level = (int)mode - DS4_THINK_LEVEL_BASE;
+    return (unsigned)mode < DS4_THINK_LEVEL_BASE || level > 100 ? -1 : level;
 }
-int ds4_token_eos(ds4_engine *e) { return EOS; }
-int ds4_token_user(ds4_engine *e) { return USER; }
-int ds4_token_assistant(ds4_engine *e) { return ASSISTANT; }
-int ds4_token_think_end(ds4_engine *e) { return THOUGHT; }
-bool ds4_token_is_stop(ds4_engine *e, int w) { return w == EOS; }
-bool ds4_token_is_thinking_control(ds4_engine *e, int w) { return w >= 0 && (w == THINK || w == THOUGHT); }
-bool ds4_token_is_stop_for_think_mode(ds4_engine *e, int w, ds4_think_mode m) { return w == EOS || (!ds4_think_mode_enabled(m) && ds4_token_is_thinking_control(e, w)); }
-void ds4_chat_begin(ds4_engine *e, ds4_tokens *t) { ds4_tokens_push(t, BOS); }
-void ds4_chat_append_think_prefix(ds4_engine *e, ds4_tokens *t, ds4_think_mode m) { const char *s = ds4_deepseek41_reasoning_effort_text(m); if (s) { ds4_tokens_push(t, SYSTEM); words(s, strlen(s), t); } }
-void ds4_chat_append_assistant_prefix(ds4_engine *e, ds4_tokens *t, ds4_think_mode m) { ds4_tokens_push(t, ASSISTANT); ds4_tokens_push(t, ds4_think_mode_enabled(m) ? THINK : THOUGHT); }
-void ds4_encode_chat_prompt(ds4_engine *e, const char *system, const char *prompt, ds4_think_mode m, ds4_tokens *t) {
-    ds4_chat_begin(e, t); ds4_chat_append_think_prefix(e, t, m);
-    if (system && *system) { if (!ds4_think_mode_enabled(m)) ds4_tokens_push(t, SYSTEM); words(system, strlen(system), t); }
-    ds4_tokens_push(t, USER); if (prompt) words(prompt, strlen(prompt), t); ds4_chat_append_assistant_prefix(e, t, m);
+
+static int thinking_effort_percent(ds4_think_mode mode)
+{
+    switch (mode) {
+    case DS4_THINK_LOW: return 50;
+    case DS4_THINK_MEDIUM:
+    case DS4_THINK_HIGH: return 75;
+    case DS4_THINK_MAX: return 100;
+    default: return ds4_think_mode_level(mode);
+    }
 }
-static void tool_words(const char *text, ds4_tokens *t) {
-    const char *from = text; for (const char *p = text; *p;) if (ds4_tool_text_needs_escape(p, "</tool_result>")) { words(from, (uint64_t)(p - from), t); if (*p == '<') words("&lt;", 4, t); else words("&amp;", 5, t); from = ++p; } else p++;
-    words(from, strlen(from), t);
+
+bool ds4_think_mode_enabled(ds4_think_mode mode)
+{
+    return thinking_effort_percent(mode) > 0;
 }
-void ds4_chat_append_message(ds4_engine *e, ds4_tokens *t, const char *role, const char *text) {
-    if (!role) role = "user"; if (!text) text = "";
-    if (!strcmp(role, "system") || !strcmp(role, "developer")) {
-        bool there = false, later = false; for (int i = 0; i < t->len && !later; i++) { later = t->v[i] == USER || t->v[i] == ASSISTANT; there |= t->v[i] == SYSTEM; }
-        if (later || !there) ds4_tokens_push(t, SYSTEM); words(text, strlen(text), t);
+
+const char *ds4_deepseek41_reasoning_effort_text(ds4_think_mode mode)
+{
+    if (!ds4_think_mode_enabled(mode))
+        return NULL;
+    snprintf(effort_sentence, sizeof effort_sentence,
+        "Reasoning Effort: %d (range 1-100, the higher the value, the more thorough the reasoning)\n\n",
+        thinking_effort_percent(mode));
+    return effort_sentence;
+}
+
+int ds4_token_eos(ds4_engine *engine)
+{
+    return EOS;
+}
+
+int ds4_token_user(ds4_engine *engine)
+{
+    return USER;
+}
+
+int ds4_token_assistant(ds4_engine *engine)
+{
+    return ASSISTANT;
+}
+
+bool ds4_token_is_stop(ds4_engine *engine, int token)
+{
+    return token == EOS;
+}
+
+bool ds4_token_is_thinking_control(ds4_engine *engine, int token)
+{
+    return token >= 0 && (token == THINK || token == THOUGHT);
+}
+
+bool ds4_token_is_stop_for_think_mode(ds4_engine *engine, int token, ds4_think_mode mode)
+{
+    return token == EOS || (!ds4_think_mode_enabled(mode) && ds4_token_is_thinking_control(engine, token));
+}
+
+void ds4_chat_begin(ds4_engine *engine, ds4_tokens *tokens)
+{
+    ds4_tokens_push(tokens, BOS);
+}
+
+void ds4_chat_append_think_prefix(ds4_engine *engine, ds4_tokens *tokens, ds4_think_mode mode)
+{
+    const char *sentence = ds4_deepseek41_reasoning_effort_text(mode);
+    if (!sentence)
+        return;
+    ds4_tokens_push(tokens, SYSTEM);
+    append_text_as_tokens(sentence, strlen(sentence), tokens);
+}
+
+void ds4_chat_append_assistant_prefix(ds4_engine *engine, ds4_tokens *tokens, ds4_think_mode mode)
+{
+    ds4_tokens_push(tokens, ASSISTANT);
+    ds4_tokens_push(tokens, ds4_think_mode_enabled(mode) ? THINK : THOUGHT);
+}
+
+void ds4_encode_chat_prompt(ds4_engine *engine, const char *system, const char *prompt, ds4_think_mode mode, ds4_tokens *tokens)
+{
+    ds4_chat_begin(engine, tokens);
+    ds4_chat_append_think_prefix(engine, tokens, mode);
+    if (system && *system) {
+        if (!ds4_think_mode_enabled(mode))
+            ds4_tokens_push(tokens, SYSTEM);
+        append_text_as_tokens(system, strlen(system), tokens);
+    }
+    ds4_tokens_push(tokens, USER);
+    if (prompt)
+        append_text_as_tokens(prompt, strlen(prompt), tokens);
+    ds4_chat_append_assistant_prefix(engine, tokens, mode);
+}
+
+/* What a tool says cannot end its own frame: the mark that would is written in other letters. */
+static void append_tool_text_as_tokens(const char *text, ds4_tokens *tokens)
+{
+    const char *start = text;
+    for (; *text; text++) {
+        if (!ds4_tool_text_needs_escape(text, "</tool_result>"))
+            continue;
+        const char *replacement = *text == '<' ? "&lt;" : "&amp;";
+        append_text_as_tokens(start, (uint64_t)(text - start), tokens);
+        append_text_as_tokens(replacement, strlen(replacement), tokens);
+        start = text + 1;
+    }
+    append_text_as_tokens(start, strlen(start), tokens);
+}
+
+static bool is_role(const char *role, const char *name, const char *other_name)
+{
+    return !strcmp(role, name) || !strcmp(role, other_name);
+}
+
+void ds4_chat_append_message(ds4_engine *engine, ds4_tokens *tokens, const char *role, const char *text)
+{
+    role = role ?: "user";
+    text = text ?: "";
+    if (is_role(role, "system", "developer")) {
+        /* the first system text may come in pieces behind the sentence on effort; a later one has a mark of its own */
+        bool has_mark = false, is_later = false;
+        for (int i = 0; i < tokens->len && !is_later; i++) {
+            is_later = tokens->v[i] == USER || tokens->v[i] == ASSISTANT;
+            has_mark |= tokens->v[i] == SYSTEM;
+        }
+        if (is_later || !has_mark)
+            ds4_tokens_push(tokens, SYSTEM);
     } else if (!strcmp(role, "assistant")) {
-        ds4_tokens_push(t, ASSISTANT); if (strncmp(text, "<think>", 7) && strncmp(text, "</think>", 8)) ds4_tokens_push(t, THOUGHT); words(text, strlen(text), t);
-    } else if (!strcmp(role, "tool") || !strcmp(role, "function")) {
-        ds4_tokens_push(t, USER); words("<tool_result>", 13, t); tool_words(text, t); words("</tool_result>", 14, t);
-    } else { ds4_tokens_push(t, USER); words(text, strlen(text), t); }
+        ds4_tokens_push(tokens, ASSISTANT);
+        if (strncmp(text, "<think>", 7) && strncmp(text, "</think>", 8))
+            ds4_tokens_push(tokens, THOUGHT);
+    } else {
+        ds4_tokens_push(tokens, USER);
+    }
+    if (is_role(role, "tool", "function")) {
+        append_text_as_tokens("<tool_result>", 13, tokens);
+        append_tool_text_as_tokens(text, tokens);
+        append_text_as_tokens("</tool_result>", 14, tokens);
+    } else {
+        append_text_as_tokens(text, strlen(text), tokens);
+    }
 }
 
-static void die(const char *f, ...) { va_list v; va_start(v, f); fprintf(stderr, "ds4: "); vfprintf(stderr, f, v); fprintf(stderr, "\n"); va_end(v); exit(1); }
-static int say_error(char *err, size_t n, const char *f, ...) { va_list v; va_start(v, f); if (err && n) vsnprintf(err, n, f, v); va_end(v); return 1; }
-static uint8_t *work_at;
-static uint32_t *at_(place p) { if (!p.b) return (uint32_t *)(work_at + p.at); @autoreleasepool { return (uint32_t *)((uint8_t *)p.b.contents + p.at); } }
-static place room(uint64_t bytes) { const place p = {nil, work_used}; work_used += (bytes + 255) / 256 * 256; if (work_used > WORK_MOST) die("the work memory is laid out too small: %.2f GB with %.1f MB more", (double)work_used / 1e9, (double)bytes / 1e6); return p; }
-static const char *bad(const char *f, ...) { va_list v; va_start(v, f); vsnprintf(fault, sizeof fault, f, v); va_end(v); return fault; }
-static uint64_t head_n(int bytes) { uint64_t v = 0; if (head_at + bytes > head_end) { head_at = head_end; return 0; } memcpy(&v, head_at, (size_t)bytes); head_at += bytes; return v; }
-static const char *head_text(uint64_t *n) { *n = head_n(8); const char *s = (const char *)head_at; if (*n > (uint64_t)(head_end - head_at)) { head_at = head_end; *n = 0; return NULL; } head_at += *n; return s; }
-static void head_skip(uint32_t type) {
-    static const uint8_t size[13] = {1, 1, 2, 2, 4, 4, 4, 1, 0, 0, 8, 8, 8}; uint64_t n;
-    if (type == 8) head_text(&n);
-    else if (type == 9) { const uint32_t t = (uint32_t)head_n(4); n = head_n(8); if (t == 8) for (uint64_t k; n--;) head_text(&k); else head_at += n * size[t < 13 ? t : 0]; }
-    else head_at += size[type < 13 ? type : 0];
-}
-static const char *word_text(int kind, uint32_t i, uint64_t *n) { const uint8_t **at = kind ? &merges_at : &words_at; head_at = *at; const char *s = head_text(n); *at = head_at; return s; }
-static place *weight_named(const char *s, uint64_t n) {
-    n -= n > 7 && !memcmp(s + n - 7, ".weight", 7) ? 7 : n > 5 && !memcmp(s + n - 5, ".bias", 5) ? 5 : 0;
-    for (size_t w = 0; w < sizeof weight / sizeof *weight; w++) {
-        uint64_t i = 0; int layer = 0; const char *f = weight[w].name;
-        for (; *f && i < n; f++) if (*f == '%') { if (s[i] < '0' || s[i] > '9') break; while (i < n && s[i] >= '0' && s[i] <= '9') layer = 10 * layer + s[i++] - '0'; } else if (*f != s[i++]) break;
-        if (!*f && i == n) return weight[w].to + layer;
-    }
-    return NULL;
-}
-static const uint32_t *router_from[LAYERS];
-static const char *header(int which) {
-    const uint8_t *base = file[which].at; const uint64_t *run = (const uint64_t *)base; uint64_t n, at = 16384;
-    if (memcmp(base, "DS4PAGES", 8) || run[2] > 1022) return bad("%s is not a file of this pack", file[which].name);
-    head_at = base + 16384; head_end = head_at + run[4];
-    if (head_n(4) != 0x46554747 || head_n(4) != 3) return bad("%s has no model header", file[which].name);
-    const uint64_t tensors = head_n(8), facts = head_n(8);
-    for (uint64_t k = 0; k < facts; k++) {
-        const char *s = head_text(&n); const uint32_t type = (uint32_t)head_n(4); const uint8_t *value = head_at;
-        #define IS(t) (s && n == sizeof(t) - 1 && !memcmp(s, t, n))
-        if (IS("tokenizer.ggml.tokens")) words_at = value + 12;
-        else if (IS("tokenizer.ggml.merges")) merges_at = value + 12;
-        else if (IS("deepseek41.engram.token_map")) for (head_at += 12, n = 0; n < WORDS; n++) ngram_word[n] = (uint32_t)head_n(4);
-        else if (IS("deepseek41.engram.compressed_vocab_size")) ngram_words = (uint32_t)head_n(4);
-        else if (IS("deepseek41.engram.pad_id")) ngram_blank = (uint32_t)head_n(4);
-        else if (IS("deepseek41.engram.rows") || IS("deepseek41.engram.primes") || IS("deepseek41.engram.multipliers")) {
-            uint64_t *to = s[18] == 'r' ? ngram_rows : s[18] == 'p' ? ngram_prime[0] : ngram_mult[0]; const uint32_t t = (uint32_t)head_n(4); const uint64_t m = head_n(8);
-            for (uint64_t i = 0; i < m; i++) to[i] = head_n(t == 4 || t == 5 ? 4 : 8);
-        }
-        head_at = value; head_skip(type);
-    }
-    const uint8_t *list = head_at; uint64_t start = 0;
-    for (int pass = 0; pass < 2; pass++) {
-        head_at = list;
-        for (uint64_t k = 0; k < tensors; k++) {
-            const char *s = head_text(&n); uint64_t bytes = 1; for (uint32_t d = (uint32_t)head_n(4); d; d--) bytes *= head_n(8);
-            const uint32_t type = (uint32_t)head_n(4); const uint64_t off = head_n(8) + start; if (!pass) continue;
-            bytes *= type == 0 ? 4 : 2; at = 16384; uint64_t r = 0; for (; r < run[2] && !(off >= run[3 + 2 * r] && off < run[3 + 2 * r] + run[4 + 2 * r]); at += run[4 + 2 * r++]); if (r == run[2]) continue;
-            const uint8_t *from = base + at + off - run[3 + 2 * r]; place *to;
-            if (IS("token_embd.weight")) embedding = (const __fp16 *)from; else if (IS("blk.1.engram_kv.weight") || IS("blk.14.engram_kv.weight")) ngram_kv[n > 22] = (const uint16_t *)from;
-            else if ((to = weight_named(s, n)) >= router && to < router + LAYERS) { *to = room(NAMES * WIDE * 2); router_from[to - router] = (const uint32_t *)from; }
-            else if (to) { *to = room(bytes); memcpy(at_(*to), from, bytes); }
-        }
-        start = ((uint64_t)(head_at - base - 16384) + 16383) / 16384 * 16384;
-    }
-    if (head_at >= head_end) return bad("the header of %s is cut short", file[which].name);
-    return NULL;
-}
-static const char *matrices(int which, const char *list) {
-    char path[1200], line[256], name[128]; unsigned long long from, at; int a, b; snprintf(path, sizeof path, "%s/%s", pack, list);
-    FILE *f = fopen(path, "r"); if (!f) return bad("%s is missing", path);
-    while (fgets(line, sizeof line, f)) if (sscanf(line, "%llu %llu %d %d %127s", &from, &at, &a, &b, name) == 5) { place *to = weight_named(name, strlen(name)); if (to) *to = (place){file[which].b, at}; }
-    fclose(f); return NULL;
-}
-static const char *files_open(const char *model) {
-    char path[1200]; const char *slash = strrchr(model, '/'), *wrong; struct stat st;
-    snprintf(pack, sizeof pack, "%.*s", slash ? (int)(slash - model) : 1, slash ? model : ".");
-    gpu = MTLCreateSystemDefaultDevice(); line_up = [gpu newCommandQueue]; if (!line_up) return bad("this Mac has no GPU for Metal");
-    work_at = mmap(NULL, WORK_MOST, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE | MAP_NORESERVE, -1, 0); if (work_at == MAP_FAILED) return bad("no memory for the work of the GPU");
-    for (int i = 0; i < FILES; i++) {
-        snprintf(path, sizeof path, "%s/%s", pack, file[i].name); int fd = open(path, O_RDONLY); if (i == TAUGHT && fd < 0) snprintf(path, sizeof path, "%s/taught/taught1.bin", pack), fd = open(path, O_RDONLY);
-        if (i == TAUGHT && !(taught = fd >= 0)) { if (fd >= 0) close(fd); continue; }
-        if (fd < 0 || fstat(fd, &st)) return bad("%s is missing: make deepseek-setup fetches it", path);
-        file[i].bytes = (uint64_t)st.st_size; file[i].at = mmap(NULL, file[i].bytes, PROT_READ, MAP_SHARED, fd, 0); close(fd);
-        if (file[i].at == MAP_FAILED) return bad("%s: %s", path, strerror(errno));
-        if (i < DENSE) continue;
-        file[i].b = [gpu newBufferWithBytesNoCopy:file[i].at length:(file[i].bytes + 16383) / 16384 * 16384 options:MTLResourceStorageModeShared deallocator:nil];
-        if (!file[i].b) return bad("the GPU does not take %s", path);
-    }
-    if ((wrong = header(CORE)) || (wrong = header(SPARK)) || (wrong = matrices(DENSE, "dense/dense6_q4s8e.idx")) || (wrong = matrices(DRAFT, "dense/draft9_q4s8e.idx"))) return wrong;
-    head_end = file[CORE].at + file[CORE].bytes; if ((wrong = words_open(word_text))) return wrong;
-    for (int l = 0; l <= LAYERS; l++) {
-        if (l < LAYERS) snprintf(path, sizeof path, "%s/FIRwide/%02d.fir", pack, l); else snprintf(path, sizeof path, "%s/engram_iq4nl.bin", pack);
-        const int fd = open(path, O_RDONLY); if (fd < 0) return bad("%s is missing: make deepseek-setup fetches it", path);
-        fcntl(fd, l < LAYERS ? F_NOCACHE : F_RDAHEAD, l < LAYERS); if (l < LAYERS) expert_file[l] = fd; else ngram_file = fd;
-    }
-    return NULL;
+/* ======== FILES ======== */
+
+static void abort_with_message(const char *format, ...)
+{
+    va_list values;
+    va_start(values, format);
+    fprintf(stderr, "ds4: ");
+    vfprintf(stderr, format, values);
+    fprintf(stderr, "\n");
+    va_end(values);
+    exit(1);
 }
 
-static bool beside;
-static void K(int k) { [now setComputePipelineState:kernel[k]]; }
-static void B(int slot, place p, uint64_t more) { [now setBuffer:p.b ?: work offset:p.at + more atIndex:(NSUInteger)slot]; }
-static void C(int slot, const void *v, size_t n) { [now setBytes:v length:n atIndex:(NSUInteger)slot]; }
-static void T(uint32_t bytes) { [now setThreadgroupMemoryLength:bytes atIndex:0]; }
-static void order(void) {
-    if (!beside) [now memoryBarrierWithScope:MTLBarrierScopeBuffers]; beside = false;
+/* For functions that return 1 when they fail and tell their caller why. */
+static int explain_failure(char *message, size_t room, const char *format, ...)
+{
+    va_list values;
+    va_start(values, format);
+    if (message && room)
+        vsnprintf(message, room, format, values);
+    va_end(values);
+    return 1;
 }
-static void G(uint64_t x, uint64_t y, uint64_t z, uint64_t tx, uint64_t ty, uint64_t tz) { order();
-    [now dispatchThreadgroups:MTLSizeMake(x, y, z) threadsPerThreadgroup:MTLSizeMake(tx, ty, tz)]; }
-static void E(uint64_t x, uint64_t y, uint64_t z, uint64_t tx) { order(); [now dispatchThreads:MTLSizeMake(x, y, z) threadsPerThreadgroup:MTLSizeMake(tx, 1, 1)]; }
-static void I(place p, uint64_t more, uint64_t tx, uint64_t ty) { order(); [now dispatchThreadgroupsWithIndirectBuffer:p.b ?: work indirectBufferOffset:p.at + more threadsPerThreadgroup:MTLSizeMake(tx, ty, 1)]; }
-static const float NOTHING = 9.999999682655225e-21f, HARDLY = 9.999999974752427e-07f;
-static uint32_t bits_of(float f) { uint32_t u; memcpy(&u, &f, 4); return u; }
-static uint32_t say[64];
 
-static int block_is;
-static void finish_run(void);
-static void lean(place x, uint32_t in, place v, place u, uint64_t at, place y, uint32_t out, int rows, uint32_t groups, uint32_t share, float scale) {
-    const struct { uint32_t in, out, rows, groups, share; float scale; } a = {in, out, (uint32_t)rows, groups, share, scale}; K(LEAN); C(0, &a, 24); B(1, x, 0); B(2, v, at * in * groups * 4); B(3, u, at * out * groups * 4); B(4, y, 0); T(128); G((uint64_t)rows, 1, 1, 1024, 1, 1);
+/* For functions that return what is wrong, or NULL. */
+static const char *describe_problem(const char *format, ...)
+{
+    va_list values;
+    va_start(values, format);
+    vsnprintf(problem_message, sizeof problem_message, format, values);
+    va_end(values);
+    return problem_message;
 }
-static void lean_look(int l, int which, place x, int rows) {
-    if (!taught || l < 6) return; const uint32_t *d = lean_is[which], a[6] = {d[0], d[1], (uint32_t)rows, d[2], d[2] > 1 ? 2 : 1, bits_of(1)}; beside = true; K(LEAN_FAR); C(0, a, 24); B(1, x, 0); B(2, directions[l], d[3] * 4); B(3, lean_far, (uint64_t)which * TILE * 64); T(128); G(d[2], (uint64_t)rows, 1, 256, 1, 1);
-}
-static void lean_onto(int l, int which, place y, int rows) {
-    if (!taught || l < 6) return; const uint32_t *d = lean_is[which], a[6] = {d[0], d[1], (uint32_t)rows, d[2], 1, bits_of(1)}; K(LEAN_ADD); C(0, a, 24); B(1, lean_far, (uint64_t)which * TILE * 64); B(2, directions[l], (d[3] + d[0] * d[2]) * 4); B(3, y, 0); E(d[1], (uint64_t)rows, 1, 256);
-}
-static place own_ways; static float own_attn, own_ffn; static bool own_there;
-static void own_way(int l, int rows, float scale) { if (scale != 0) lean(block, WIDE, own_ways, own_ways, (uint64_t)l, block, WIDE, rows, 1, 1, -scale); }
-static void leans(int l, int which, place x, place y, int rows) { lean_look(l, which, x, rows); beside = false; lean_onto(l, which, y, rows); }
-static uint32_t *matrix_args(uint32_t *a, uint32_t in, uint32_t out, uint32_t row_bytes, uint32_t unit, uint32_t rows, uint32_t r1) {
-    const uint32_t all = row_bytes * out, x = in * 4;
-    const uint32_t v[28] = {in, out, 1, 0, unit, 0, row_bytes, 0, all, 0, all, 0, in, rows, 1, 0, 4, 0, x, 0, x * rows, 0, x * rows, 0, out, rows, r1, 65537};
-    memcpy(a, v, sizeof v); return a;
-}
-static void norm(place x, uint32_t n, place weight, place out, place halves, bool with_halves, int rows, uint32_t threads) {
-    const uint32_t w = 4 * n, a = w * (uint32_t)rows, v[36] = {n, n / 4, w, 0, a, 0, a, 0, bits_of(NOTHING), (uint32_t)rows, 1, 1, 1, 1, 1, 1, 1, 1, w, 0, w, 0, w, 0, a, 0, w, 0, w, 0, a, 0, w, 0, w, 0};
-    K(with_halves ? NORM_HALF : NORM); C(0, v, sizeof v); B(1, x, 0); B(2, weight, 0); B(3, x, 0); B(4, out, 0); if (with_halves) B(5, halves, 0); T(128); G((uint64_t)rows, 1, 1, threads, 1, 1);
-}
-static void matrix(int k, uint32_t in, uint32_t out, place w, place x, place y, int rows, uint32_t r1, uint32_t tg, uint64_t groups, uint32_t tx, uint32_t ty) {
-    matrix_args(say, in, out, in / 32 * 17, 1, 1, r1); K(k); C(0, say, 112); B(1, w, 0); B(2, x, 0); B(3, y, 0); if (tg) T(tg); G(groups, 1, 1, tx, ty, 1);
-}
-static void turn(place x, uint64_t more, uint32_t stride, uint32_t width, uint32_t heads_n, int pos, int rows, bool back, const float *speed) {
-    if (rows > 128) { turn(x, more, stride, width, heads_n, pos, 128, back, speed); beside = true; turn(x, more + 128ull * stride, stride, width, heads_n, pos + 128, rows - 128, back, speed); return; }
-    uint32_t a[40] = {width, heads_n, (uint32_t)rows, back}; memcpy(a + 8, speed, 128); struct { uint64_t at; uint32_t pos, nothing; } r[128];
-    for (int i = 0; i < rows; i++) r[i] = (typeof(r[0])){(x.b ?: work).gpuAddress + x.at + more + (uint64_t)i * stride, (uint32_t)(pos + i), 0};
-    K(TURN);
-    C(0, a, sizeof a); C(1, r, 16 * (size_t)rows); [now useResource:x.b ?: work usage:MTLResourceUsageRead | MTLResourceUsageWrite];
-     G(heads_n, (uint64_t)rows, 1, 32, 1, 1);
-}
-static void round_to(place x, uint64_t more, uint32_t n, uint32_t rows, uint32_t what) { const uint32_t a[3] = {n, rows, what}; K(ROUND); C(0, a, 12); B(1, x, more); G(n / (what == 3 ? 16 : 32), rows, 1, 32, 1, 1); }
-static void copy(place from, uint64_t a, place to, uint64_t b, uint32_t floats) { const uint32_t n = floats * 2; K(COPY); C(0, &n, 4); B(1, from, a); B(2, to, b); G((n + 1023) / 1024, 1, 1, 256, 1, 1); }
-static void halves(place x, place y, uint32_t n, uint32_t rows) { const uint32_t a[3] = {n, n, rows}; K(HALVES); B(0, x, 0); B(1, y, 0); C(2, a, 12); G((n * rows + 255) / 256, 1, 1, 256, 1, 1); }
-static double clock_ms(void) { return (double)clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1e6; }
 
-static float habit[LAYERS * NAMES], lately[LAYERS * NAMES], fading[256]; static uint32_t lately_at[LAYERS * NAMES], rows_written;
-static uint16_t first_ones[LAYERS * NAMES]; static int first_n, first_at;
-static float dear[LAYERS * NAMES];
-static float price = .3f, waits, waited_rows;
-static float decides = 1;
- static bool wait_for_all = true; static int way_of_writing;
- static double lack_by[LAYERS][3]; static float row_lacks[ROWS]; static uint64_t left_out, waited_for, lack_rows, lack_whole; static double lacking, lack_share; static float pace = 3;
+/* Whoever asks a Metal buffer for its address holds it until a pool lets go, and this program has none of its own. */
+static uint32_t *cpu_address(GpuLocation location)
+{
+    if (!location.b)
+        return (uint32_t *)(work_address + location.at);
+    @autoreleasepool {
+        return (uint32_t *)((uint8_t *)location.b.contents + location.at);
+    }
+}
 
-enum { LOOKS = 2 }; static const int lead[LOOKS] = {4, 2};
-static float sight_floor = .7f, sight_base[LOOKS][LAYERS][NAMES]; static int look_set, sight_queue = 10; static const uint16_t *sight_first; static bool foretold[LAYERS * NAMES]; static uint64_t sight_reads, sight_hits;
-static int stand_in = 40; static uint64_t stood_in;
-static float lately_of(int32_t e) { const uint32_t n = rows_written - lately_at[e]; return n < 256 ? lately[e] * fading[n] : 0; }
-static void asked_by(int l, int n, const int32_t *id, const float *w, float part) {
-    for (int r = 0; r < n; r++, id += 6, w += 6) { float all = 0; for (int i = 0; i < 6; i++) if (id[i] >= 0 && w[i] > 0) all += w[i]; for (int i = 0; i < 6; i++) if (id[i] >= 0 && w[i] > 0) { const int32_t e = l * NAMES + id[i]; lately[e] = lately_of(e) + part * w[i] / all; lately_at[e] = rows_written; } }
+static GpuLocation allocate_gpu_memory(const char *name, uint64_t bytes)
+{
+    const GpuLocation location = {nil, work_size};
+    work_size += (bytes + 255) / 256 * 256;
+    if (work_size > LARGEST_WORK_SIZE)
+        abort_with_message("the work memory is too small by %.1f MB", (double)(work_size - LARGEST_WORK_SIZE) / 1e6);
+    return location;
 }
-static uint32_t worth_of(int32_t e) { return (uint32_t)(fminf(habit[e] + .1f * lately_of(e), 1) * 4e9f); }
-static float row_worth[ROWS] = {1, 1, 1, 1, 1, 1}, row_reach[ROWS] = {1, 1, 1, 1, 1, 1}, row_sure[ROWS];
-static bool starts_digit[WORDS], starts_letter[WORDS], ends_open[WORDS], starts_bare[WORDS], has_letter[WORDS]; static uint8_t row_inside[ROWS]; static int inside_from = 28, inside_to = LAYERS; static float inside_share = .08f; static const float again_share = .14f;
-static bool here(int32_t e) { return place_of[e] >= 0; }
-static float light_part = .04f;
-static void without_light(int32_t *id, float *w) {
-    float part[6], all = 0, kept = 0; int live = 0; for (int i = 0; i < 6; i++) { const bool on = id[i] >= 0 && w[i] > 0; live += on; all += part[i] = on ? w[i] * w[i] * w[i] * sqrtf(w[i]) : 0; } if (live < 2) return;
-    for (int i = 0; i < 6; i++) if (part[i] > 0) { if (part[i] < light_part * all) id[i] = -1, w[i] = 0; else kept += part[i] / all; } if (kept < 1) for (int i = 0; i < 6; i++) w[i] *= fminf(1.3f, 1 / kept);
+
+/* ---- the header of the model (GGUF): facts, then a name and a place for every matrix. Behind its end every
+   number is 0 and every text is NULL. */
+static uint64_t parse_header_number(int bytes)
+{
+    uint64_t number = 0;
+    if (header_end - header_cursor < bytes) {
+        header_cursor = header_end;
+        return 0;
+    }
+    memcpy(&number, header_cursor, (size_t)bytes);
+    header_cursor += bytes;
+    return number;
 }
-static float price_most = .35f;
-static float to_come(int32_t e) {
-    int j = 0; while (j < FLYING && flying[j].expert != e) j++; if (j == FLYING || flying[j].kind != URGENT) return 1; float n = 0;
-    for (int i = 0; i < FLYING && n < 1; i++) if (flying[i].expert >= 0 && flying[i].kind == URGENT && (i == j || flying[i].asked || flying[i].due < flying[j].due || (flying[i].due == flying[j].due && flying[i].turn < flying[j].turn))) n += 1 - ((float)flying[i].got + .5f * (float)flying[i].asked) / EXPERT;
-    return fminf(1, n);
+
+static const char *parse_header_text(uint64_t *length)
+{
+    *length = parse_header_number(8);
+    const char *text = (const char *)header_cursor;
+    if (*length > (uint64_t)(header_end - header_cursor)) {
+        header_cursor = header_end;
+        *length = 0;
+        return NULL;
+    }
+    header_cursor += *length;
+    return text;
 }
-static void leave_out(int l, int first, int k) {
-    int32_t *id = (int32_t *)at_(picked) + 6 * first; float *w = (float *)at_(picked_weight) + 6 * first;
-    if (!l && !first) { static float of[3] = {.3f, .3f, .3f}; static int was; if (waited_rows > 0) of[was] = fminf(fminf(price_most, fmaxf(.25f, .25f + .25f * ((float)places - 1400) / 1400)), fmaxf(.02f, of[was] * expf(.06f * (waits / ((was == 2 ? 4 * pace : was ? 1.33f * pace : pace) * .25f * waited_rows) - 1)))); was = way_of_writing; price = of[was]; waits = 0; waited_rows = 0; } if (!l) for (int r = 0; r < k; r++) waited_rows += row_reach[r], row_lacks[r] = 0;
-    static float claim[NAMES]; static bool stay_[NAMES]; int32_t raw[6 * ROWS]; float weight_[6 * ROWS]; const int B_ = l * NAMES; memcpy(raw, id, 24 * (size_t)k); memcpy(weight_, w, 24 * (size_t)k);
-    for (int i = 0; i < 6 * k; i++) if (raw[i] >= 0) claim[raw[i]] = 0, stay_[raw[i]] = here(B_ + raw[i]) && !(place_of[B_ + raw[i]] & ON_ITS_WAY); bool light[6 * ROWS];
-    for (int r = 0; r < k; r++) without_light(id + 6 * r, w + 6 * r); for (int i = 0; i < 6 * k; i++) light[i] = raw[i] >= 0 && weight_[i] > 0 && id[i] < 0;
-    for (int r = 0; r < k; r++) { float all = 0; for (int i = 6 * r; i < 6 * r + 6; i++) if (id[i] >= 0) all += w[i]; if (all > 0) for (int i = 6 * r; i < 6 * r + 6; i++) if (id[i] >= 0 && !stay_[id[i]]) claim[id[i]] += row_worth[r] * row_reach[r] * w[i] / all * w[i] / all * dear[B_ + id[i]]; }
-    for (int i = 0; i < 6 * k; i++) if (id[i] >= 0 && !stay_[id[i]]) { const float part = here(B_ + id[i]) ? to_come(B_ + id[i]) : 1; if (claim[id[i]] >= price * price * part * decides) stay_[id[i]] = true, waits += part, waited_for++; }
-    for (int r = 0; r < k; r++) if (row_inside[r] == 2 || (row_inside[r] && l >= inside_from && l < inside_to)) { const float share = row_inside[r] == 2 ? again_share : inside_share; float all = 0; for (int i = 6 * r; i < 6 * r + 6; i++) if (id[i] >= 0) all += w[i]; for (int i = 6 * r; i < 6 * r + 6; i++) if (id[i] >= 0 && !stay_[id[i]] && w[i] >= share * all) stay_[id[i]] = true, waits++, waited_for++; }
-    for (int r = 0; r < k; r++) {
-        float all = 0, kept = 0; int top = -1; for (int i = 6 * r; i < 6 * r + 6; i++) if (id[i] >= 0) { all += w[i]; if (stay_[id[i]]) kept += w[i]; if (top < 0 || w[i] > w[top]) top = i; }
-        if (top < 0) continue; if (!(kept > 0)) { stay_[id[top]] = true; waits++; waited_for++; kept = w[top]; }
-        const float lack_ = all - kept; int in_[6] = {-1, -1, -1, -1, -1, -1}; float as_[6] = {0};
-        if (stand_in && lack_ > 0) {
-            const float *p = (const float *)at_(odds) + (first + r) * NAMES, *b = (const float *)at_(router_bias[l]); int a_ = -1; for (int i = 6 * r; i < 6 * r + 6 && a_ < 0; i++) if (raw[i] >= 0 && weight_[i] > 0 && p[raw[i]] > 0) a_ = i;
-            for (int i = 6 * r; a_ >= 0 && i < 6 * r + 6; i++) if (id[i] >= 0 && !stay_[id[i]]) {
-                int e = -1, before_ = 0; for (int x = 0; x < NAMES; x++) if (place_of[B_ + x] >= 0 && !(place_of[B_ + x] & ON_ITS_WAY) && (e < 0 || p[x] + b[x] > p[e] + b[e])) { bool its = false; for (int j = 0; j < 6; j++) its |= raw[6 * r + j] == x || in_[j] == x; if (!its) e = x; }
-                if (e < 0) break; for (int x = 0; x < NAMES; x++) before_ += p[x] + b[x] > p[e] + b[e]; if (before_ >= stand_in || !(p[e] > 0)) break;
-                in_[i - 6 * r] = e; as_[i - 6 * r] = weight_[a_] / p[raw[a_]] * p[e]; kept += as_[i - 6 * r]; stood_in++;
+
+enum { HEADER_TEXT = 8, HEADER_LIST = 9 };
+
+static void ignore_header_value(uint32_t type)
+{
+    uint64_t length;
+    if (type == HEADER_TEXT) {
+        parse_header_text(&length);
+    } else if (type == HEADER_LIST) {
+        const uint32_t element = (uint32_t)parse_header_number(4);
+        for (uint64_t left = parse_header_number(8); left && header_cursor < header_end; left--)
+            ignore_header_value(element);
+    } else {
+        parse_header_number(header_value_sizes[type < 13 ? type : 0]);
+    }
+}
+
+/* The tokens (0) and the merges (1), one after the other. */
+static const char *parse_next_token_text(int kind, uint32_t number, uint64_t *length)
+{
+    const uint8_t **cursor = kind ? &header_merges : &header_tokens;
+    header_cursor = *cursor;
+    const char *text = parse_header_text(length);
+    *cursor = header_cursor;
+    return text;
+}
+
+static bool is_header_name(const char *name, uint64_t length, const char *wanted)
+{
+    return name && length == strlen(wanted) && !memcmp(name, wanted, length);
+}
+
+static void remember_fact(const char *name, uint64_t length)
+{
+    const uint8_t *value = header_cursor;
+    if (is_header_name(name, length, "tokenizer.ggml.tokens"))
+        header_tokens = value + 12;
+    if (is_header_name(name, length, "tokenizer.ggml.merges"))
+        header_merges = value + 12;
+    if (is_header_name(name, length, "deepseek41.engram.compressed_vocab_size"))
+        phrase_vocabulary_size = (uint32_t)parse_header_number(4);
+    if (is_header_name(name, length, "deepseek41.engram.pad_id"))
+        phrase_blank = (uint32_t)parse_header_number(4);
+    if (is_header_name(name, length, "deepseek41.engram.token_map")) {
+        header_cursor += 12;
+        for (int token = 0; token < VOCABULARY_SIZE; token++)
+            phrase_token_of[token] = (uint32_t)parse_header_number(4);
+    }
+    for (int i = 0; i < 3; i++) {
+        if (!is_header_name(name, length, phrase_facts[i].name))
+            continue;
+        const uint64_t type = parse_header_number(4), count = parse_header_number(8);
+        for (uint64_t k = 0; k < count; k++)
+            phrase_facts[i].to[k] = parse_header_number(type == 4 || type == 5 ? 4 : 8);
+    }
+    header_cursor = value;
+}
+
+/* "blk.7.attn_norm.weight" -> &attention_norm[7] */
+static GpuLocation *find_matrix_by_name(const char *name, uint64_t length)
+{
+    if (length > 7 && !memcmp(name + length - 7, ".weight", 7))
+        length -= 7;
+    else if (length > 5 && !memcmp(name + length - 5, ".bias", 5))
+        length -= 5;
+    for (size_t i = 0; i < sizeof matrix_table / sizeof *matrix_table; i++) {
+        const char *pattern = matrix_table[i].name;
+        uint64_t at = 0;
+        int layer = 0;
+        for (; *pattern && at < length; pattern++) {
+            if (*pattern == '%' && isdigit(name[at])) {
+                while (at < length && isdigit(name[at]))
+                    layer = 10 * layer + name[at++] - '0';
+            } else if (*pattern != name[at++]) {
+                break;
             }
         }
-        const float gain = sqrtf(all / kept); lack_rows++; lack_whole += lack_ == 0; lack_share += lack_ / all; lack_by[l][0]++; lack_by[l][1] += lack_ / all;
-        for (int i = 6 * r; i < 6 * r + 6; i++) if (id[i] >= 0) {
-            if (stay_[id[i]]) { w[i] *= gain; continue; }
-            const float s = w[i] / all, v = s * s * dear[B_ + id[i]]; left_out++; lacking += v * row_reach[r]; row_lacks[r] += v;
-            id[i] = in_[i - 6 * r]; w[i] = id[i] < 0 ? 0 : as_[i - 6 * r] * gain;
-        }
+        if (!*pattern && at == length)
+            return matrix_table[i].to + layer;
     }
-    for (int i = 0; i < 6 * k; i++) if (light[i]) {
-        if (stay_[raw[i]]) { id[i] = raw[i]; w[i] = weight_[i]; continue; }
-        float all = 0; for (int j = i / 6 * 6; j < i / 6 * 6 + 6; j++) if (raw[j] >= 0) all += weight_[j]; lack_by[l][2] += weight_[i] / all;
-    }
+    return NULL;
 }
 
-static uint32_t mixed(uint32_t w, uint32_t i) { uint32_t x = w ^ i * 0x9E3779B9u; x *= 0x85EBCA6Bu; x ^= x >> 13; x *= 0xC2B2AE35u; return x ^ x >> 16; }
-static void encoder(void) {
-    @autoreleasepool { [now endEncoding]; now = [run computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent]; } }
-static void begin(void) {
-    @autoreleasepool { run = [line_up commandBufferWithUnretainedReferences]; now = [run computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent]; } }
-static id<MTLCommandBuffer> ran[64]; static int ran_n; static double gpu_ms;
-static id<MTLCommandBuffer> tile_names[2], tile_done[2];
-static void orders_gone(void) {
-    for (int i = 0; i < 2; i++) { while (tile_names[i] && tile_names[i].status < MTLCommandBufferStatusCompleted) usleep(50); tile_names[i] = tile_done[i] = nil; }
-    for (int i = 0; i < 64; i++) ran[i] = nil; ran_n = 0;
-}
-static void post(void) { @autoreleasepool { [now endEncoding]; [run commit]; } ran[ran_n++ & 63] = run; begin(); }
-
-static place not_first;
-static const uint32_t never[LAYERS] = {[15] = 356, [16] = 4, [18] = 148, [20] = 181, [21] = 321, [22] = 122, [23] = 269, [24] = 340, [25] = 245, [26] = 171, [27] = 224, [28] = 8, [29] = 19 | 244 << 9, [30] = 51, [31] = 371, [33] = 333, [34] = 345, [35] = 283 | 317 << 9 | 365u << 18, [37] = 291};
-static void ask_experts(int l, int k, uint32_t ticket) {
-    const uint32_t f[4] = {0, never[l], ticket, (uint32_t)k}; const float scale = 1.5f;
-    K(ROUTER); C(0, &scale, 4); C(1, f, 16); B(2, scores, 0); B(3, router_bias[l], 0); B(4, odds, 0); B(5, picked, 0); B(6, picked_weight, 0); B(7, words_of_rows, 0); B(8, box, 0); G((uint64_t)k, 1, 1, 384, 1, 1);
-}
-static void experts(int l, int k, int up, uint32_t ticket) {
-    const uint32_t K_ = (uint32_t)k, n = 6 * K_, cap = 1u << 30, wait[2][2] = {{2 * ticket + 1, cap}, {2 * ticket + 2, cap}}, b[4] = {n, 9216, 262, 55296};
-    const uint32_t g[34] = {6, K_, 24, 0, WIDE, INNER, NAMES, 0, 76, 0, 1520, 0, GATE_UP, 0, WIDE, 1, K_, 1, 4, 0, 20480, 0, 20480, 0, INNER, 6, 9216, 0, 4, 0, 1}, h[12] = {INNER, n, 9216, 0, 9216, 0, 9216, 0, 4, 0, 0, bits_of(10)};
-    const uint64_t T_ = (uint64_t)l * NAMES * 8, second = 110592; const place middle2 = {middle.b, middle.at + second};
-    beside = true; K(WAIT); B(0, flag, 0); B(1, flag_marks, 0); C(2, wait[0], 8); E(32, 1, 1, 32);
-    for (int half_ = 0; half_ < 2; half_++) {
-        const uint64_t plan = (uint64_t)(ticket & (BOOK - 1)) * 2 * PLAN * 4 + (half_ ? PLAN * 4 : 0);
-        if (half_) { beside = true; K(JOIN); B(0, flag, 0); B(1, flag_marks, 0); C(2, wait[1], 8); E(32, 1, 1, 32); }
-        K(up); C(0, g, 136); C(1, h, 48); B(2, gate_table, T_); B(3, up_table, T_); B(4, normed, 0); B(5, heads, 0); B(6, heads, 14155776); B(7, middle, 0); B(8, picked, 0); B(9, picked_weight, 0); B(10, plans, plan); B(12, planes_a, 0); B(13, planes_b, 0); B(15, middle, 0); B(16, middle2, 0); T(k == 2 ? 2560 : 5120); I(plans, plan + 48, 32, 5);
-        if (!half_ && taught) { beside = true; lean_onto(l, L_DOWN, next_x, k); beside = false; }
-        K(BUILD); B(0, heads, 0); B(1, middle, 0); B(2, middle2, 0); C(3, b, 16); B(4, plans, plan); B(17, down_table, T_); B(18, tails_b, 0); T(32768); I(plans, plan + 16, 512, 1);
+/* A file of the pack begins with a page of 16 KiB: which parts of the original file it holds, one after the other. */
+static const uint8_t *locate_in_pack(const uint8_t *base, uint64_t offset)
+{
+    const uint64_t *index = (const uint64_t *)base, part_count = index[2];
+    const uint8_t *part = base + 16384;
+    for (uint64_t i = 0; i < part_count; i++) {
+        const uint64_t begin = index[3 + 2 * i], bytes = index[4 + 2 * i];
+        if (offset >= begin && offset < begin + bytes)
+            return part + offset - begin;
+        part += bytes;
     }
-    K(SUM_ALL); B(0,picked,0); B(1,down_table,T_); B(2,tails_b,0);
-    B(3,next_x,0); B(4,block,0); B(5,sizes[l],0);
-    G(WIDE/128,(uint64_t)k,1,32,6,1);
-    own_way(l,k,own_ffn);
-    block_is=(l==0 || l==13 || l==LAYERS-1)?0:3;
+    return NULL;
 }
 
-static bool waits_for[NAMES], in_tiles;
-static void say_flag(uint32_t v) { flag_said = v; __atomic_store_n(at_(flag), v, __ATOMIC_RELEASE); __asm__ volatile("sev"); }
-static void let_go(void) { __atomic_store_n(at_(flag), flag_said + (1u << 30), __ATOMIC_RELEASE); }
-static void leaves(int s) { let_go(); signal(s, SIG_DFL); raise(s); }
-static uint64_t late_reads, soon_reads;
-static double stood_by[5][4]; static uint64_t stood_by_n[5][4]; static int stood_what, stood_beside, stood_fresh; static float stood_part;
-static double stood_ms, stood_from; static uint64_t stood_n;
-static int hand;
-static bool place_free(void) { while (hand < places && holds[hand] >= 0) hand++; return hand < places; }
-static void lies_at(int32_t e, int32_t p) { const uint64_t at = slab_gpu[p / SLAB] + (uint64_t)(p % SLAB) * EXPERT; ((uint64_t *)at_(gate_table))[e] = at; ((uint64_t *)at_(up_table))[e] = at + GATE_UP; ((uint64_t *)at_(down_table))[e] = at + 2 * GATE_UP; }
-static int32_t room_for(int32_t e); static uint32_t busy_since;
-enum { LATE_MOST = 8 };
-static void bring(void); static bool hear_drive(void);
-static void line_back(int i) {
-    const int32_t e = flying[i].expert, p = flying[i].place; lines_of[flying[i].kind]--; flying[i].expert = -1; place_of[e] = -1; holds[p] = -1; if (hand > p) hand = p;
-}
-static int free_line(void) {
-    for (;;) {
-        for (int i = 0; i < FLYING; i++) if (flying[i].expert < 0) return i;
-        for (int i = 0; i < FLYING; i++) if (flying[i].kind == LATE && !flying[i].asked) { line_back(i); return i; }
-        hear_drive(); bring();
-    }
-}
-static bool lent; static void take_back(void);
-static void open_line(int32_t e, int kind) {
-    if (lent) take_back();
-    const int i = free_line();
-    const int32_t p = room_for(e); if (kept) kept->lies[p] = -1; holds[p] = e; used_at[p] = clock_of_layers - (kind != URGENT); place_of[e] = p | ON_ITS_WAY;
-    flying[i].expert = e; flying[i].place = p; flying[i].kind = kind; flying[i].got = flying[i].asked = 0; flying[i].due = LAYERS; flying[i].turn = ++lines_opened; lines_of[kind]++; reads++; late_reads += kind == LATE; soon_reads += kind == SOON;
-}
-static uint32_t late_piece = PIECE_LATE; static int late_lines = 3;
-static bool line_goes(int i, uint32_t most) {
-    const int32_t x = flying[i].expert, p = flying[i].place; const uint32_t got = flying[i].got, n = EXPERT - got < most ? EXPERT - got : most;
-    flying[i].io = (struct aiocb){.aio_fildes = expert_file[x / NAMES], .aio_offset = (off_t)(x % NAMES) * EXPERT + got, .aio_buf = slab_at[p / SLAB] + (uint64_t)(p % SLAB) * EXPERT + got, .aio_nbytes = n, .aio_sigevent.sigev_notify = SIGEV_NONE};
-    if (aio_read(&flying[i].io)) { if (errno == EAGAIN) return false; die("the drive takes no read: %s", strerror(errno)); }
-    flying[i].asked = n; read_bytes += n; return true;
-}
-static void bring(void) {
-    while (lines_of[LATE] < late_lines && first_at < first_n && lines_of[URGENT] + lines_of[SOON] < FLYING / 2) { const int32_t x = first_ones[first_at++]; if (!place_free()) first_at = first_n; else if (place_of[x] < 0) open_line(x, LATE); }
-    if (lines_of[URGENT] && !in_tiles) {
-        int busy = 0; for (int i = 0; i < FLYING; i++) busy += flying[i].expert >= 0 && flying[i].kind == URGENT && flying[i].asked;
-        while (busy++ < 2) {
-            int b = -1; for (int i = 0; i < FLYING; i++) if (flying[i].expert >= 0 && flying[i].kind == URGENT && !flying[i].asked && (b < 0 || flying[i].due < flying[b].due || (flying[i].due == flying[b].due && flying[i].turn < flying[b].turn))) b = i;
-            if (b < 0 || !line_goes(b, flying[b].due > open_layer ? PIECE_DUE : EXPERT)) return;
-        }
+/* Small matrices are copied into the work memory, large ones are read where they lie. */
+static void place_matrix(const char *name, uint64_t length, const uint8_t *from, uint64_t bytes)
+{
+    GpuLocation *matrix = find_matrix_by_name(name, length);
+    if (is_header_name(name, length, "token_embd.weight"))
+        token_vectors = (const __fp16 *)from;
+    if (is_header_name(name, length, "blk.1.engram_kv.weight"))
+        phrase_projection[0] = (const uint16_t *)from;
+    if (is_header_name(name, length, "blk.14.engram_kv.weight"))
+        phrase_projection[1] = (const uint16_t *)from;
+    if (!matrix)
+        return;
+    if (matrix >= router_matrix && matrix < router_matrix + LAYERS) {   /* corrected and copied at the start */
+        router_in_file[matrix - router_matrix] = (const float *)from;
+        *matrix = allocate_gpu_memory("a router", EXPERTS_PER_LAYER * ROW_WIDTH * 2);
         return;
     }
-    const int kind = lines_of[URGENT] ? URGENT : lines_of[SOON] ? SOON : LATE; if (!lines_of[kind]) return;
-    for (int i = 0; i < FLYING; i++) if (flying[i].expert >= 0 && flying[i].kind == kind && !flying[i].asked && !line_goes(i, kind == URGENT ? EXPERT : late_piece)) return;
+    *matrix = allocate_gpu_memory("a matrix of the model", bytes);
+    memcpy(cpu_address(*matrix), from, bytes);
 }
-static int32_t room_for(int32_t e) {
-    int32_t best = -1; uint64_t least = UINT64_MAX;
-    if (place_free()) return hand++;
-    for (int32_t p = 0; p < places; p++) if (used_at[p] < busy_since && place_of[holds[p]] == p) { const uint64_t v = (uint64_t)worth_of(holds[p]) << 32 | used_at[p]; if (v < least) { least = v; best = p; } }
-    if (best < 0) die("no expert can give up its place");
-    const int32_t out = holds[best]; place_of[out] = -1; ((uint64_t *)at_(gate_table))[out] = ((uint64_t *)at_(up_table))[out] = ((uint64_t *)at_(down_table))[out] = 0;
-    return best;
-}
-static void plan_of(uint32_t *r, const uint16_t (*g)[6], int n) {
-    r[4] = 18; r[5] = n ? (uint32_t)n : 1; r[6] = 1; r[9] = (uint32_t)n; r[12] = n ? 72 : 1; r[13] = 1; r[14] = n ? (uint32_t)n : 1;
-    if (!n) { r[16] = UINT32_MAX; r[17] = 0; }
-    const float *w=(const float *)at_(picked_weight);
-    for(int i=0;i<n;i++){
-        uint32_t high=0;
-        for(int j=0;j<g[i][1];j++) high|=(uint32_t)(w[g[i][2+j]]>=.3f)<<j;
-        for(int j=0;j<6;j++)r[16+10*i+j]=g[i][j];
-        r[16+10*i+6]=high;
-    }
-}
-static uint8_t far_names[2][NAMES];
-static int together = 4;
-static int filling;
-static void drop_line(int j) {
-    used_at[flying[j].place] = 0; if (flying[j].asked || (flying[j].got && lines_of[LATE] < LATE_MOST)) { lines_of[URGENT]--; lines_of[LATE]++; flying[j].kind = LATE; return; }
-    line_back(j);
-}
-static void release_unused(int l) {
-    for (int j = 0; j < FLYING; j++) if (flying[j].expert >= 0 && flying[j].kind == URGENT && foretold[flying[j].expert] && flying[j].expert / NAMES <= l) {  drop_line(j); }
-}
-static void serve(void) {
-    const int l = open_layer, k = open_rows - filling; int32_t *id = (int32_t *)at_(picked); static uint16_t g[2][36][6]; int n[2] = {0, 0}, last[2][NAMES]; uint32_t *r = at_(plans) + (uint64_t)(box_ticket & (BOOK - 1)) * 2 * PLAN;
-    busy_since = ++clock_of_layers; open_missing = 0; memset(last, -1, sizeof last); if (!l) rows_written += (uint32_t)k; if (filling) memset(id + 6 * k, -1, 24);
-    asked_by(l, k, id, (const float *)at_(picked_weight), 1);
-    if (!wait_for_all) leave_out(l, 0, k);
-    for (int i = 0; i < 6 * k; i++) if (id[i] >= 0 && id[i] < NAMES && here(l * NAMES + id[i])) used_at[place_of[l * NAMES + id[i]] & ~ON_ITS_WAY] = clock_of_layers;
-    for (int i = 0; i < 6 * k; i++) if (id[i] >= 0 && id[i] < NAMES) {
-        const int32_t e = l * NAMES + id[i]; asked++; if (foretold[e]) foretold[e] = false, sight_hits++; if (place_of[e] < 0) open_line(e, URGENT);
-        if (place_of[e] & ON_ITS_WAY) for (int j = 0; j < FLYING; j++) if (flying[j].expert == e) { lines_of[flying[j].kind]--; lines_of[URGENT]++; flying[j].kind = URGENT; if (l < flying[j].due) flying[j].due = l; break; }
-        const int late = place_of[e] >> 30 & 1; asked_here += !late; const int key = id[i]; int j=last[late][key];
-        if (j < 0 || g[late][j][1] == together) { j = last[late][key] = n[late]++; g[late][j][0] = (uint16_t)id[i]; g[late][j][1] = 0; }
-        g[late][j][2 + g[late][j][1]++] = (uint16_t)i;
-    }
-    open_missing = 0; for (int q = l * NAMES; q < (l + 1) * NAMES; q++) waits_for[q % NAMES] = false; for (int i = 0; i < n[1]; i++) if (!waits_for[g[1][i][0]]) { waits_for[g[1][i][0]] = true; open_missing++; }
-    release_unused(l);
-    plan_of(r, g[0], n[0]); plan_of(r + PLAN, g[1], n[1]); bring();
-    if (open_missing) stood_from = clock_ms(), stood_n++, stood_what = open_missing < 4 ? open_missing : 4, stood_beside = lines_of[LATE] + lines_of[SOON] < 3 ? lines_of[LATE] + lines_of[SOON] : 3; say_flag(2 * box_ticket + (open_missing ? 1 : 2));
-}
-static void foresee(int l, int name) {
-    const int32_t e = l * NAMES + name; if (place_of[e] >= 0 || lines_of[URGENT] >= sight_queue || lines_of[URGENT] + lines_of[SOON] + lines_of[LATE] >= FLYING / 2) return;
-    open_line(e, URGENT); for (int j = 0; j < FLYING; j++) if (flying[j].expert == e) flying[j].due = l; used_at[place_of[e] & ~ON_ITS_WAY] = clock_of_layers + (uint32_t)(l < 6 ? l + 2 : 6); foretold[e] = true; sight_reads++;
-}
-static void first_ahead(int word) {
-    if (!look_set || !sight_first || wait_for_all) return; const uint16_t *v = sight_first + 36 * (size_t)word;
-    for (int i = 0; i < 6; i++) for (int l = 0; l < 6; l++) { const int e = v[6 * l + i] & 511; const float p = (float)(v[6 * l + i] >> 9) / 127; if (e < NAMES && p >= .3f && p * p * dear[l * NAMES + e] >= sight_floor * price * price) foresee(l, e); }
-    bring();
-}
-static void look_ahead(int l, int k) {
-    memset(foretold + l * NAMES, 0, NAMES); if (!look_set || wait_for_all) return; static float claim[NAMES], root[NAMES], rank[NAMES];
-    int next=-1;float worth=0;
-    for (int g = LOOKS - 1; g >= 0; g--) {
-        const int to = l + lead[g]; if (!(look_set >> g & 1) || to >= LAYERS) continue; const float *bias = (const float *)at_(router_bias[to]), *base = sight_base[g][l]; float most; vDSP_maxv(bias, 1, &most, NAMES); memset(claim, 0, sizeof claim);
-        if(!g) memset(far_names[l&1],0,NAMES);
-        for (int r = 0; r < k; r++) {
-            const float *y_ = (const float *)at_(ahead[l & 1]) + (size_t)(g * ROWS + r) * NAMES; int six[6], n = 0; float all = 0;
-            for (int e = 0; e < NAMES; e++) {
-                const float z = y_[e] + base[e]; if (z <= 0 && n == 6 && rank[six[5]] >= .8326f + most) continue; const float s = sqrtf(z > 20 ? z : log1pf(expf(z))), y = s + bias[e]; root[e] = s; rank[e] = y;
-                int j = n < 6 ? n++ : 6; if (j == 6) { if (rank[six[5]] >= y) continue; j = 5; } while (j && rank[six[j - 1]] < y) six[j] = six[j - 1], j--; six[j] = e;
-            }
-            for (int i = 0; i < 6; i++) all += root[six[i]]; if (all > 0) for (int i = 0; i < 6; i++) { const float s = root[six[i]] / all; claim[six[i]] += row_worth[r] * row_reach[r] * s * s * dear[to * NAMES + six[i]]; }
 
-            if ((look_set & 3) == 3) {
-                int32_t name[6]; float score[6], sum=0; int top=-1; bool available=false;
-                for (int i=0;i<6;i++) name[i]=six[i],score[i]=root[six[i]];
-                without_light(name,score);
-                for (int i=0;i<6;i++) if(name[i]>=0) {
-                    if (!g) far_names[l&1][name[i]] |= 1u<<r;
-                    available |= here(to*NAMES+name[i]);
-                    if (top<0 || score[i]>score[top]) top=i;
-                    sum+=score[i];
-                }
-                if(g && l>=2 && sum>0) {
-                    const bool inside=row_inside[r]==2||(row_inside[r] && to>=inside_from && to<inside_to);
-                    const float part=row_inside[r]==2?again_share:inside_share;
-                    for(int i=0;i<6;i++) if(name[i]>=0 && (far_names[l&1][name[i]] & (1u<<r))
-                            && ((inside && score[i]>=part*sum) || (!available && i==top)) && !here(to*NAMES+name[i])) {
-                        float value=score[i]/sum*row_reach[r];
-                        if(value>worth) worth=value,next=name[i];
-                    }
-                }
+static const char *parse_model_header(int which)
+{
+    const uint8_t *base = model_files[which].at;
+    const uint64_t *index = (const uint64_t *)base;
+    uint64_t length;
+    if (memcmp(base, "DS4PAGES", 8) || index[2] > 1022)
+        return describe_problem("%s is not a file of this pack", model_files[which].name);
+    header_cursor = base + 16384;
+    header_end = header_cursor + index[4];
+    if (parse_header_number(4) != 0x46554747 || parse_header_number(4) != 3)
+        return describe_problem("%s has no model header", model_files[which].name);
+    const uint64_t matrix_count = parse_header_number(8), fact_count = parse_header_number(8);
+    for (uint64_t i = 0; i < fact_count; i++) {
+        const char *name = parse_header_text(&length);
+        const uint32_t type = (uint32_t)parse_header_number(4);
+        remember_fact(name, length);
+        ignore_header_value(type);
+    }
+    const uint8_t *list = header_cursor;
+    for (uint64_t i = 0; i < matrix_count; i++) {   /* the data begin where the list ends */
+        parse_header_text(&length);
+        for (uint64_t skip = parse_header_number(4) * 8 + 12; skip; skip -= 4)
+            parse_header_number(4);
+    }
+    if (header_cursor >= header_end)
+        return describe_problem("the header of %s is cut short", model_files[which].name);
+    const uint64_t data = ((uint64_t)(header_cursor - base - 16384) + 16383) / 16384 * 16384;
+    header_cursor = list;
+    for (uint64_t i = 0; i < matrix_count; i++) {
+        const char *name = parse_header_text(&length);
+        uint64_t bytes = 1;
+        for (uint64_t dimensions = parse_header_number(4); dimensions; dimensions--)
+            bytes *= parse_header_number(8);
+        bytes *= parse_header_number(4) == 0 ? 4 : 2;
+        const uint8_t *from = locate_in_pack(base, data + parse_header_number(8));
+        if (from)
+            place_matrix(name, length, from, bytes);
+    }
+    return NULL;
+}
+
+/* NAME.idx says which matrix lies where in NAME.bin. */
+static const char *parse_matrix_list(int which, const char *list)
+{
+    char path[1200], line[256], name[128];
+    unsigned long long from, at;
+    int inputs, outputs;
+    snprintf(path, sizeof path, "%s/%s", model_folder, list);
+    FILE *file = fopen(path, "r");
+    if (!file)
+        return describe_problem("%s is missing: make deepseek-setup fetches it", path);
+    while (fgets(line, sizeof line, file)) {
+        GpuLocation *matrix = sscanf(line, "%llu %llu %d %d %127s", &from, &at, &inputs, &outputs, name) == 5
+            ? find_matrix_by_name(name, strlen(name)) : NULL;
+        if (matrix)
+            *matrix = (GpuLocation){model_files[which].b, at};
+    }
+    fclose(file);
+    return NULL;
+}
+
+static const char *map_model_file(int which)
+{
+    char path[1200];
+    struct stat facts;
+    snprintf(path, sizeof path, "%s/%s", model_folder, model_files[which].name);
+    const int file = open(path, O_RDONLY);
+    if (file < 0 || fstat(file, &facts))
+        return describe_problem("%s is missing: make deepseek-setup fetches it", path);
+    model_files[which].bytes = (uint64_t)facts.st_size;
+    model_files[which].at = mmap(NULL, model_files[which].bytes, PROT_READ, MAP_SHARED, file, 0);
+    close(file);
+    if (model_files[which].at == MAP_FAILED)
+        return describe_problem("%s: %s", path, strerror(errno));
+    if (which < DENSE)
+        return NULL;
+    model_files[which].b = [gpu_device newBufferWithBytesNoCopy:model_files[which].at
+                                                         length:(model_files[which].bytes + 16383) / 16384 * 16384
+                                                        options:MTLResourceStorageModeShared
+                                                    deallocator:nil];
+    return model_files[which].b ? NULL : describe_problem("the GPU does not take %s", path);
+}
+
+/* The files of the experts are read past the cache of macOS; the one of the phrases is not read ahead. */
+static const char *open_drive_files(void)
+{
+    char path[1200];
+    for (int layer = 0; layer <= LAYERS; layer++) {
+        if (layer < LAYERS)
+            snprintf(path, sizeof path, "%s/FIRwide/%02d.fir", model_folder, layer);
+        else
+            snprintf(path, sizeof path, "%s/engram_iq4nl.bin", model_folder);
+        const int file = open(path, O_RDONLY);
+        if (file < 0)
+            return describe_problem("%s is missing: make deepseek-setup fetches it", path);
+        fcntl(file, layer < LAYERS ? F_NOCACHE : F_RDAHEAD, layer < LAYERS);
+        *(layer < LAYERS ? &expert_files[layer] : &phrase_file) = file;
+    }
+    return NULL;
+}
+
+static const char *open_model_files(const char *model)
+{
+    const char *slash = strrchr(model, '/'), *problem;
+    snprintf(model_folder, sizeof model_folder, "%.*s", slash ? (int)(slash - model) : 1, slash ? model : ".");
+    gpu_device = MTLCreateSystemDefaultDevice();
+    gpu_task_queue = [gpu_device newCommandQueue];
+    if (!gpu_task_queue)
+        return "this Mac has no GPU for Metal";
+    work_address = mmap(NULL, LARGEST_WORK_SIZE, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE | MAP_NORESERVE, -1, 0);
+    if (work_address == MAP_FAILED)
+        return "no memory for the work of the GPU";
+    for (int i = 0; i < FILES; i++)
+        if ((problem = map_model_file(i)))
+            return problem;
+    if ((problem = parse_model_header(CORE)) || (problem = parse_model_header(SPARK)) ||
+        (problem = parse_matrix_list(DENSE, "dense/dense6_q4s8e.idx")) ||
+        (problem = parse_matrix_list(DRAFT, "dense/draft9_q4s8e.idx")))
+        return problem;
+    header_end = model_files[CORE].at + model_files[CORE].bytes;
+    if ((problem = build_vocabulary(parse_next_token_text)))
+        return problem;
+    return open_drive_files();
+}
+
+/* ======== OPERATIONS OF THE GPU ======== */
+
+/* An operation is a kernel, what is attached to it, and the threads that execute it. It waits until all
+   operations before it have finished. Those between begin_overlap() and end_overlap() touch different memory:
+   they wait only for what came before begin_overlap(), which may be called again to begin the next group. */
+static void begin_overlap(void)
+{
+    must_wait = may_overlap = true;
+}
+
+static void end_overlap(void)
+{
+    must_wait = true;
+    may_overlap = false;
+}
+
+static void begin_operation(int kernel)
+{
+    [gpu_operations setComputePipelineState:pipelines[kernel]];
+}
+
+static GpuLocation inside(GpuLocation location, uint64_t offset)
+{
+    location.at += offset;
+    return location;
+}
+
+/* These locations at successive indexes. */
+#define ATTACH(first_index, ...) \
+    attach_buffers(first_index, sizeof((GpuLocation[]){__VA_ARGS__}) / sizeof(GpuLocation), (GpuLocation[]){__VA_ARGS__})
+static void attach_buffers(int first_index, int count, const GpuLocation *locations)
+{
+    for (int i = 0; i < count; i++) {
+        [gpu_operations setBuffer:locations[i].b ?: work_buffer
+                           offset:locations[i].at
+                          atIndex:(NSUInteger)(first_index + i)];
+    }
+}
+
+#define ATTACH_NUMBERS(index, ...) attach_numbers(index, (uint32_t[]){__VA_ARGS__}, sizeof((uint32_t[]){__VA_ARGS__}))
+static void attach_numbers(int index, const void *numbers, size_t size)
+{
+    [gpu_operations setBytes:numbers length:size atIndex:(NSUInteger)index];
+}
+
+static uint32_t float_as_bits(float number)
+{
+    uint32_t bits;
+    memcpy(&bits, &number, 4);
+    return bits;
+}
+
+static void attach_scratch(uint32_t size)
+{
+    [gpu_operations setThreadgroupMemoryLength:size atIndex:0];
+}
+
+static void insert_barrier(void)
+{
+    if (must_wait && !list_is_empty)
+        [gpu_operations memoryBarrierWithScope:MTLBarrierScopeBuffers];
+    must_wait = !may_overlap;
+    list_is_empty = false;
+}
+
+static void execute_groups(uint64_t x, uint64_t y, uint64_t z, uint64_t group_x, uint64_t group_y)
+{
+    insert_barrier();
+    [gpu_operations dispatchThreadgroups:MTLSizeMake(x, y, z) threadsPerThreadgroup:MTLSizeMake(group_x, group_y, 1)];
+}
+
+static void execute_threads(uint64_t x, uint64_t y, uint64_t group_x)
+{
+    insert_barrier();
+    [gpu_operations dispatchThreads:MTLSizeMake(x, y, 1) threadsPerThreadgroup:MTLSizeMake(group_x, 1, 1)];
+}
+
+/* The number of groups stands in a list that the processor writes while the GPU is already at work. */
+static void execute_groups_from_list(GpuLocation list, uint64_t group_x, uint64_t group_y)
+{
+    insert_barrier();
+    [gpu_operations dispatchThreadgroupsWithIndirectBuffer:list.b ?: work_buffer
+                                      indirectBufferOffset:list.at
+                                     threadsPerThreadgroup:MTLSizeMake(group_x, group_y, 1)];
+}
+
+/* ---- operations that many parts of the model need */
+
+/* The kernels for two to six rows stand one behind the other in KERNEL_LIST. Every team of 32 threads computes eight outputs for up to four rows,
+   four for more. */
+#define FOR_ROWS(kernel_for_2, rows) (kernel_for_2 + (int)(rows) - 2)
+static uint32_t outputs_at_once(uint32_t rows)
+{
+    return rows < 5 ? 8 : 4;
+}
+
+/* y = matrix * x for some rows. 'sharing': two teams compute the same outputs from half of the inputs each. */
+static void multiply_rows(int kernel_for_2, uint32_t inputs, uint32_t outputs, GpuLocation matrix, GpuLocation x, GpuLocation y, uint32_t rows,
+    uint32_t teams, uint32_t sharing)
+{
+    begin_operation(FOR_ROWS(kernel_for_2, rows));
+    ATTACH_NUMBERS(0, inputs, outputs);
+    ATTACH(1, matrix, x, y);
+    attach_scratch(1024);
+    execute_groups(outputs / (teams / sharing * outputs_at_once(rows)), 1, 1, 32, teams);
+}
+
+/* The same for matrices that are not in four bits. */
+static void multiply_plain_rows(int kernel_for_2, uint32_t inputs, uint32_t outputs, GpuLocation matrix, GpuLocation x, GpuLocation y, uint32_t rows, uint32_t teams)
+{
+    begin_operation(FOR_ROWS(kernel_for_2, rows));
+    ATTACH_NUMBERS(0, inputs, outputs);
+    ATTACH(1, matrix, x, y);
+    attach_scratch(1024);
+    execute_groups(outputs / (rows == 2 ? 4 : 2), 1, 1, 32, teams);
+}
+
+/* y = x / rms(x) * weight. NORMALIZE_WITH_HALVES writes y in half precision as well. */
+static void normalize_rows(int kernel, GpuLocation x, uint32_t width, GpuLocation weight, GpuLocation y, GpuLocation halves, uint32_t rows)
+{
+    begin_operation(kernel);
+    ATTACH_NUMBERS(0, width);
+    ATTACH(1, x, weight, y, halves);
+    attach_scratch(128);
+    execute_groups(rows, 1, 1, width < ROW_WIDTH ? width / 4 : 1024, 1);
+}
+
+static const float *rotation_speeds(int layer)
+{
+    return layer < 2 || layer >= LAYERS ? early_layer_speeds : later_layer_speeds;
+}
+
+/* Turns pairs of numbers by an angle that grows with the position: the first row has this position, and every next one 'step' more. */
+static void turn_by_position(GpuLocation x, uint32_t width, uint32_t heads, int position, uint32_t step, uint32_t rows, bool is_back, const float *speeds)
+{
+    uint32_t numbers[37] = {width, heads, (uint32_t)position, step, is_back};
+    memcpy(numbers + 5, speeds, 128);
+    begin_operation(TURN_BY_POSITION);
+    attach_numbers(0, numbers, sizeof numbers);
+    ATTACH(1, x);
+    execute_groups(heads, rows, 1, 32, 1);
+}
+
+/* The model was trained with fewer bits here than a float has: 1 for keys and values, 2 for search keys and queries, 3 for memories. */
+static void reduce_precision(GpuLocation x, uint32_t width, uint32_t rows, uint32_t format)
+{
+    begin_operation(REDUCE_PRECISION);
+    ATTACH_NUMBERS(0, width, rows, format);
+    ATTACH(1, x);
+    execute_groups(width / (format == 3 ? 16 : 32), rows, 1, 32, 1);
+}
+
+static void replicate_gpu_memory(GpuLocation from, GpuLocation to, uint32_t numbers)
+{
+    begin_operation(REPLICATE);
+    ATTACH(0, from, to);
+    execute_threads(numbers, 1, 256);
+}
+
+static void convert_to_halves(GpuLocation x, GpuLocation y, uint64_t numbers)
+{
+    begin_operation(CONVERT_TO_HALVES);
+    ATTACH(0, x, y);
+    execute_threads(numbers / 4, 1, 256);
+}
+
+/* ---- corrections: every dense matrix has directions beside it that tuning has added. First, beside the matrix, how
+   far a row lies along them; then, behind it, what the result gets for that. */
+static bool is_corrected(int layer)
+{
+    return layer >= 6 && layer < LAYERS;
+}
+
+static GpuLocation correction_amounts(int which)
+{
+    return inside(correction_amount_rows, (uint64_t)which * PAGE_ROWS * 64);
+}
+
+static GpuLocation correction_directions(int layer, int which)
+{
+    const uint32_t *shape = correction_shapes[which];
+    return is_corrected(layer) ? inside(correction_vectors[layer], (shape[3] + shape[0] * shape[2]) * 4ull) : layer_output;
+}
+
+static void compute_correction_amounts(int layer, int which, GpuLocation x, uint32_t rows)
+{
+    const uint32_t *shape = correction_shapes[which];
+    if (!is_corrected(layer))
+        return;
+    begin_operation(MEASURE_DIRECTIONS);
+    ATTACH_NUMBERS(0, shape[0], shape[1], shape[2]);
+    ATTACH(1, x, inside(correction_vectors[layer], shape[3] * 4), correction_amounts(which));
+    attach_scratch(128);
+    execute_groups(shape[2], rows, 1, 256, 1);
+}
+
+static void apply_corrections(int layer, int which, GpuLocation y, uint32_t rows)
+{
+    const uint32_t *shape = correction_shapes[which];
+    if (!is_corrected(layer))
+        return;
+    begin_operation(ADD_CORRECTIONS);
+    ATTACH_NUMBERS(0, shape[0], shape[1], shape[2]);
+    ATTACH(1, correction_amounts(which), correction_directions(layer, which), y);
+    execute_threads(shape[1], rows, 256);
+}
+
+/* ---- steering: what an answer says along the direction of its layer is taken out */
+static void subtract_direction(GpuLocation directions, int layer, uint32_t rows, float strength)
+{
+    if (strength == 0)
+        return;
+    begin_operation(ADD_DIRECTION);
+    ATTACH_NUMBERS(0, float_as_bits(-strength));
+    ATTACH(1, inside(directions, (uint64_t)layer * ROW_WIDTH * 4), layer_output);
+    attach_scratch(128);
+    execute_groups(rows, 1, 1, 1024, 1);
+}
+
+static bool has_curved_steering(int layer)
+{
+    return curved_strength != 0 && layer >= 14 && layer < 38;
+}
+
+static bool has_steering(int layer)
+{
+    return has_curved_steering(layer) || (steering_strength != 0 && layer >= 14);
+}
+
+static void steer_answers(int layer, uint32_t rows, bool is_page)
+{
+    if (!has_steering(layer))
+        return;
+    if (!has_curved_steering(layer)) {
+        subtract_direction(steering_directions, layer, rows, steering_strength);
+        return;
+    }
+    begin_operation(SUBTRACT_CURVED_DIRECTION);
+    ATTACH_NUMBERS(0, (uint32_t)layer - 14, is_page, float_as_bits(curved_strength), float_as_bits(steering_strength));
+    ATTACH(1, layer_output, attention_middle, (GpuLocation){curved_factors, 0}, steering_directions);
+    execute_groups(rows, 1, 1, 256, 1);
+}
+
+/* ---- tasks: the GPU executes the first operations while the next ones are still being written. Nobody else holds
+   a task, so it needs a pool to be released from. */
+static double current_milliseconds(void)
+{
+    return (double)clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1e6;
+}
+
+/* What the operations of a list have written is visible to the processor when the list ends. */
+static void begin_operation_list(void)
+{
+    @autoreleasepool {
+        [gpu_operations endEncoding];
+        gpu_operations = [gpu_task computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+    }
+    list_is_empty = true;
+}
+
+static void begin_gpu_task(void)
+{
+    @autoreleasepool {
+        gpu_task = [gpu_task_queue commandBufferWithUnretainedReferences];
+        gpu_operations = [gpu_task computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+    }
+    list_is_empty = true;
+}
+
+static void send_gpu_task(void)
+{
+    @autoreleasepool {
+        [gpu_operations endEncoding];
+        [gpu_task commit];
+    }
+    sent_gpu_tasks[sent_gpu_task_count++ % 64] = gpu_task;
+    begin_gpu_task();
+}
+
+/* Whoever keeps a task keeps the memory it was sent with. */
+static void forget_finished_gpu_tasks(void)
+{
+    for (int i = 0; i < 2; i++) {
+        [page_router_task[i] waitUntilCompleted];
+        [page_expert_task[i] waitUntilCompleted];
+        page_router_task[i] = page_expert_task[i] = nil;
+    }
+    for (int i = 0; i < 64; i++)
+        sent_gpu_tasks[i] = nil;
+    sent_gpu_task_count = 0;
+}
+
+/* ---- the flag: the GPU waits until it has reached a number. A layer's number is its ticket: 2 * ticket + 1 says that
+   the lists of its experts are written, 2 * ticket + 2 that the last one has arrived. */
+static void tell_gpu(uint32_t number)
+{
+    gpu_flag_value = number;
+    __atomic_store_n(cpu_address(gpu_flag), number, __ATOMIC_RELEASE);
+    __asm__ volatile("sev");
+}
+
+/* The last thing a program does that ends. Every layer that has been sent waits there for this processor, and a dead
+   one never answers: the GPU would hold the dead program and its memory for minutes. */
+static void unblock_gpu(void)
+{
+    __atomic_store_n(cpu_address(gpu_flag), gpu_flag_value + (1u << 30), __ATOMIC_RELEASE);
+}
+
+/* What has to be done however the program ends, by exit or by a signal. A deed may only do what a signal handler may. */
+static void do_last_deeds(void)
+{
+    for (int i = 0; i < last_deed_count; i++)
+        last_deeds[i]();
+}
+
+static void do_last_deeds_and_end(int signal_number)
+{
+    do_last_deeds();
+    signal(signal_number, SIG_DFL);
+    raise(signal_number);
+}
+
+void ds4_at_the_end(void (*deed)(void))
+{
+    struct sigaction present;
+    last_deeds[last_deed_count++] = deed;
+    if (last_deed_count > 1)
+        return;
+    atexit(do_last_deeds);
+    for (int i = 0; i < 4; i++)
+        if (!sigaction(ending_signals[i], NULL, &present) && present.sa_handler == SIG_DFL)
+            signal(ending_signals[i], do_last_deeds_and_end);
+}
+
+static void append_wait_for_flag(uint32_t number)
+{
+    begin_operation(WAIT_FOR_FLAG);
+    ATTACH_NUMBERS(0, number, 1u << 30);
+    ATTACH(1, gpu_flag, gpu_flag_echo);
+    execute_threads(32, 1, 32);
+}
+
+/* ---- the shared expert, and the inputs of the others cut into bits */
+static void cut_rows_into_bit_planes(uint32_t rows, uint32_t planes, bool is_odd)
+{
+    begin_operation(CUT_INTO_BIT_PLANES);
+    ATTACH_NUMBERS(0, rows, ROW_WIDTH, planes, is_odd);
+    ATTACH(1, normalized_row, bit_planes_a, bit_planes_b);
+    execute_threads(ROW_WIDTH * (uint64_t)rows, 1, 256);
+}
+
+static void apply_shared_gate(int layer, uint32_t rows, GpuLocation gate, GpuLocation up, GpuLocation product, GpuLocation halves, bool with_corrections)
+{
+    begin_operation(APPLY_GATE);
+    ATTACH_NUMBERS(0, with_corrections);
+    ATTACH(1, gate, up, product, halves, correction_amounts(L_GATE), correction_amounts(L_UP), correction_directions(layer, L_GATE),
+        correction_directions(layer, L_UP));
+    execute_threads(EXPERT_WIDTH, rows, 256);
+}
+
+/* ---- the experts: the GPU names six of 384 for every row, and the processor writes lists of them: those that lie in
+   memory, and those that the drive brings meanwhile. With a ticket the answer goes to the processor as a letter. */
+static void append_router(int layer, uint32_t rows, uint32_t ticket, bool is_picture, GpuLocation scores, GpuLocation probabilities, GpuLocation experts,
+    GpuLocation weights, GpuLocation is_later_token)
+{
+    begin_operation(CHOOSE_EXPERTS);
+    ATTACH_NUMBERS(0, is_picture ? 0 : first_token_experts[layer], ticket, rows);
+    ATTACH(1, scores, is_picture ? router_bias_picture[layer] : router_bias[layer], probabilities, experts, weights, is_later_token, router_mailbox);
+    execute_groups(rows, 1, 1, EXPERTS_PER_LAYER, 1);
+}
+
+static void append_expert_operations(int layer, uint32_t rows, uint32_t ticket)
+{
+    const uint64_t addresses = (uint64_t)layer * EXPERTS_PER_LAYER * 8;
+    append_wait_for_flag(2 * ticket + 1);
+    for (uint64_t turn = 0; turn < 2; turn++) {
+        const GpuLocation list = inside(expert_work_lists, (ticket % TICKET_TOTAL * 2ull + turn) * WORK_LIST_LENGTH * 4);
+        begin_overlap();
+        begin_operation(rows == 2 ? EXPERT_GATES_2 : EXPERT_GATES_4);
+        ATTACH(0, inside(gate_addresses, addresses), inside(up_addresses, addresses), chosen_experts, chosen_weights, bit_planes_a, bit_planes_b, list,
+            expert_middle);
+        attach_scratch(rows == 2 ? 2560 : 5120);
+        execute_groups_from_list(inside(list, 48), 32, 5);
+        if (!turn)
+            apply_corrections(layer, L_DOWN, combined_row, rows);
+        begin_overlap();
+        begin_operation(MULTIPLY_EXPERTS_DOWN);
+        ATTACH(0, expert_middle, list, inside(down_addresses, addresses), expert_outputs_b);
+        attach_scratch(32768);
+        execute_groups_from_list(inside(list, 16), 512, 1);
+        if (!turn)
+            append_wait_for_flag(2 * ticket + 2);
+    }
+    end_overlap();
+    begin_operation(ADD_SIX_EXPERTS);
+    ATTACH(0, chosen_experts, inside(down_addresses, addresses), expert_outputs_b, combined_row, layer_output);
+    execute_groups(ROW_WIDTH / 128, rows, 1, 32, 6);
+    subtract_direction(user_directions, layer, rows, user_expert_strength);
+}
+
+/* ======== SHELVES AND DELIVERIES ======== */
+
+/* A demand fades within some thirty rows. */
+static float compute_recent_demand(int expert)
+{
+    uint32_t age = generated_row_count - recent_demand_time[expert];
+    return age < 256 ? recent_demand[expert] * demand_decay[age] : 0;
+}
+
+/* An expert is as useful as the share of a row it usually carries, and a tenth of what the last
+   rows asked of it. */
+static float compute_usefulness(int expert)
+{
+    return fminf(1, usual_demand[expert] + .1f * compute_recent_demand(expert));
+}
+
+static bool has_shelf_slot(int expert)
+{
+    return slot_of_expert[expert] >= 0;
+}
+
+static uint8_t *address_of_slot(int slot)
+{
+    return shelf_address[slot / EXPERTS_PER_SHELF] + (size_t)(slot % EXPERTS_PER_SHELF) * EXPERT_BYTES;
+}
+
+/* Tells the GPU where an expert lies; slot -1: nowhere. */
+static void publish_expert_address(int expert, int slot)
+{
+    uint64_t address = 0;
+    if (slot >= 0)
+        address = shelf_gpu_address[slot / EXPERTS_PER_SHELF] + (uint64_t)(slot % EXPERTS_PER_SHELF) * EXPERT_BYTES;
+    ((uint64_t *)cpu_address(gate_addresses))[expert] = address;
+    ((uint64_t *)cpu_address(up_addresses))[expert] = address ? address + GATE_BYTES : 0;
+    ((uint64_t *)cpu_address(down_addresses))[expert] = address ? address + 2 * GATE_BYTES : 0;
+}
+
+static void occupy_slot(int slot, int expert)
+{
+    int rank = rank_of_expert[expert];
+    expert_in_slot[slot] = expert;
+    slot_of_expert[expert] = slot;
+    shelved_ranks[rank / 64] |= 1ull << rank % 64;
+}
+
+static void vacate_slot(int slot)
+{
+    int expert = expert_in_slot[slot];
+    if (expert < 0)
+        return;
+    int rank = rank_of_expert[expert];
+    expert_in_slot[slot] = -1;
+    slot_of_expert[expert] = -1;
+    shelved_ranks[rank / 64] &= ~(1ull << rank % 64);
+    publish_expert_address(expert, -1);
+    if (shared_shelves)
+        shared_shelves->expert_in_slot[slot] = -1;
+    vacant_slots[vacant_slot_count++] = slot;
+}
+
+/* From the expert with the lowest usual demand upwards. Nobody is less useful than his usual demand,
+   so the search ends as soon as that alone exceeds the best candidate. */
+static int find_least_useful_slot(void)
+{
+    int least_useful = -1;
+    float lowest = INFINITY;
+    for (int group = EXPERT_TOTAL / 64 - 1; group >= 0; group--) {
+        for (uint64_t ranks = shelved_ranks[group]; ranks;) {
+            int highest = 63 - __builtin_clzll(ranks);
+            int expert = experts_by_rank[64 * group + highest], slot = slot_of_expert[expert];
+            ranks ^= 1ull << highest;
+            if (usual_demand[expert] >= lowest)
+                return least_useful;
+            if (slot & ON_ITS_WAY || slot_last_needed[slot] >= oldest_busy_clock)
+                continue;
+            float usefulness = compute_usefulness(expert);
+            if (usefulness < lowest) {
+                lowest = usefulness;
+                least_useful = slot;
             }
         }
-        for (;;) { int e = 0; for (int i = 1; i < NAMES; i++) if (claim[i] > claim[e]) e = i; if (claim[e] < sight_floor * price * price || lines_of[URGENT] >= sight_queue) break; foresee(to, e); claim[e] = 0; }
     }
-    if (next>=0 && lines_of[URGENT]<2 && !here((l+2)*NAMES+next)) {
-        foresee(l+2,next);
-    }
-    bring();
+    return least_useful;
 }
-static double heard_at, usual[LAYERS + 1][ROWS + 1]; static int run_of; static bool awake, slept, unsure; static uint64_t overslept, naps;
-int ds4_idle_fd = -1; void (*ds4_idle_soon)(void); int (*ds4_spare)(void); bool ds4_keys;
-static const struct aiocb *in_progress[FLYING];
-static const struct timespec service_again = {0, 4000000};
-static void rest(void) {
-    if (ds4_idle_soon) ds4_idle_soon();
-    if (open_missing && !awake) {
-        int count=0;
-        for(int i=0; i<FLYING; i++) if(flying[i].asked && flying[i].kind==URGENT) in_progress[count++]=&flying[i].io;
-        if(count) {
-            aio_suspend(in_progress,count,&service_again);
-            slept=true;
+
+static int obtain_slot(void)
+{
+    if (!vacant_slot_count) {
+        int slot = find_least_useful_slot();
+        if (slot < 0)
+            abort_with_message("no expert can give up its slot");
+        vacate_slot(slot);
+    }
+    return vacant_slots[--vacant_slot_count];
+}
+
+static int find_most_useful_absent_expert(void)
+{
+    for (int group = 0; group < EXPERT_TOTAL / 64; group++)
+        if (~shelved_ranks[group])
+            return experts_by_rank[64 * group + __builtin_ctzll(~shelved_ranks[group])];
+    return -1;
+}
+
+/* ---- lending: an idle engine lets macOS take its shelves without writing them to the swap file */
+static void lend_shelves(void)
+{
+    if (shelves_are_lent || shared_shelves)
+        return;
+    shelves_are_lent = true;
+    lending_count++;
+    for (int shelf = 0; shelf < slot_count / EXPERTS_PER_SHELF; shelf++)
+        [shelf_buffer[shelf] setPurgeableState:MTLPurgeableStateVolatile];
+}
+
+static double compute_swapped_out_memory(void)
+{
+    long pages = 0;
+    for (int shelf = 0; shelf < slot_count / EXPERTS_PER_SHELF; shelf++) {
+        if (mincore(shelf_address[shelf], (size_t)EXPERTS_PER_SHELF * EXPERT_BYTES, page_states))
+            continue;
+        for (size_t page = 0; page < sizeof page_states; page++)
+            pages += !(page_states[page] & MINCORE_INCORE);
+    }
+    return (double)pages * 16384 / GIBIBYTE;
+}
+
+static void reclaim_shelves(void)
+{
+    if (!shelves_are_lent)
+        return;
+    shelves_are_lent = false;
+    double begun = current_milliseconds();
+    if (lending_figures_wanted) {
+        double swapped_out = compute_swapped_out_memory();
+        swapped_out_total += swapped_out;
+        swapped_out_most = fmax(swapped_out_most, swapped_out);
+    }
+    for (int shelf = 0; shelf < slot_count / EXPERTS_PER_SHELF; shelf++) {
+        if ([shelf_buffer[shelf] setPurgeableState:MTLPurgeableStateNonVolatile] != MTLPurgeableStateEmpty)
+            continue;
+        experts_lost_by_lending += EXPERTS_PER_SHELF;
+        for (int slot = shelf * EXPERTS_PER_SHELF; slot < (shelf + 1) * EXPERTS_PER_SHELF; slot++)
+            vacate_slot(slot);
+    }
+    reclaimed_time = current_milliseconds();
+    reclaiming_ms += reclaimed_time - begun;
+}
+
+/* The first work behind a lending is done. */
+static void note_first_activity(void)
+{
+    if (reclaimed_time)
+        first_activity_ms += current_milliseconds() - reclaimed_time;
+    reclaimed_time = 0;
+}
+
+/* ---- deliveries */
+static bool collect_deliveries(void);
+static void begin_waiting_deliveries(bool is_idle);
+
+static Delivery *active_delivery(int position)
+{
+    return &deliveries[delivery_order[position]];
+}
+
+static void retire_delivery(int position)
+{
+    int number = delivery_order[position];
+    delivery_count[deliveries[number].urgency]--;
+    delivery_order[position] = delivery_order[--active_delivery_count];
+    delivery_order[active_delivery_count] = number;
+}
+
+static void cancel_delivery(int position)
+{
+    int slot = active_delivery(position)->slot;
+    retire_delivery(position);
+    vacate_slot(slot);
+}
+
+static bool cancel_waiting_filler(void)
+{
+    for (int position = active_delivery_count; position-- > 0;) {
+        Delivery *delivery = active_delivery(position);
+        if (delivery->urgency == FILLER && !delivery->requested_bytes) {
+            cancel_delivery(position);
+            return true;
+        }
+    }
+    return false;
+}
+
+/* Returns false when the drive has nothing to do. */
+static bool wait_for_drive(void)
+{
+    int count = 0;
+    for (int position = 0; position < active_delivery_count; position++)
+        if (active_delivery(position)->requested_bytes)
+            requested_deliveries[count++] = &active_delivery(position)->request;
+    if (count)
+        aio_suspend(requested_deliveries, count, &drive_patience);
+    return count > 0;
+}
+
+/* The only way from the drive into a slot: whatever takes it finds the shelves reclaimed. */
+static void bring_expert(int expert, int urgency, int layer)
+{
+    reclaim_shelves();
+    while (active_delivery_count == DELIVERY_TOTAL && !cancel_waiting_filler()) {
+        begin_waiting_deliveries(false);
+        wait_for_drive();
+        collect_deliveries();
+    }
+    int number = delivery_order[active_delivery_count++], slot = obtain_slot();
+    occupy_slot(slot, expert);
+    slot_of_expert[expert] |= ON_ITS_WAY;
+    slot_last_needed[slot] = layer_clock - (urgency != URGENT);
+    delivery_of_slot[slot] = number;
+    delivery_count[urgency]++;
+    experts_brought++;
+    deliveries[number].expert = expert;
+    deliveries[number].slot = slot;
+    deliveries[number].urgency = urgency;
+    deliveries[number].needed_by_layer = layer;
+    deliveries[number].sequence_number = ++deliveries_begun;
+    deliveries[number].received_bytes = deliveries[number].requested_bytes = 0;
+}
+
+static Delivery *delivery_of_expert(int expert)
+{
+    return &deliveries[delivery_of_slot[slot_of_expert[expert] & ~ON_ITS_WAY]];
+}
+
+/* Somebody waits for it now. */
+static void hasten_delivery(int expert, int layer)
+{
+    Delivery *delivery = delivery_of_expert(expert);
+    delivery_count[delivery->urgency]--;
+    delivery_count[URGENT]++;
+    delivery->urgency = URGENT;
+    if (layer < delivery->needed_by_layer)
+        delivery->needed_by_layer = layer;
+}
+
+/* Nobody waits for it any more: what has begun arrives when the drive has nothing better to do. */
+static void postpone_delivery(int position)
+{
+    Delivery *delivery = active_delivery(position);
+    slot_last_needed[delivery->slot] = 0;
+    if (!delivery->requested_bytes &&
+        (!delivery->received_bytes || delivery_count[FILLER] >= UNFINISHED_FILLER_LIMIT)) {
+        cancel_delivery(position);
+        return;
+    }
+    delivery_count[delivery->urgency]--;
+    delivery_count[FILLER]++;
+    delivery->urgency = FILLER;
+}
+
+/* Returns false when the drive takes no more requests at a time. */
+static bool begin_delivery(Delivery *delivery, uint32_t most_bytes)
+{
+    uint32_t bytes = EXPERT_BYTES - delivery->received_bytes;
+    if (bytes > most_bytes)
+        bytes = most_bytes;
+    memset(&delivery->request, 0, sizeof delivery->request);
+    delivery->request.aio_fildes = expert_files[delivery->expert / EXPERTS_PER_LAYER];
+    delivery->request.aio_offset =
+        (off_t)(delivery->expert % EXPERTS_PER_LAYER) * EXPERT_BYTES + delivery->received_bytes;
+    delivery->request.aio_buf = address_of_slot(delivery->slot) + delivery->received_bytes;
+    delivery->request.aio_nbytes = bytes;
+    delivery->request.aio_sigevent.sigev_notify = SIGEV_NONE;
+    if (aio_read(&delivery->request)) {
+        if (errno == EAGAIN)
+            return false;
+        abort_with_message("the drive refuses a request: %s", strerror(errno));
+    }
+    delivery->requested_bytes = bytes;
+    bytes_brought += bytes;
+    return true;
+}
+
+static bool precedes(const Delivery *a, const Delivery *b)
+{
+    if (a->needed_by_layer != b->needed_by_layer)
+        return a->needed_by_layer < b->needed_by_layer;
+    return a->sequence_number < b->sequence_number;
+}
+
+/* While tokens are generated: two requests at a time, the most urgent first. What only a later layer
+   needs comes in pieces, so that the current layer never waits long behind it. */
+static void begin_most_urgent_deliveries(void)
+{
+    int requested = 0;
+    for (int position = 0; position < active_delivery_count; position++)
+        requested += active_delivery(position)->urgency == URGENT && active_delivery(position)->requested_bytes;
+    for (; requested < 2; requested++) {
+        Delivery *first = NULL;
+        for (int position = 0; position < active_delivery_count; position++) {
+            Delivery *delivery = active_delivery(position);
+            if (delivery->urgency == URGENT && !delivery->requested_bytes && (!first || precedes(delivery, first)))
+                first = delivery;
+        }
+        if (!first || !begin_delivery(first, first->needed_by_layer > current_layer ? EARLY_PIECE_BYTES : EXPERT_BYTES))
             return;
+    }
+}
+
+static void begin_waiting_deliveries(bool is_idle)
+{
+    while (vacant_slot_count > SLOTS_LEFT_VACANT && delivery_count[FILLER] < (is_idle ? 4 : 3) &&
+           delivery_count[URGENT] + delivery_count[EARLY] < DELIVERY_TOTAL / 2)
+        bring_expert(find_most_useful_absent_expert(), FILLER, LAYERS);
+    if (delivery_count[URGENT] && !is_ingesting_pages) {
+        begin_most_urgent_deliveries();
+        return;
+    }
+    int urgency = delivery_count[URGENT] ? URGENT : delivery_count[EARLY] ? EARLY : FILLER;
+    uint32_t most_bytes = urgency == URGENT || is_idle ? EXPERT_BYTES : FILLER_PIECE_BYTES;
+    for (int position = 0; position < active_delivery_count; position++) {
+        Delivery *delivery = active_delivery(position);
+        if (delivery->urgency == urgency && !delivery->requested_bytes && !begin_delivery(delivery, most_bytes))
+            return;
+    }
+}
+
+/* The last expert the GPU stood for has arrived. */
+static void handle_arrival(int expert)
+{
+    int name = expert % EXPERTS_PER_LAYER;
+    if (expert / EXPERTS_PER_LAYER != current_layer || !missing_expert_count || !is_awaited[name])
+        return;
+    is_awaited[name] = false;
+    if (--missing_expert_count || is_ingesting_pages)
+        return;
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    tell_gpu(2 * ticket_number + 2);
+    ticket_number++;
+    current_layer++;
+    last_event_time = current_milliseconds();
+    waiting_ms += last_event_time - waiting_since;
+    was_released = true;
+    has_slept = false;
+}
+
+static bool collect_deliveries(void)
+{
+    bool has_news = false;
+    for (int position = active_delivery_count; position-- > 0;) {
+        Delivery *delivery = active_delivery(position);
+        int problem = delivery->requested_bytes ? aio_error(&delivery->request) : EINPROGRESS;
+        if (problem == EINPROGRESS)
+            continue;
+        if (problem || aio_return(&delivery->request) != delivery->requested_bytes)
+            abort_with_message("the drive did not deliver expert %d of layer %d: %s", delivery->expert % EXPERTS_PER_LAYER,
+                delivery->expert / EXPERTS_PER_LAYER, strerror(problem));
+        has_news = true;
+        delivery->received_bytes += delivery->requested_bytes;
+        delivery->requested_bytes = 0;
+        if (delivery->received_bytes < EXPERT_BYTES) {
+            if (delivery->urgency == FILLER && delivery_count[FILLER] > UNFINISHED_FILLER_LIMIT)
+                cancel_delivery(position);
+            continue;
+        }
+        retire_delivery(position);
+        slot_of_expert[delivery->expert] = delivery->slot;
+        publish_expert_address(delivery->expert, delivery->slot);
+        if (shared_shelves)
+            shared_shelves->expert_in_slot[delivery->slot] = delivery->expert;
+        handle_arrival(delivery->expert);
+    }
+    return has_news;
+}
+
+/* What the drive still has to bring until this expert is there: 1 is a whole expert, and more counts as 1. */
+static float compute_undelivered_share(int expert)
+{
+    const Delivery *wanted = delivery_of_expert(expert);
+    float experts = 0;
+    if (wanted->urgency != URGENT)
+        return 1;
+    for (int position = 0; position < active_delivery_count && experts < 1; position++) {
+        const Delivery *delivery = active_delivery(position);
+        if (delivery->urgency == URGENT &&
+            (delivery == wanted || delivery->requested_bytes || precedes(delivery, wanted)))
+            experts += 1 - (delivery->received_bytes + .5f * delivery->requested_bytes) / EXPERT_BYTES;
+    }
+    return fminf(1, experts);
+}
+
+/* one_thread.c calls this whenever every part of the program waits. Returns the milliseconds after which
+   it wants to be called again, -1: only when something happens. */
+static int maintain_shelves_while_idle(void)
+{
+    double now = current_milliseconds();
+    if (ds4_keys && now - last_activity_time > 1000) {   /* somebody types, or a client has come */
+        last_activity_time = now;
+        reclaim_shelves();
+        send_gpu_task();
+    }
+    ds4_keys = false;
+    if (active_delivery_count || vacant_slot_count > SLOTS_LEFT_VACANT) {
+        collect_deliveries();
+        begin_waiting_deliveries(true);
+        return 1;
+    }
+    if (shelves_are_lent || shared_shelves)
+        return -1;
+    if (now - last_activity_time < 2000)
+        return (int)(2001 - (now - last_activity_time));
+    lend_shelves();
+    return -1;
+}
+
+/* ======== THE MEMORY OF THIS MAC: 64 GB for everybody. An engine that took too much has stopped the whole
+   machine twice, so this part gives back early and ends the program before the cliff. ======== */
+
+static uint64_t obtain_macos_number(const char *name)
+{
+    uint64_t number = 0;
+    size_t size = sizeof number;
+    if (sysctlbyname(name, &number, &size, NULL, 0))
+        return 0;
+    return size == 4 ? *(uint32_t *)&number : number;
+}
+
+static void observe_memory(void)
+{
+    vm_statistics64_data_t pages;
+    mach_msg_type_number_t count = HOST_VM_INFO64_COUNT;
+    struct xsw_usage swap = {0};
+    size_t size = sizeof swap;
+    const double page = (double)vm_kernel_page_size / GIBIBYTE;
+    if (!mac_host)
+        mac_host = mach_host_self();
+    if (host_statistics64(mac_host, HOST_VM_INFO64, (host_info64_t)&pages, &count))
+        return;
+    sysctlbyname("vm.swapusage", &swap, &size, NULL, 0);
+    memory_figures.all = (double)obtain_macos_number("hw.memsize") / GIBIBYTE;
+    memory_figures.wired = pages.wire_count * page;
+    memory_figures.squeezed = pages.compressor_page_count * page;
+    memory_figures.anonymous = pages.internal_page_count * page;
+    memory_figures.free = pages.free_count * page;
+    memory_figures.files = pages.external_page_count * page;
+    memory_figures.reusable = (double)obtain_macos_number("vm.page_reusable_count") * page;
+    memory_figures.swapped = (double)swap.xsu_used / GIBIBYTE;
+    memory_figures.pressure = (int)obtain_macos_number("kern.memorystatus_vm_pressure_level");
+}
+
+/* Every engine of ours takes this lock. */
+static void forbid_second_engine(void)
+{
+    char path[1100], owner[200] = "";
+    const struct passwd *user = getpwuid(getuid());
+    struct flock lock = {.l_type = F_WRLCK, .l_whence = SEEK_SET};
+    snprintf(path, sizeof path, "%s/Library/Caches/ds4m1", user ? user->pw_dir : ".");
+    mkdir(path, 0755);
+    strlcat(path, "/engine.lock", sizeof path);
+    lock_file = open(path, O_RDWR | O_CREAT | O_CLOEXEC, 0644);
+    if (lock_file < 0 || fcntl(lock_file, F_SETLK, &lock)) {
+        if (lock_file >= 0)
+            pread(lock_file, owner, sizeof owner - 1, 0);
+        owner[strcspn(owner, "\n")] = 0;
+        fprintf(stderr, "The engine already runs (%s). This Mac has room for one.\n", owner);
+        _exit(75);
+    }
+    int length = snprintf(owner, sizeof owner, "pid %d %s\n", (int)getpid(), getprogname());
+    ftruncate(lock_file, 0);
+    pwrite(lock_file, owner, (size_t)length, 0);
+}
+
+static double compute_spare_memory(void)
+{
+    return memory_figures.all - memory_figures.wired - memory_figures.squeezed -
+           fmax(0, memory_figures.anonymous - memory_figures.reusable) - ALWAYS_FREE_GIB;
+}
+
+/* The slots this Mac can afford beside the other needs of the engine, given in GiB. */
+static int compute_affordable_slots(double other_needs)
+{
+    observe_memory();
+    swap_at_start = memory_figures.swapped;
+    double spare = compute_spare_memory() - other_needs;
+    return spare > 0 ? (int)(spare * GIBIBYTE / EXPERT_BYTES) / EXPERTS_PER_SHELF * EXPERTS_PER_SHELF : 0;
+}
+
+/* ---- --keep-experts on: a caretaker process waits for the end of the program, gives the memory back after
+   six hours or as soon as it gets scarce, and leaves it to the next start before that. */
+static const char *shared_memory_name(int shelf)
+{
+    snprintf(shared_memory_path, sizeof shared_memory_path, "/ds4-e2-%d-%d", (int)getuid(), shelf);
+    return shared_memory_path;
+}
+
+static void *open_shared_memory(int shelf, size_t size)
+{
+    struct stat status;
+    int descriptor = shm_open(shared_memory_name(shelf), O_RDWR | O_CREAT, 0600);
+    if (descriptor < 0)
+        return NULL;
+    void *memory = MAP_FAILED;
+    const bool is_new = fstat(descriptor, &status) || (size_t)status.st_size < size;
+    if (!is_new || !ftruncate(descriptor, (off_t)size))
+        memory = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, descriptor, 0);
+    close(descriptor);
+    if (is_new && shelf < SHELF_TOTAL)   /* whatever the list says about it, nothing lies on a new shelf */
+        memset(shared_shelves->expert_in_slot + shelf * EXPERTS_PER_SHELF, -1, EXPERTS_PER_SHELF * sizeof(int));
+    return memory == MAP_FAILED ? NULL : memory;
+}
+
+/* The list of the shelves has the number behind the last shelf. A new user number sends the caretaker away. */
+static void delete_shared_memory(void)
+{
+    int descriptor = shm_open(shared_memory_name(SHELF_TOTAL), O_RDWR, 0);
+    if (descriptor >= 0) {
+        typeof(shared_shelves) shelves =
+            mmap(NULL, sizeof *shelves, PROT_READ | PROT_WRITE, MAP_SHARED, descriptor, 0);
+        if ((void *)shelves != MAP_FAILED) {
+            shelves->users++;
+            munmap(shelves, sizeof *shelves);
+        }
+        close(descriptor);
+    }
+    for (int shelf = 0; shelf <= SHELF_TOTAL; shelf++)
+        shm_unlink(shared_memory_name(shelf));
+}
+
+static double compute_shared_memory_size(void)
+{
+    int shelves = 0;
+    for (int shelf = 0; shelf < SHELF_TOTAL; shelf++) {
+        int descriptor = shm_open(shared_memory_name(shelf), O_RDONLY, 0);
+        if (descriptor >= 0) {
+            shelves++;
+            close(descriptor);
         }
     }
-    double left = (heard_at + usual[open_layer][run_of] - .12) - clock_ms(); const bool drive = lines_of[URGENT] + lines_of[SOON] + lines_of[LATE] > (open_missing ? open_missing : 0);
-    if (awake || open_missing || left < .06 || unsure) { __asm__ volatile("wfe"); slept = false; return; }
-    if (drive && left > .3) left = .3; mach_wait_until(mach_absolute_time() + (uint64_t)((left < 4 ? left : 4) * 24000)); slept = true; naps++;
+    return shelves * (double)EXPERTS_PER_SHELF * EXPERT_BYTES / GIBIBYTE;
 }
-static void learn(double t) {
-    double *u = &usual[open_layer][run_of]; const double d = t - heard_at; if (unsure) ; else if (slept) overslept++, *u *= .93; else *u += (*u ? .25 : 1) * (d - *u); heard_at = t; slept = unsure = false;
-}
-static bool hear_drive(void) {
-    bool news = false;
-    if (lines_of[URGENT] + lines_of[SOON] + lines_of[LATE]) for (int i = 0; i < FLYING; i++) if (flying[i].asked) {
-        const int err = aio_error(&flying[i].io); if (err == EINPROGRESS) continue;
-        const int32_t e = flying[i].expert, p = flying[i].place;
-        if (err || aio_return(&flying[i].io) != flying[i].asked) die("the drive gives layer %d's expert %d not whole: %s", e / NAMES, e % NAMES, strerror(err));
-        news = true; flying[i].got += flying[i].asked; flying[i].asked = 0; if (flying[i].got < EXPERT) { if (flying[i].kind == LATE && lines_of[LATE] > LATE_MOST) line_back(i); continue; } lines_of[flying[i].kind]--;
-        flying[i].expert = -1; place_of[e] = p; lies_at(e, p); if (kept) kept->lies[p] = e;
-        if (e / NAMES == open_layer && open_missing && waits_for[e % NAMES] && (waits_for[e % NAMES] = false, !--open_missing) && !in_tiles) { const double s_ = clock_ms() - stood_from; stood_ms += s_; stood_by[stood_what][stood_beside] += s_; stood_by_n[stood_what][stood_beside]++; __atomic_thread_fence(__ATOMIC_SEQ_CST); say_flag(2 * box_ticket + 2); box_ticket++; open_layer++; unsure = true; }
+
+static void appoint_caretaker(void)
+{
+    const uint32_t my_number = ++shared_shelves->users;
+    const pid_t engine = getpid();
+    if (fork())
+        return;
+    setsid();
+    for (int descriptor = 0; descriptor < 1024; descriptor++)
+        close(descriptor);
+    mac_host = 0;
+    for (int seconds_alone = 0; seconds_alone < 6 * 3600;) {
+        poll(NULL, 0, 1000);
+        if (shared_shelves->users != my_number)
+            _exit(0);
+        if (!seconds_alone && !kill(engine, 0))
+            continue;
+        seconds_alone++;
+        observe_memory();
+        if (memory_figures.pressure > 1 || memory_figures.free + memory_figures.files < ALWAYS_FREE_GIB + 2)
+            break;
     }
-    return news;
+    if (shared_shelves->users == my_number)
+        delete_shared_memory();
+    _exit(0);
 }
 
-static double worked_at; static void lend(void);
-static int spare(void) {
-    const double t = clock_ms(); if (ds4_keys && t - worked_at > 1000) worked_at = t, take_back(), post(); ds4_keys = false;
-    if (first_at < first_n || lines_of[LATE] + lines_of[SOON] + lines_of[URGENT]) { late_piece = EXPERT; late_lines = 4; hear_drive(); bring(); late_piece = PIECE_LATE; late_lines = 3; return 1; }
-    if (lent || kept) return -1; if (t - worked_at < 2000) return (int)(2001 - (t - worked_at)); lend(); return -1;
-}
-static bool hear(void) {
-    bool news = hear_drive();
-    if (open_layer < LAYERS && !open_missing) {
-        const uint32_t *b = at_(box) + 32 + 16 * (box_ticket & 31), np = (uint32_t)(NAMES * open_rows), ns = (uint32_t)(6 * open_rows); uint32_t sum = 0, is = 0;
-        for (int r = 0; r < open_rows; r++) { if (__atomic_load_n(b + 2 * r, __ATOMIC_ACQUIRE) != box_ticket) goto refill; sum += b[2 * r + 1]; }
-        for (uint32_t i = 0; i < np; i++) is += mixed(at_(odds)[i], i);
-        for (uint32_t i = 0; i < ns; i++) is += mixed(at_(picked)[i], np + i) + mixed(at_(picked_weight)[i], np + ns + i);
-        if (is != sum) goto refill;
-        const int l = open_layer, k = open_rows; learn(clock_ms()); serve(); look_ahead(l, k - filling); if (!open_missing) { box_ticket++; open_layer++; } return true;
-    }
-refill:
-    bring();
-    return news;
-}
-
-enum { SLEEP_LOOKS = 250 };
-static const double GIB = 1073741824.0, KEEP_FREE = 4;
-static struct { double all, wired, squeezed, swapped, anonymous, reusable, free, files; int pressure; } mem;
-static double swap_first, looked_at, calm_since, asked_back = 1; static int lock_file = -1;
-static uint64_t system_number(const char *name) { uint64_t v = 0; size_t n = sizeof v; return sysctlbyname(name, &v, &n, NULL, 0) ? 0 : n == 4 ? *(uint32_t *)&v : v; }
-static mach_port_t host;
-static void memory_now(void) {
-    vm_statistics64_data_t v; mach_msg_type_number_t n = HOST_VM_INFO64_COUNT; if (!host) host = mach_host_self(); struct xsw_usage s = {0}; size_t z = sizeof s; const double page = (double)vm_kernel_page_size / GIB;
-    if (host_statistics64(host, HOST_VM_INFO64, (host_info64_t)&v, &n)) return; sysctlbyname("vm.swapusage", &s, &z, NULL, 0);
-    mem.all = (double)system_number("hw.memsize") / GIB; mem.wired = v.wire_count * page; mem.squeezed = v.compressor_page_count * page; mem.anonymous = v.internal_page_count * page; mem.free = v.free_count * page; mem.files = v.external_page_count * page;
-    mem.reusable = (double)system_number("vm.page_reusable_count") * page; mem.swapped = (double)s.xsu_used / GIB;
-    mem.pressure = (int)system_number("kern.memorystatus_vm_pressure_level");
-}
-static void one_engine(void) {
-    char path[1100], who[200] = ""; const struct passwd *u = getpwuid(getuid()); snprintf(path, sizeof path, "%s/Library/Caches/ds4m1", u ? u->pw_dir : "."); mkdir(path, 0755); strlcat(path, "/engine.lock", sizeof path);
-    lock_file = open(path, O_RDWR | O_CREAT | O_CLOEXEC, 0644); struct flock l = {.l_type = F_WRLCK, .l_whence = SEEK_SET};
-    if (lock_file < 0 || fcntl(lock_file, F_SETLK, &l)) { if (lock_file >= 0) pread(lock_file, who, sizeof who - 1, 0); who[strcspn(who, "\n")] = 0; fprintf(stderr, "The engine already runs (%s). This Mac has room for one.\n", who); _exit(75); }
-    const int n = snprintf(who, sizeof who, "pid %d %s\n", (int)getpid(), getprogname()); ftruncate(lock_file, 0); pwrite(lock_file, who, (size_t)n, 0);
-}
-static int cache_limit(int requested) { return (requested < PLACES ? requested : PLACES) / SLAB * SLAB; }
-static double memory_left(void) {
-    return mem.all - mem.wired - mem.squeezed - fmax(0, mem.anonymous - mem.reusable) - KEEP_FREE;
-}
-static int places_that_fit(double own) {
-    memory_now(); swap_first = mem.swapped; const double left = memory_left() - own;
-    return left > 0 ? (int)(left * GIB / EXPERT) / SLAB * SLAB : 0;
-}
-
-static const char *kept_name(int i) { static char n[32]; snprintf(n, sizeof n, "/ds4-e2-%d-%d", (int)getuid(), i); return n; }
-static void *kept_room(int i, size_t n) {
-    const int fd = shm_open(kept_name(i), O_RDWR | O_CREAT, 0600); struct stat s; if (fd < 0) return NULL; const bool there = !fstat(fd, &s) && ((size_t)s.st_size >= n || !ftruncate(fd, (off_t)n));
-    void *m = there ? mmap(NULL, n, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0) : MAP_FAILED; close(fd); return m == MAP_FAILED ? NULL : m;
-}
-static void kept_gone(void) {
-    const int fd = shm_open(kept_name(SLABS), O_RDWR, 0); if (fd >= 0) { typeof(kept) k = mmap(NULL, sizeof *k, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0); if ((void *)k != MAP_FAILED) k->runs++, munmap(k, sizeof *k); close(fd); }
-    for (int i = 0; i <= SLABS; i++) shm_unlink(kept_name(i));
-}
-static double kept_size(void) { int n = 0; for (int i = 0; i < SLABS; i++) { const int fd = shm_open(kept_name(i), O_RDONLY, 0); if (fd >= 0) n++, close(fd); } return n * (double)SLAB * EXPERT / GIB; }
-static void kept_watch(void) {
-    const uint32_t mine = ++kept->runs; const pid_t of = getpid(); if (fork()) return; setsid(); for (int i = 0; i < 1024; i++) close(i); host = 0; for (int gone = 0; gone < 6 * 3600;) {
-        poll(NULL, 0, 1000); if (kept->runs != mine) _exit(0); if (!gone && !kill(of, 0)) continue; gone++; memory_now(); if (mem.pressure > 1 || mem.free + mem.files < KEEP_FREE + 2) break; }
-    if (kept->runs == mine) kept_gone(); _exit(0);
-}
-static bool slab_made(int k) {
-    @autoreleasepool { const size_t n = (size_t)SLAB * EXPERT; if (kept) { slab_at[k] = kept_room(k, n); slab[k] = slab_at[k] ? [gpu newBufferWithBytesNoCopy:slab_at[k] length:n options:MTLResourceStorageModeShared deallocator:nil] : nil; }
-    else slab[k] = [gpu newBufferWithLength:n options:MTLResourceStorageModeShared], slab_at[k] = slab[k].contents;
-    if (slab[k]) slab_gpu[k] = slab[k].gpuAddress; return slab[k] != nil; }
-}
-static void empties(int k) {
-    for (int p = k * SLAB; p < (k + 1) * SLAB; p++) { const int32_t e = holds[p]; if (e >= 0 && place_of[e] == p) place_of[e] = -1, ((uint64_t *)at_(gate_table))[e] = ((uint64_t *)at_(up_table))[e] = ((uint64_t *)at_(down_table))[e] = 0; holds[p] = -1; }
-}
-static uint64_t lent_n, lent_gone;
-static double lent_out, lent_swap, lent_most, back_ms, back_at, back_first; static bool out_wanted;
-static double experts_out(void) {
-    static char here[(size_t)SLAB * EXPERT / 16384]; long n = 0; for (int k = 0; k < places / SLAB; k++) if (!mincore(slab_at[k], (size_t)SLAB * EXPERT, here)) for (size_t i = 0; i < sizeof here; i++) n += !(here[i] & MINCORE_INCORE);
-    return (double)n * 16384 / GIB;
-}
-static void lend(void) { if (lent || kept) return; lent = true; lent_n++; if (out_wanted) memory_now(), lent_swap = mem.swapped + mem.squeezed; for (int k = 0; k < places / SLAB; k++) [slab[k] setPurgeableState:MTLPurgeableStateVolatile]; }
-static void take_back(void) {
-    if (!lent) return; lent = false; const double t0 = clock_ms(); if (out_wanted) { const double o = experts_out(); memory_now(); lent_out += o; lent_most = fmax(lent_most, o); lent_swap = mem.swapped + mem.squeezed - lent_swap; }
-    for (int k = 0; k < places / SLAB; k++) if ([slab[k] setPurgeableState:MTLPurgeableStateNonVolatile] == MTLPurgeableStateEmpty) { lent_gone += SLAB; empties(k); if (hand > k * SLAB) hand = k * SLAB; first_at = 0; }
-    back_ms += clock_ms() - t0; back_at = clock_ms();
-}
-static bool slab_goes(void) {
-    const int k = places / SLAB - 1, first = k * SLAB; for (int i = 0; i < FLYING; i++) if (flying[i].expert >= 0 && flying[i].place >= first) return false;
-
-    empties(k); @autoreleasepool { [(id<MTLResidencySet>)stay removeAllocation:slab[k]]; [(id<MTLResidencySet>)stay commit]; slab[k] = nil; } if (kept) { memset(kept->lies + first, -1, 4 * SLAB); munmap(slab_at[k], (size_t)SLAB * EXPERT); shm_unlink(kept_name(k)); } places = first; if (hand > places) hand = places; return true;
-}
-static bool hear_drive(void);
-static void gives_back(int to) {
-    orders_gone(); [(id<MTLResidencySet>)stay endResidency];
-    first_at = first_n; for (int i = 0; places > to && i < 100000; i++) if (!slab_goes()) { hear_drive(); bring(); usleep(50); }
-    [(id<MTLResidencySet>)stay requestResidency];
-}
-static bool slab_comes(void) {
-    const int k = places / SLAB; if (k == SLABS || !slab_made(k)) return false; for (int p = places; p < places + SLAB; p++) holds[p] = -1; places += SLAB;
-    @autoreleasepool { [(id<MTLResidencySet>)stay addAllocation:slab[k]]; [(id<MTLResidencySet>)stay commit]; } return true;
-}
-static void tile_wait(id<MTLCommandBuffer> what);
-enum { LEAST = 1152 };
-static void ends_here(double grew) { fprintf(stderr, "\nThis Mac runs out of memory (%.1f GiB held, swap grew by %.1f GiB): the engine ends now to free its own.\n", mem.wired, grew); let_go(); _exit(76); }
-static void waits_for_room(double grew) {
-    fprintf(stderr, "\nThis Mac is short of memory (%.1f GiB held, swap grew by %.1f GiB): waiting for room.\n", mem.wired, grew); gives_back(0); const double from = clock_ms(); double calm = from, last = grew;
-    for (;;) {
-        usleep(250000); if (ds4_idle_soon) ds4_idle_soon(); memory_now(); const double t = clock_ms(), g = mem.swapped - swap_first; if (g >= grew + 1 || mem.wired >= mem.all - KEEP_FREE || t - from > 900000) ends_here(g);
-        if (g > last + .02 || mem.pressure >= 4) calm = t; last = g; if (t - calm > 2000 && memory_left() > (double)LEAST * EXPERT / GIB + .5) break;
-    }
-    while (places < LEAST && slab_comes()) ; if (places < LEAST) ends_here(last); hand = first_at = 0; swap_first += last; while (first_at < first_n || lines_of[LATE]) { hear_drive(); bring(); usleep(200); }
-}
-static void memory_look(int busy) {
-    static double busy_at, jumped = 1.75; const double t = worked_at = clock_ms(); take_back(); if (t - (busy >= 0 ? busy_at : looked_at) < SLEEP_LOOKS) return; if (busy >= 0) busy_at = t; else looked_at = t; memory_now(); const double grew = mem.swapped - swap_first;
-
-    const bool cliff = mem.wired >= mem.all - KEEP_FREE; if (!cliff && places > LEAST && grew >= fmax(2, jumped + .1)) { if (busy >= 0) tile_wait(tile_done[busy]); gives_back(LEAST); jumped = grew; asked_back = grew + .1; calm_since = t; return; }
-    if (cliff) ends_here(grew); if (grew >= fmax(2, jumped + .25)) { if (busy >= 0) tile_wait(tile_done[busy]); waits_for_room(grew); jumped = 1.75; asked_back = 1; calm_since = clock_ms(); return; }
-    if (busy >= 0 && grew < asked_back) return; const bool tight = busy >= 0 || mem.pressure >= 2 || grew >= asked_back || mem.wired >= mem.all - KEEP_FREE - 1 || mem.free + mem.files < 3.5;
-    if (tight) { calm_since = t; const bool now_ = grew >= asked_back || mem.pressure >= 4; if (places > (now_ ? LEAST : 2077)) { if (busy >= 0) tile_wait(tile_done[busy]); if (now_) gives_back(LEAST); if ((now_ || slab_goes()) && grew >= asked_back) asked_back = grew + .1; } }
-    else if (places < places_most && hand == places && t - calm_since > 30000) {
-        const double room_ = fmin(memory_left() - 3, mem.free + fmax(0, mem.files - 3) - KEEP_FREE), gpu_ = ((double)gpu.recommendedMaxWorkingSetSize - (double)gpu.currentAllocatedSize) / GIB;
-        if (room_ > 1.5 && gpu_ > 1.6 && mem.wired + .6 < mem.all - KEEP_FREE - 2 && slab_comes()) { calm_since = t - (room_ > 3 ? 29500 : 27000); first_at = 0;
-        }
-    }
-}
-
-enum { POOL = (RING + 8) * 2048, PARTIAL = 40 * HEADS * 516 * 4 };
-static int longest_text; static place steer;
-static float steering, frost;
-static id<MTLBuffer> frost_factors;
-static char steered[32];
-static uint64_t steered_rows;
-
-static bool curved(int l) { return frost != 0 && l >= 14 && l < 38; }
-static void steer_out(int l, int n, uint32_t tiled) {
-    if (curved(l)) {
-        const uint32_t layer = (uint32_t)(l - 14);
-        K(CURVED_B); C(0, &layer, 4); C(1, &frost, 4); B(2, block, 0); B(3, half_low, 0);
-        B(4, (place){frost_factors, 0}, 0); B(5, steer, 0); C(6, &steering, 4); C(7, &tiled, 4);
-        G((uint64_t)n, 1, 1, 256, 1, 1);
-    } else if (steering != 0 && l >= 14) {
-        lean(block, WIDE, steer, steer, (uint64_t)l, block, WIDE, n, 1, 1, -steering);
-    } else return;
-    steered_rows += (uint64_t)n;
-}
-static const float *speeds(int l) { return l < 2 ? speed_near : speed_far; }
-
-static place query16(int r) { return (place){query.b, query.at + (ROWS * 4ull + (uint64_t)r * 2) * HEADS * HEAD}; }
-static void append_ring(place src, int offset, place dst, uint64_t base, int first, int n, bool parallel);
-
-static place t_out, t_none, t_pack, block_list; static int list_base;
-static bool group_scores(uint32_t n, uint32_t k) { return n >= 32768 && n <= LONGEST && k == CHOSEN; }
-static void by_eight(int step, uint32_t n, uint32_t rows, uint64_t from, uint64_t space, place result, uint64_t at) {
-    const uint32_t groups=(n+7)/8, stride=groups+CHOSEN;
-    if (!(step&1)) {
-        const uint32_t a[4]={n,(uint32_t)step,0,0};
-        K(OCTETS); C(0,a,16); B(1,index_scores,from); B(2,t_out,space);
-        E(step ? 8*CHOSEN : groups,rows,1,256);
-    } else {
-        const bool last=step==3;
-        const uint32_t a[10]={last ? 8*CHOSEN : groups,CHOSEN,rows,0,stride,0,last ? CHOSEN : stride,0,last ? 2u : 1u,0};
-        K(TOP); C(0,a,40); B(1,t_out,space); B(2,last ? result : t_out,last ? at : space + groups*4ull);
-        T(16448); G(rows,1,1,1024,1,1);
-    }
-}
-
-enum { BLOCKS = 2048, BLOCK_ROOM = 9 * BLOCKS * 4 };
-static bool narrow(int o, uint32_t n) { return o == 3 && n > 8 * BLOCKS && n <= LONGEST; }
-static void blocks_kept(int step, uint32_t n, const uint32_t *own, uint32_t rows, uint64_t from, uint64_t space, uint64_t list) {
-    const uint32_t g = (n + 7) / 8, a[10] = {g, BLOCKS, rows, 0, g, 0, BLOCKS, 0, 1, 0};
-    if (!step) { K(BLOCK_PEAKS); C(0, &n, 4); C(1, own, 4 * (size_t)rows); B(2, index_scores, from); B(3, t_out, (5 << 20) + space); E(g, rows, 1, 256); }
-    else { K(TOP); C(0, a, 40); B(1, t_out, (5 << 20) + space); B(2, block_list, list); T(16448); G(rows, 1, 1, 1024, 1, 1); }
-}
-
-static void block_rows(uint32_t n, uint32_t rows, uint64_t from, uint64_t space, uint64_t list) {
-    K(BLOCK_ROWS); C(0,&n,4); B(1,index_scores,from); B(2,block_list,list); B(3,t_out,space); E(8*BLOCKS,rows,1,256);
-}
-static void blocks_scored(const void *args, uint32_t rows, uint64_t question, uint64_t weight, place keys, uint64_t space, uint64_t list) {
-    K(BLOCK_SCORES); C(0, args, 20 * (size_t)rows); B(1, t_pack, question); B(2, index_radius_of, weight); B(3, keys, 0); B(4, t_out, space); B(5, block_list, list); T(4096); G(BLOCKS / 4, rows, 1, 32, 1, 1);
-}
-static void blocks_chosen(uint32_t rows, uint64_t space, place to, uint64_t at) {
-    const uint32_t a[10] = {8 * BLOCKS, CHOSEN, rows, 0, 9 * BLOCKS, 0, CHOSEN, 0, 3, 0}; K(TOP); C(0, a, 40); B(1, t_out, space); B(2, to, at); T(16448); G(rows, 1, 1, 1024, 1, 1);
-}
-static bool need_ranking(int o, int k) {
-    talk *const saved=now_talk;
-    bool test=false;
-    for(int r=0;r<k;r++) {
-        const int n=(row_at[r]+1)>>(o!=3);
-        now_talk=row_talk[r];
-        if(n && (n<64 || n>CHOSEN || gone_n[o!=3])) { test=true; break; }
-    }
-    now_talk=saved;
-    return test;
-}
-static void looking_back(int l, int k, bool rank) {
-    const int o = l < 2 ? -1 : l < 8 ? 0 : l < 14 ? 1 : l < 20 ? 2 : 3; const bool owner = l == 2 || l == 8 || l == 14 || l == 20, asks = owner || (l > 20 && l % 4 == 0); talk *const was = now_talk;
-    if (o < 0) {
-        static uint32_t w[ROWS][28];
-        EACH {
-            const uint32_t n = (uint32_t)ITS_K, last = (uint32_t)ITS_AT + n, wide = (uint32_t)window_now, seen = last < wide + n - 1 ? last : wide + n - 1;
-            memcpy(w[j_], (uint32_t[28]){n, HEADS, seen, RING, last - seen & (RING - 1), 0, 0, (uint32_t)ITS_AT, wide, 1, 1, n < 3 ? 8 : n == 3 ? 5 : 4, HEADS * HEAD * 4, 0, 2048, 0, 2048, 0, 1024, 0, 0, 0, HEADS * HEAD * 4, 0, 2048, 0, bits_of(.04419417382415922f), 0}, 112);
-            beside = j_; K(BACK_ALL); C(0, w[j_], 112); B(1, query, ITS_ROW * HEADS * HEAD * 4); B(2, window_kv[l], 0); B(3, chosen, 0); B(4, chosen, 0); B(5, partial, ITS_ROW * PARTIAL); B(6, kv, 0); T(27392); G(4, n, w[j_][11], 32, 8, 1);
-        }
-        EACH { beside = j_; K(BACK_ALL_SUM); C(0, w[j_], 112); B(1, partial, ITS_ROW * PARTIAL); B(2, sinks[l], 0); B(3, heads, ITS_ROW * HEADS * HEAD * 4); E(128, 64 * (uint64_t)ITS_K, 1, 128); }
-        EACH { beside = j_; turn(heads, ITS_ROW * HEADS * HEAD * 4, HEADS * HEAD * 4, HEAD, HEADS, ITS_AT, ITS_K, true, speeds(l)); } halves(heads, half, HEADS * HEAD / 4 * (uint32_t)k, 1);
-        now_talk = was; return;
-    }
-    #define ROWS_(when) for (int r = 0, p = 0; r < k && (now_talk = row_talk[r], p = row_at[r], true); r++) if (when)
-    #define STEP beside = begun; begun = true
-    const bool one = l == 20; bool begun; uint32_t a[3] = {KEYVALUE, 1, 0}, b[3] = {INDEX, 1, 0}, n = INDEX, m = KEYVALUE;
-    #define R ((uint64_t)r)
-    #define TURNED ((uint64_t)((one ? p : p - 1) & 63) * 512 + 256 + (uint64_t)row_whose[r] * 32768)
-    #define PLACE_ ((uint64_t)(one ? p : p >> 1))
-    #define STORED ((uint32_t)(o == 3 ? p + 1 : (p + 1) >> 1))
-    #define LEFT (STORED - (uint32_t)gone_n[o != 3])
-    #define TAKEN (LEFT < CHOSEN ? LEFT : CHOSEN)
-    if (owner) {
-        #define TAKES (one || p & 1)
-        if (!one && whose_n > 1) { begun = false; EACH for (int j = 0; j < 2; j++) { append_ring(pool_rows, j * ROWS + whose[j_].row, pool_ring, POOL * (uint64_t)(j * OWNERS + o), ITS_AT, ITS_K, begun); begun = true; } }
-        if (!one) { begun = false; ROWS_(TAKES) { const uint64_t from = POOL * (uint64_t)o + (uint64_t)(p - 1 & (RING - 1)) * 2048; STEP; K(POOL_TWO); C(0, a, 12); B(1, pooled, 2048 * R); B(2, pool_ring, from); B(3, pool_ring, POOL * OWNERS + from); B(4, pool_ring, from); B(5, pool_ring, from); E(KEYVALUE, 1, 1, 256); } }
-        begun = false; ROWS_(TAKES) { STEP; norm((place){pooled.b, pooled.at + 2048 * R}, KEYVALUE, pool_norm[l], (place){pooled.b, pooled.at + 2048 * R}, half, false, 1, 128); }
-        begun = false; ROWS_(TAKES) { matrix_args(say, KEYVALUE, INDEX, 1024, 2, 1, 1); STEP; K(MATRIX_F16_1); C(0, say, 112); B(1, index_k[l], 0); B(2, pooled, 2048 * R); B(3, index_key, 512 * R); T(128); G(INDEX, 1, 1, 32, 1, 1); }
-        begun = false; ROWS_(TAKES) { STEP; norm((place){index_key.b, index_key.at + 512 * R}, INDEX, index_norm[l], (place){index_key.b, index_key.at + 512 * R}, half, false, 1, 32); STEP; K(TURN_TABLE); C(0, a, 12); B(1, pooled, 2048 * R); B(2, turn_table, TURNED); G(1, 1, 1, 32, 1, 1); }
-        begun = false; ROWS_(TAKES) { STEP; K(TURN_TABLE); C(0, b, 12); B(1, index_key, 512 * R); B(2, turn_table, TURNED); G(1, 1, 1, 32, 1, 1); STEP; round_to(pooled, 2048 * R, KEYVALUE, 1, 3); }
-        begun = false; ROWS_(TAKES) { STEP; round_to(index_key, 512 * R, INDEX, 1, 2); STEP; K(COPY_HALF); C(0, &m, 4); B(1, pooled, 2048 * R); B(2, long_kv[o], 1024 * PLACE_); G(1, 1, 1, 256, 1, 1); }
-        begun = false; ROWS_(TAKES) { STEP; K(COPY_HALF); C(0, &n, 4); B(1, index_key, 512 * R); B(2, long_index[o], 256 * PLACE_); G(1, 1, 1, 256, 1, 1); }
-    }
-    if (asks && !rank) {
-        begun=false; ROWS_(STORED) { STEP; copy(t_none,0,chosen,2048*R,STORED); }
-    } else if (asks) {
-        #define ABOVE (l > 20 && narrow(o, STORED))
-        K(T_PACK); B(1, index_query, 0); B(4, t_pack, 0); G(8 * (uint64_t)k, 1, 1, 128, 1, 1);
-        begun = false; ROWS_(STORED) {
-            const uint32_t s = STORED, v[5] = {s, INDEX_HEADS, INDEX, 1, bits_of(.015625f)}, w[2] = {1, 0}; const bool few = s < 32; STEP; if (ABOVE) { blocks_scored(v, 1, 8192 * R, 128 * R, long_index[o], BLOCK_ROOM * R, 8192 * R); continue; }
-            K(few ? SCORE_FEW : T_SCORES); C(0, v, 20); B(1, few ? index_query : t_pack, (few ? 16384 : 8192) * R); B(2, index_radius_of, 128 * R); B(3, long_index[o], 0); B(4, index_scores, 4 * (uint64_t)longest_text * R); if (!few) C(5, w, 8); T(few ? 528 : 4096); G(few ? s : (s + 31) / 32, 1, 1, 32, few ? 4 : 1, 1);
-        }
-        begun = false; ROWS_(STORED && gone_n[o != 3]) { const uint32_t s = STORED; STEP; if (ABOVE) { K(BLOCKS_GONE); B(0, t_out, BLOCK_ROOM * R); B(1, block_list, 8192 * R); } else { K(ONCE_OUT); C(0, &s, 4); B(1, index_scores, 4 * (uint64_t)longest_text * R); } B(2, gone_list[o != 3], 0); E((uint64_t)gone_n[o != 3], 1, 1, 256); }
-        for (int step = 0; step < 2 && l == 20; step++) { begun = false; ROWS_(narrow(o, STORED)) { const uint32_t s = STORED; STEP; blocks_kept(step, s, &s, 1, 4 * (uint64_t)longest_text * R, R * (LONGEST / 8) * 4, 8192 * R); } }
-
-        bool grouped=false;
-        for(int phase=0;phase<(grouped?4:1);phase++) {
-            begun=false;
-            ROWS_(STORED) {
-                const uint32_t s=STORED, take=TAKEN;
-                if(ABOVE) { if(!phase) { STEP; blocks_chosen(1,BLOCK_ROOM*R,chosen,2048*R); } }
-                else if(l==20 && s>=65536 && narrow(o,s) && take==CHOSEN) {
-                    grouped=true;
-                    if(!phase) { STEP; block_rows(s,1,4*R*longest_text,BLOCK_ROOM*R,8192*R); }
-                    else if(phase==1) { STEP; blocks_chosen(1,BLOCK_ROOM*R,chosen,2048*R); }
-                } else if(group_scores(s,take)) {
-                    grouped=true;
-                    const uint64_t space=4*R*(LONGEST/8+CHOSEN);
-                    STEP; by_eight(phase,s,1,4*R*longest_text,space,chosen,2048*R);
-                } else if(!phase) {
-                    const uint32_t w=4*s, few[20]={s,1,1,1,4,0,w,0,w,0,w,0,s,1,1,1,s,0,0,0}, many[10]={s,take,1,0,s,0,take,0,1,0};
-                    uint32_t wide_=16; while(wide_<s)wide_*=2;
-                    STEP; K(s<64?TOP_FEW:TOP); C(0,s<64?few:many,s<64?80:40); B(1,index_scores,4*R*longest_text); B(2,chosen,2048*R);
-                    T(s<64?8*wide_:16448); G(1,1,1,s<64?wide_:1024,1,1);
-                }
-            }
-        }
-    }
-    static uint32_t look_[ROWS][9]; ROWS_(true) { const uint32_t near = p + 1 < window_now ? (uint32_t)p + 1 : (uint32_t)window_now, taken = TAKEN; memcpy(look_[r], (uint32_t[9]){near, RING, (uint32_t)p + 1 - near & (RING - 1), taken, HEADS, 1, (near + taken + 15) / 16, (uint32_t)p & 63, bits_of(.04419417382415922f)}, 36); }
-    EACH { const uint32_t *y = look_[ITS_ROW]; beside = j_; K(BACK); C(0, y, 36u * (uint32_t)ITS_K); B(1, query16(whose[j_].row), 0); B(2, window_kv[l], 0); B(3, long_kv[o], 0); B(4, chosen, 2048 * ITS_ROW); B(5, partial, PARTIAL * ITS_ROW); T(23552); G(y[9 * (ITS_K - 1) + 6], 2 * (uint64_t)ITS_K, 1, 512, 1, 1); }
-    EACH { beside = j_; K(HEADS_READY); C(0, look_[ITS_ROW], 36u * (uint32_t)ITS_K); B(1, partial, PARTIAL * ITS_ROW); B(2, sinks[l], 0); B(3, heads, HEADS * HEAD * 4 * ITS_ROW); B(4, half, HEADS * HEAD * 2 * ITS_ROW); B(5, turn_table, 256 + 32768 * (uint64_t)j_); G(HEADS, (uint64_t)ITS_K, 1, 128, 1, 1); }
-    now_talk = was;
-    #undef R
-}
-
-static void two_matrices(int k, int step, uint32_t a_out, uint32_t b_out, place a, place b, place to_a, place to_b, place from, place fn, place fn_scale, place fn_base, place split, const uint32_t *g) {
-
-    const uint32_t last = k < 5 ? 64 : 128, how[9] = {g[0], g[1], g[2], (uint32_t)k, 20, bits_of(HARDLY), STATE, bits_of(NOTHING), last};
-    K(step); matrix_args(say, WIDE, a_out, 2720, 1, 1, g[3]); C(0, say, 112); B(1, a, 0); B(2, half, 0); B(3, to_a, 0); matrix_args(say, WIDE, b_out, 2720, 1, 1, g[4]); C(4, say, 112); B(5, b, 0); B(6, to_b, 0);
-    C(7, how, 36); B(8, from, 0); B(9, fn, 0); B(10, mixes, 0); B(11, scratch_b, 0); B(12, fn_scale, 0); B(13, fn_base, 0); B(14, split, 0); T(g[5]); G(g[0] + g[1] + g[2], 1, 1, 32, k < 5 ? 2 : 4, 1);
-}
-static place turned_by(int l, int which) { const uint32_t *d = lean_is[which]; return taught && l > 5 ? (place){directions[l].b, directions[l].at + (d[3] + d[0] * d[2]) * 4ull} : block; }
-static place far_of(int which) { return (place){lean_far.b, lean_far.at + (uint64_t)which * TILE * 64}; }
-static void next_half(int k, int l, place from, place split, place to, place weight) {
-    const uint32_t what = (uint32_t)block_is; block_is = 0; K(MIX_NEXT); C(0, &what, 4); B(1, block, 0); B(2, from, 0); B(3, split, 0); B(4, to, 0); B(5, mixes, 0); B(6, weight, 0); B(7, normed, 0); B(8, half, 0);
-    B(9, far_of(L_OUT), 0); B(10, turned_by(l, L_OUT), 0); B(11, sizes[l], 0); T(64); G((uint64_t)k, 1, 1, 512, 1, 1);
-}
-static void spread(int k, place from, place split, place to) {
-    const uint32_t K_ = (uint32_t)k, a[40] = {WIDE, 0, STREAMS, 0, K_, 0, 4, 0, 20480, 0, 4, 0, 20480, 0, 4, 0, 20480, 0, 81920, 0, 4, 0, 96, 0, 4, 0, 16, 0, 96, 0, 4, 0, 20480, 0, 81920, 0, 0, 0, 0, 0};
-    K(SPREAD); C(0, a, sizeof a); B(1, block, 0); B(2, from, 0); B(3, split, 16); B(4, split, 32); B(5, block, 0); B(6, to, 0); G(5 * (uint64_t)k, 1, 1, 256, 1, 1);
-}
-
-enum { GRAM_ROWS = 4096 };
-static int gram_base, gram_cursor;
-static void ngrams_in(int k); static void ngram_opened(int g, int row, int k);
-
-static void draft_take(place src, int layer, int off, int dst, int k) {
-    K(RING_MIX); B(1, src, (uint64_t)off * STATE * 4); B(2, d_quarter, 0);
-    B(3, draft_sees, ((uint64_t)dst * 3 + (uint64_t)(layer - 37)) * WIDE * 2);
-    E(WIDE / 4, (uint64_t)k, 1, 256);
-}
-static void pass(int k, uint32_t ticket) {
-    static const struct { int first, two, turn_b, a, b, route, down, up_x, ngram, f16; uint32_t first_g[6], qk[6], gu[6], qb[6], oa[5], ob[4], ro[4], dn[5], f16_r; } by[7] = {
-        [2] = {K2_FIRST, K2_TWO, K2_QUERY, K2_OUT_A, K2_OUT_B, K2_ROUTE, K2_DOWN, FIR_UP_2, K2_NGRAM, K2_F16, {320, 128, 1, 4, 4, 512}, {160, 64, 192, 8, 8, 1024}, {288, 288, 192, 8, 8, 1024}, {512, 32, 8, 8, 0}, {32, 32, 8, 8}, {160, 4}, {96, 4, 512}, {160, 32, 4096}, 4},
-        [3] = {K3_FIRST, K3_TWO, K3_QUERY, K3_OUT_A, K3_OUT_B, K3_ROUTE, K3_DOWN, FIR_UP_4, K3_NGRAM, K3_F16, {160, 128, 1, 8, 4, 1024}, {160, 128, 288, 8, 4, 1024}, {288, 288, 288, 8, 8, 1024}, {512, 32, 8, 8, 0}, {64, 32, 4, 8}, {160, 8}, {192, 2, 256}, {320, 16, 2048}, 2},
-        [4] = {K4_FIRST, K4_TWO, K4_QUERY, K4_OUT_A, K4_OUT_B, K4_ROUTE, K4_DOWN, FIR_UP_4, K4_NGRAM, K4_F16, {320, 128, 1, 4, 4, 512}, {320, 128, 384, 4, 4, 512}, {576, 576, 384, 4, 4, 512}, {512, 32, 8, 8, 0}, {32, 32, 8, 4}, {160, 4}, {192, 2, 256}, {320, 16, 2048}, 2},
-        [5] = {K5_ONE, K5_TWO, K5_QUERY, K5_OUT_A, K5_OUT_B, K5_ROUTE, K5_DOWN, FIR_UP_4, K5_NGRAM, K5_F16, {0}, {80, 32, 240, 16, 16, 2048}, {144, 144, 240, 16, 16, 2048}, {1024, 32, 8, 4, 0}, {64, 32, 8, 4}, {320, 4}, {192, 2, 256}, {320, 16, 2048}, 2},
-        [6] = {K6_ONE, K6_TWO, K6_QUERY, K6_OUT_A, K6_OUT_B, K6_ROUTE, K6_DOWN, FIR_UP_4, K6_NGRAM, K6_F16, {0}, {80, 32, 288, 16, 16, 2048}, {144, 144, 288, 16, 16, 2048}, {1024, 32, 8, 4, 0}, {64, 32, 8, 4}, {320, 4}, {192, 2, 256}, {320, 16, 2048}, 2} };
-    const typeof(by[0]) *s = by + k; const uint64_t R = (uint64_t)k; const uint32_t rows = (uint32_t)k; static uint32_t by_place[ROWS][34]; talk *const was = now_talk;
-    EACH for (int p = ITS_AT ? ITS_AT - 1 : 0; p < ITS_AT + ITS_K; p++) { uint32_t a[33] = {(uint32_t)p}; memcpy(a + 1, speed_far, 128); K(ANGLES); C(0, a, 132); B(1, turn_table, (uint64_t)(p & 63) * 512 + 256 + (uint64_t)j_ * 32768); G(1, 1, 1, 32, 1, 1); }
-    now_talk = was; const int at = whose[0].at;
-    for (int l = 0; l < LAYERS; l++) {
-        const bool fresh = l == 0 || l == 1 || l == 14, owner = l == 2 || l == 8 || l == 14 || l == 20, asks = owner || (l > 20 && l % 4 == 0); const int o = l == 2 ? 0 : l == 8 ? 1 : l == 14 ? 2 : 3;
-        const bool rank=asks && need_ranking(o,k);
-
-        if (l == 1 || l == 14) {
-            const int g = l == 14; const uint32_t a[5] = {WIDE, rows, bits_of(NOTHING), 0, 0}; if (!g) ngrams_in(k);
-            ngram_opened(g, gram_base, k); beside = true;
-            spread(k, streams[1], split_ffn, streams[0]);
-            K(s->ngram); B(0, ngram8[g], 0); B(1, ngram_in, (uint64_t)g * TILE * 6144 * 4); B(2, query, 0); C(3, &rows, 4); B(4, ngram8[g], 157286400); G(16, 100, 1, 32, 4, 1);
-
-            K(NGRAM_ADD); C(0, a, 20); B(1, streams[0], 0); B(2, query, 0); B(3, ngram_q_norm[l], 0); B(4, ngram_k_norm[l], 0); B(5, streams[0], 0); T(16400); G(R, 4, 1, 1024, 1, 1);
-        }
-        if (fresh) {
-
-            const place before = l ? split_ffn : split_first;
-            if (k < 5) {
-                const uint32_t a[6] = {WIDE, STREAMS, 20, bits_of(NOTHING), bits_of(HARDLY), 6}, n = l ? 24 : 4;
-                K(FIRST_MIX); C(0, a, 24); B(1, streams[0], 0); B(2, attn_mix[l], 0); B(3, attn_mix_scale[l], 0); B(4, attn_mix_base[l], 0); B(5, before, 0); B(6, attn_norm[l], 0); B(7, split_attn, 0); B(8, next_x, 0); B(9, normed, 0); B(10, scratch_a, 0); B(11, mixes, 0); C(12, &n, 4); T(20864); G(25 * R, 1, 1, 256, 1, 1);
-                halves(normed, half, 1280, rows);
-                const uint32_t how[6] = {s->first_g[0], s->first_g[1], s->first_g[2], rows, 20, bits_of(HARDLY)};
-                K(s->first); matrix_args(say, WIDE, QUERY, 2720, 1, 1, s->first_g[3]); C(0, say, 112); B(1, query_a[l], 0); B(2, half, 0); B(3, query_low, 0); matrix_args(say, WIDE, KEYVALUE, 2720, 1, 1, s->first_g[4]); C(4, say, 112); B(5, keyval[l], 0); B(6, kv, 0);
-                C(7, how, 24); B(8, mixes, 0); B(9, attn_mix_scale[l], 0); B(10, attn_mix_base[l], 0); B(11, split_attn, 0); T(s->first_g[5]); G(s->first_g[0] + s->first_g[1] + 1, 1, 1, 32, 2, 1);
-            } else {
-                const uint32_t w = STATE * 4, a_ = w * rows, n[36] = {STATE, STATE / 4, w, 0, a_, 0, a_, 0, bits_of(NOTHING), rows, 1, 1, 1, 1, 1, 1, 1, 1, w, 0, w, 0, w, 0, a_, 0, w, 0, w, 0, a_, 0, w, 0, w, 0};
-                const uint32_t p[12] = {STREAMS, 20, rows, 0, 24, 0, 96, 0, 96, 0, bits_of(HARDLY), 0}, q[22] = {WIDE, 0, STREAMS, 0, rows, 0, 4, 0, 20480, 0, 81920, 0, 4, 0, l ? 96 : 16, 0, 4, 0, 20480};
-                K(PLAIN_NORM); C(0, n, 144); B(1, streams[0], 0); B(2, streams[0], 0); B(3, streams[0], 0); B(4, query, 0); T(128); G(R, 1, 1, 1024, 1, 1);
-                matrix_args(say, STATE, 24, STATE * 2, 2, rows, 1); K(MATRIX_F16_1); C(0, say, 112); B(1, attn_mix[l], 0); B(2, query, 0); B(3, mixes, 0); T(128); G(24, R, 1, 32, 8, 1);
-                K(SINKHORN); C(0, p, 48); B(1, mixes, 0); B(2, attn_mix_scale[l], 0); B(3, attn_mix_base[l], 0); B(4, split_attn, 0); G(1, 1, 1, R, 1, 1);
-                K(MIX_DOWN); C(0, q, 88); B(1, streams[0], 0); B(2, before, 0); B(3, next_x, 0); G(5 * R, 1, 1, 256, 1, 1);
-                norm(next_x, WIDE, attn_norm[l], normed, half, true, k, 1024);
-                matrix(s->first, WIDE, QUERY, query_a[l], half, query_low, k, 4, 512, 320, 32, 2); matrix(s->first, WIDE, KEYVALUE, keyval[l], half, kv, k, 4, 512, 128, 32, 2);
-            }
+/* ---- shelves come and go */
+static bool create_shelf(int shelf)
+{
+    const size_t size = (size_t)EXPERTS_PER_SHELF * EXPERT_BYTES;
+    @autoreleasepool {   /* without a pool 'contents' would hold the buffer for ever */
+        if (shared_shelves) {
+            shelf_address[shelf] = open_shared_memory(shelf, size);
+            shelf_buffer[shelf] = !shelf_address[shelf] ? nil
+                : [gpu_device newBufferWithBytesNoCopy:shelf_address[shelf]
+                                                length:size
+                                               options:MTLResourceStorageModeShared
+                                           deallocator:nil];
         } else {
-            next_half(k, l, streams[1], split_ffn, streams[0], attn_norm[l]);
-            two_matrices(k, s->two, QUERY, KEYVALUE, query_a[l], keyval[l], query_low, kv, streams[0], attn_mix[l], attn_mix_scale[l], attn_mix_base[l], split_attn, s->qk);
-            if (d_on && l >= 37) beside = true, draft_take(streams[0], l, 0, 0, k);
+            shelf_buffer[shelf] = [gpu_device newBufferWithLength:size options:MTLResourceStorageModeShared];
+            shelf_address[shelf] = shelf_buffer[shelf].contents;
         }
-        if (rank) { matrix_args(say, WIDE, INDEX_HEADS, WIDE * 2, 2, rows, 1); beside = true; K(MATRIX_F16_1); C(0, say, 112); B(1, index_radius[l], 0); B(2, normed, 0); B(3, index_radius_of, 0); T(128); G(32, R, 1, 32, 8, 1); }
-        for (int j = 0; owner && j < (l == 20 ? 1 : 2); j++) {
-            const int i = at & (RING - 1); const uint64_t start = POOL * (uint64_t)(j * OWNERS + o); const place to = l == 20 ? pooled : whose_n > 1 ? (place){pool_rows.b, pool_rows.at + (uint64_t)(j * ROWS) * 2048} : (place){pool_ring.b, pool_ring.at + start + (uint64_t)i * 2048};
-            matrix_args(say, WIDE, KEYVALUE, WIDE * 2, 2, rows, s->f16_r); beside = true; K(s->f16 + K2_F16_4 - K2_F16); C(0, say, 112); B(1, j ? pool_gate[l] : pool_kv[l], 0); B(2, normed, 0); B(3, to, 0); T(k == 2 ? 512 : 256); G(k == 2 ? 128 : 256, 1, 1, 32, 4, 1);
+        shelf_gpu_address[shelf] = shelf_buffer[shelf].gpuAddress;
+        return shelf_buffer[shelf] != nil;
+    }
+}
+
+static bool add_shelf(void)
+{
+    int shelf = slot_count / EXPERTS_PER_SHELF;
+    if (shelf == SHELF_TOTAL || !create_shelf(shelf))
+        return false;
+    slot_count += EXPERTS_PER_SHELF;
+    for (int slot = slot_count; slot-- > slot_count - EXPERTS_PER_SHELF;) {
+        int expert = shared_shelves ? shared_shelves->expert_in_slot[slot] : -1;
+        if (expert >= 0 && expert < EXPERT_TOTAL && !has_shelf_slot(expert)) {   /* it lay here before the start */
+            occupy_slot(slot, expert);
+            publish_expert_address(expert, slot);
+        } else {
+            expert_in_slot[slot] = -1;
+            vacant_slots[vacant_slot_count++] = slot;
         }
-        if (owner && l != 20 && whose_n == 1 && (at & (RING - 1)) + k > RING) for (int j = 0; j < 2; j++) copy(pool_ring, POOL * (uint64_t)(j * OWNERS + o) + RING * 2048, pool_ring, POOL * (uint64_t)(j * OWNERS + o), KEYVALUE * (uint32_t)((at & (RING - 1)) + k - RING));
-        const bool with = taught && l > 5; const uint32_t with_ = with; EACH { by_place[j_][0] = with; by_place[j_][1] = (uint32_t)ITS_AT; memcpy(by_place[j_] + 2, speeds(l), 128); }
-        lean_look(l, L_QUERY_A, normed, k); lean_look(l, L_KEYS, normed, k); beside = false;
-        K(LOW_READY); C(0, &with_, 4); B(1, query_low, 0); B(2, query_norm[l], 0); B(3, half, 0); B(4, far_of(L_QUERY_A), 0); B(5, turned_by(l, L_QUERY_A), 0); T(48); G(R, 1, 1, 320, 1, 1);
-        matrix(s->turn_b, QUERY, HEADS * HEAD, query_b[l], half, query, k, s->qb[3], s->qb[4], s->qb[0], s->qb[1], s->qb[2]); lean_look(l, L_QUERY_B, query_low, k);
-        EACH { beside = true; K(KEYS_READY); C(0, by_place[j_], 136); B(1, kv, ITS_ROW * 2048); B(2, keyval_norm[l], 0); B(3, window_kv[l], 0); B(4, far_of(L_KEYS), ITS_ROW * 64); B(5, turned_by(l, L_KEYS), 0); T(64); G((uint64_t)ITS_K, 1, 1, 512, 1, 1); }
-        if (rank) { matrix_args(say, QUERY, INDEX_HEADS * INDEX, QUERY * 2, 2, rows, s->f16_r); beside = true; K(s->f16); C(0, say, 112); B(1, index_q[l], 0); B(2, query_low, 0); B(3, index_query, 0); T(k == 2 ? 512 : 256); G(k == 2 ? 1024 : 2048, 1, 1, 32, 2, 1); }
-        const bool h16 = l > 1; EACH { beside = j_; K(h16 ? QUERY_HALVES : QUERY_READY); if (h16) B(4, query16(whose[j_].row), 0); C(0, by_place[j_], 136); B(1, query, ITS_ROW * HEADS * HEAD * 4); B(2, far_of(L_QUERY_B), ITS_ROW * 64); B(3, turned_by(l, L_QUERY_B), 0); E(HEADS * HEAD / 4, (uint64_t)ITS_K, 1, 256); }
-        if (rank) { EACH { beside = true; turn(index_query, ITS_ROW * 16384, 16384, INDEX, INDEX_HEADS, ITS_AT, ITS_K, false, speeds(l)); } round_to(index_query, 0, INDEX, INDEX_HEADS * rows, 2); }
-        now_talk = was; looking_back(l, k, rank);
-        matrix_args(say, 4096, 1024, 2176, 1, 1, s->oa[3]); say[18] = 8192; say[20] = 65536; say[22] = 32768; K(s->a); C(0, say, 112); B(1, out_a[l], 0); B(2, half, 0); B(3, low, 0); B(4, half_low, 0); T(1024); G(s->oa[0], 1, GROUPS, s->oa[1], s->oa[2], 1); lean_look(l, L_OUT, heads, k); beside = false;
-        matrix_args(say, 8192, WIDE, 4352, 1, 1, s->ob[1]); K(s->b); C(0, say, 112); B(1, out_b[l], 0); B(2, half_low, 0); B(3, block, 0); G(s->ob[0], 1, 1, 32, 4, 1);
-        if (own_attn == 0 && !(steering != 0 && l >= 14) && !curved(l)) block_is = with;
-        else { lean_onto(l, L_OUT, block, k); steer_out(l, k, 0); own_way(l, k, own_attn); }
-
-        next_half(k, l, streams[0], split_attn, streams[1], ffn_norm[l]);
-        matrix_args(say, WIDE, NAMES, 5280, 1, rows, s->ro[1]); K(s->route); C(0, say, 112); B(1, router8[l], 0); B(2, normed, 0); B(3, scores, 0); T(s->ro[2]); G(s->ro[0], 1, 1, 32, 4, 1);
-        for (int g = 0; g < LOOKS; g++) if (look_set >> g & 1 && l + lead[g] < LAYERS) { beside = true; K(s->route); C(0, say, 112); B(1, sight8[g][l], 0); B(2, normed, 0); B(3, ahead[l & 1], (uint64_t)g * ROWS * NAMES * 4); T(s->ro[2]); G(s->ro[0], 1, 1, 32, 4, 1); }
-        ask_experts(l, k, ticket + (uint32_t)l); encoder();
-        beside = true; two_matrices(k, k == 3 ? K3_GATE_UP : s->two, INNER, INNER, shared_gate[l], shared_up[l], low, (place){low.b, low.at + TILE * INNER * 4}, streams[1], ffn_mix[l], ffn_mix_scale[l], ffn_mix_base[l], split_ffn, s->gu);
-        const uint32_t p_[4] = {rows, WIDE, 6, 3};
-        beside = true; K(PLANES); B(0, normed, 0); B(1, planes_a, 0); B(2, planes_b, 0); C(3, p_, 16); E(WIDE * R, 1, 1, 256);
-        lean_look(l, L_GATE, normed, k); lean_look(l, L_UP, normed, k); beside = false;
-        K(GATE_READY); B(0, low, 0); B(1, low, TILE * INNER * 4); B(2, low, TILE * INNER * 8); B(3, half, 0); B(4, far_of(L_GATE), 0); B(5, far_of(L_UP), 0); B(6, turned_by(l, L_GATE), 0); B(7, turned_by(l, L_UP), 0); C(8, &with_, 4); E(INNER, R, 1, 256);
-        matrix(s->down, INNER, WIDE, shared_down[l], half, next_x, k, s->dn[1], s->dn[2], s->dn[0], 32, 4); lean_look(l, L_DOWN, (place){low.b, low.at + TILE * INNER * 8}, k);
-        experts(l, k, s->up_x, ticket + (uint32_t)l);
-
-        if ((l & 3) == 0) { post(); hear(); }
     }
-    spread(k, streams[1], split_ffn, streams[0]); now_talk = was;
+    @autoreleasepool {
+        [(id<MTLResidencySet>)resident_buffers addAllocation:shelf_buffer[shelf]];
+        [(id<MTLResidencySet>)resident_buffers commit];
+    }
+    return true;
 }
 
-enum { GUESSES = 5, BLANK = 128799, D_NAMES = 128, D_PICKS = 3, D_GATE = 3225600, D_DOWN = 3502080, SHORT = 31457 };
-static int d_bank[3][D_NAMES], d_bank_n[3];
-static void draft_vocabulary(int at) { while (now_talk->short_to <= at) { const int w = history[now_talk->short_to++]; if (!in_short[w]) in_short[w] = 1 | (uint32_t)now_talk->short_to << 2, short_word[short_n++] = w; } }
-static void draft_cut(int n) { while (short_n > SHORT && in_short[short_word[short_n - 1]] >> 2 > (uint32_t)n) in_short[short_word[--short_n]] = 0; if (now_talk->short_to > n) now_talk->short_to = n; }
-static void matrix_f32(uint32_t in, uint32_t out, place w, place x, place y, int rows) { matrix_args(say, in, out, in * 4, 4, (uint32_t)rows, 1); K(MATRIX_F32); C(0, say, 112); B(1, w, 0); B(2, x, 0); B(3, y, 0); T(128); G(out, (uint64_t)rows, 1, 32, 8, 1); }
-static void mix_down(place from, place split, place to, int rows, uint32_t stride) { const uint32_t q[22] = {WIDE, 0, STREAMS, 0, (uint32_t)rows, 0, 4, 0, 20480, 0, 81920, 0, 4, 0, stride, 0, 4, 0, 20480}; K(MIX_DOWN); C(0, q, 88); B(1, from, 0); B(2, split, 0); B(3, to, 0); G(5 * (uint64_t)rows, 1, 1, 256, 1, 1); }
-static void mix_up(place from, place fn, place fn_scale, place fn_base, place split, int rows) {
-    const uint32_t w = STATE * 4, a = w * (uint32_t)rows, n[36] = {STATE, STATE / 4, w, 0, a, 0, a, 0, bits_of(NOTHING), (uint32_t)rows, 1, 1, 1, 1, 1, 1, 1, 1, w, 0, w, 0, w, 0, a, 0, w, 0, w, 0, a, 0, w, 0, w, 0}, p[12] = {STREAMS, 20, (uint32_t)rows, 0, 24, 0, 96, 0, 96, 0, bits_of(HARDLY), 0};
-    K(PLAIN_NORM); C(0, n, 144); B(1, from, 0); B(2, from, 0); B(3, from, 0); B(4, d_flat, 0); T(128); G((uint64_t)rows, 1, 1, 1024, 1, 1);
-    matrix_f32(STATE, 24, fn, d_flat, mixes, rows);
-    K(SINKHORN); C(0, p, 48); B(1, mixes, 0); B(2, fn_scale, 0); B(3, fn_base, 0); B(4, split, 0); G(1, 1, 1, (uint64_t)rows, 1, 1);
-}
-static void spread_rows(int k, place y, place from, place split, place to) {
-    const uint32_t a[40] = {WIDE, 0, STREAMS, 0, (uint32_t)k, 0, 4, 0, 20480, 0, 4, 0, 20480, 0, 4, 0, 20480, 0, 81920, 0, 4, 0, 96, 0, 4, 0, 16, 0, 96, 0, 4, 0, 20480, 0, 81920, 0, 0, 0, 0, 0};
-    K(SPREAD); C(0, a, sizeof a); B(1, y, 0); B(2, from, 0); B(3, split, 16); B(4, split, 32); B(5, y, 0); B(6, to, 0); G(5 * (uint64_t)k, 1, 1, 256, 1, 1);
-}
-static void append_ring(place src,int offset,place dst,uint64_t base,int first,int n,bool parallel) {
-    for(int r=0;r<n;){
-        const int i=(first+r)&(RING-1), k=n-r<RING-i?n-r:RING-i;
-        beside=parallel||r;copy(src,(uint64_t)(offset+r)*2048,dst,base+(uint64_t)i*2048,KEYVALUE*(uint32_t)k);r+=k;
+/* Returns false while a delivery is on its way into the last shelf. The last one leaves: it was filled last,
+   and its experts are needed no more often than those of any other. */
+static bool remove_last_shelf(void)
+{
+    int first_slot = slot_count - EXPERTS_PER_SHELF, shelf = first_slot / EXPERTS_PER_SHELF, vacant = 0;
+    for (int position = 0; position < active_delivery_count; position++)
+        if (active_delivery(position)->slot >= first_slot)
+            return false;
+    for (int slot = first_slot; slot < slot_count; slot++)
+        vacate_slot(slot);
+    for (int i = 0; i < vacant_slot_count; i++)
+        if (vacant_slots[i] < first_slot)
+            vacant_slots[vacant++] = vacant_slots[i];
+    vacant_slot_count = vacant;
+    slot_count = first_slot;
+    @autoreleasepool {
+        [(id<MTLResidencySet>)resident_buffers removeAllocation:shelf_buffer[shelf]];
+        [(id<MTLResidencySet>)resident_buffers commit];
+        shelf_buffer[shelf] = nil;
     }
-}
-static void draft_learns(int at, int k, int row) {
-    static const struct { int down, one; uint32_t g, tg, r; } by[7] = {[2] = {K2_DOWN, K2_ONE, 160, 4096, 32}, [3] = {K3_DOWN, K3_ONE, 320, 2048, 16}, [4] = {K4_DOWN, K4_ONE, 320, 2048, 16}, [5] = {K5_DOWN, K5_ONE, 320, 2048, 16}, [6] = {K6_DOWN, K6_ONE, 320, 2048, 16}};
-    const place input = {draft_sees.b, draft_sees.at + (uint64_t)row * 3 * WIDE * 2};
-    matrix(by[k].down, 3 * WIDE, WIDE, d_main, input, next_x, k, by[k].r, by[k].tg, by[k].g, 32, 4); norm(next_x, WIDE, d_main_norm, next_x, half, true, k, 1024);
-    for (int s = 0; s < 3; s++) {
-        matrix(by[k].one, WIDE, KEYVALUE, d_keyval[s], half, kv, k, 4, 512, 128, 32, 2); norm(kv, KEYVALUE, d_keyval_norm[s], kv, half, false, k, 128); turn(kv, 0, 2048, HEAD, 1, at, k, false, speed_near); round_to(kv, 0, KEYVALUE, (uint32_t)k, 1);
-        append_ring(kv,0,d_window[s],0,at,k,false);
+    if (shared_shelves) {
+        munmap(shelf_address[shelf], (size_t)EXPERTS_PER_SHELF * EXPERT_BYTES);
+        shm_unlink(shared_memory_name(shelf));
     }
-}
-static void draft_guesses(int at, int k) {
-    draft_vocabulary(at);
-    const bool few = k == 3; const int ONE = few ? K3_ONE : K5_ONE, DOWN_K = few ? K3_DOWN : K5_DOWN; const uint64_t R = (uint64_t)k; const uint32_t near = at < WINDOW ? (uint32_t)at : WINDOW, parts = (near + (uint32_t)k + 15) / 16;
-    const uint32_t b[9] = {near, RING, (uint32_t)at - near & (RING - 1), (uint32_t)k, HEADS, 0, parts, 0, bits_of(.04419417382415922f)};
-    for (int s = 0; s < 3; s++) {
-        const place from = s ? d_streams[0] : d_state, before = s ? d_split_b : split_first;
-        mix_up(from, d_attn_mix[s], d_attn_mix_scale[s], d_attn_mix_base[s], d_split_a, k); mix_down(from, before, next_x, k, s ? 96 : 16); norm(next_x, WIDE, d_attn_norm[s], normed, half, true, k, 1024);
-        matrix(ONE, WIDE, QUERY, d_query_a[s], half, query_low, k, 4, 512, 320, 32, 2); matrix(ONE, WIDE, KEYVALUE, d_keyval[s], half, kv, k, 4, 512, 128, 32, 2);
-        norm(query_low, QUERY, d_query_norm[s], query_low, half, true, k, 320); if (few) matrix(K3_QUERY, QUERY, HEADS * HEAD, d_query_b[s], half, query, k, 8, 0, 512, 32, 8); else matrix(K5_QUERY, QUERY, HEADS * HEAD, d_query_b[s], half, query, k, 4, 0, 1024, 32, 8); norm(kv, KEYVALUE, d_keyval_norm[s], kv, half, false, k, 128);
-        turn(query, 0, HEADS * HEAD * 4, HEAD, HEADS, at, k, false, speed_near); turn(kv, 0, 2048, HEAD, 1, at, k, false, speed_near); round_to(kv, 0, KEYVALUE, k, 1);
-        K(D_BACK); C(0, b, 36); B(1, query, 0); B(2, d_window[s], 0); B(3, kv, 0); B(4, partial, 0); T(16384); G(parts, 4, R, 256, 1, 1);
-        K(D_BACK_SUM); C(0, b, 36); B(1, partial, 0); B(2, d_sinks[s], 0); B(3, heads, 0); G(HEADS, R, 1, 128, 1, 1);
-        turn(heads, 0, HEADS * HEAD * 4, HEAD, HEADS, at, k, true, speed_near); halves(heads, half, HEADS * HEAD / 4 * (uint32_t)k, 1);
-        matrix_args(say, 4096, 1024, 2176, 1, 1, few ? 8 : 4); say[18] = 8192; say[20] = 65536; say[22] = 32768; K(few ? K3_OUT_A : K5_OUT_A); C(0, say, 112); B(1, d_out_a[s], 0); B(2, half, 0); B(3, low, 0); B(4, half_low, 0); T(1024); G(64, 1, GROUPS, 32, few ? 4 : 8, 1);
-        matrix_args(say, 8192, WIDE, 4352, 1, 1, few ? 8 : 4); K(few ? K3_OUT_B : K5_OUT_B); C(0, say, 112); B(1, d_out_b[s], 0); B(2, half_low, 0); B(3, block, 0); G(few ? 160 : 320, 1, 1, 32, 4, 1);
-        spread_rows(k, block, from, d_split_a, d_streams[1]);
-        mix_up(d_streams[1], d_ffn_mix[s], d_ffn_mix_scale[s], d_ffn_mix_base[s], d_split_b, k); mix_down(d_streams[1], d_split_a, next_x, k, 96); norm(next_x, WIDE, d_ffn_norm[s], normed, half, true, k, 1024);
-        matrix_f32(WIDE, D_NAMES, d_router[s], normed, scores, k);
-        const struct { uint32_t n, used, stride; float scale; } r = {D_NAMES, D_PICKS, D_PICKS, 1.5f}; K(D_ROUTER); C(0, &r, 16); B(1, scores, 0); B(2, d_bias, (uint64_t)s * D_NAMES * 4); B(3, picked, 0); B(4, picked_weight, 0); T(512); G(R, 1, 1, 32, 1, 1);
-        matrix(DOWN_K, WIDE, INNER, d_shared_gate[s], half, low, k, 16, 2048, 144, 32, 4); matrix(DOWN_K, WIDE, INNER, d_shared_up[s], half, (place){low.b, low.at + TILE * INNER * 4}, k, 16, 2048, 144, 32, 4);
-        const uint32_t n = INNER * (uint32_t)k, g_[16] = {n, 0, 4 * n, 0, n, 0, 4 * n, 0, n, 0, 4 * n, 0, 0, 0, bits_of(1), bits_of(10)}, W = 3 * (uint32_t)k;
-        K(GATE); C(0, g_, 64); B(1, low, 0); B(2, low, TILE * INNER * 4); B(3, low, TILE * INNER * 8); B(4, half, 0); G(9 * R, 1, 1, 256, 1, 1);
-        matrix(DOWN_K, INNER, WIDE, d_shared_down[s], half, next_x, k, 16, 2048, 320, 32, 4);
-        const uint32_t E_ = D_NAMES, p[4] = {(uint32_t)k, WIDE, 5, 2}, q[4] = {W, 9216, 261, 55296};
-        const uint32_t u[34] = {3, (uint32_t)k, 12, 0, WIDE, INNER, E_, 0, 70, 0, 1400, 0, D_GATE, 0, WIDE, 1, (uint32_t)k, 1, 4, 0, 20480, 0, 20480, 0, INNER, 3, 9216, 0, 1}, v[12] = {INNER, W, 9216, 0, 9216, 0, 9216, 0, 4, 0, 0, bits_of(10)};
-        const uint32_t d[34] = {3, (uint32_t)k, 12, 0, INNER, WIDE, E_, 0, 136, 0, 1224, 0, 6266880, 0, INNER, 3, (uint32_t)k, 1, 4, 0, 9216, 0, 27648, 0, WIDE, 3, 20480, 0, 2};
-                K(PLANES); B(0, normed, 0); B(1, planes_a, 0); B(2, planes_b, 0); C(3, p, 16); E(WIDE * R, 1, 1, 256);
-        K(D_UP); C(0, u, 136); C(1, v, 48); B(2, d_gate_bank[s], 0); B(3, d_up_bank[s], 0); B(4, normed, 0); B(5, d_mid[0], 0); B(6, d_mid[1], 0); B(7, d_mid[2], 0); B(8, picked, 0); B(9, picked_weight, 0); B(10, d_order, 0); B(12, planes_a, 0); B(13, planes_b, 0); T(1280); G(72, 1, W, 32, 5, 1);
-        K(D_PLANES); B(0, d_mid[2], 0); B(1, planes_a, 0); B(2, planes_b, 0); C(3, q, 16); B(4, d_order, 0); E(INNER, W, 1, 128);
-        K(D_DOWN_); C(0, d, 136); B(1, d_down_bank[s], 0); B(2, planes_a, 0); B(3, planes_b, 0); B(4, tails, 0); B(5, picked, 0); G(40, R, 3, 32, 4, 1);
-        const uint32_t s6[8] = {WIDE, 3, (uint32_t)k, D_NAMES, 12, 0, 20480, 0}; K(SUM_SIX); C(0, s6, 32); B(1, d_down_bank[s], 0); B(2, tails, 0); B(3, block, 0); B(4, picked, 0); B(5, next_x, 0); B(6, block, 0); E(WIDE, R, 1, 256);
-        spread_rows(k, block, d_streams[1], d_split_b, d_streams[0]);
-        if (!s) post();
-    }
-    mix_down(d_streams[0], d_split_b, next_x, k, 96); norm(next_x, WIDE, d_last_norm, normed, half, false, k, 1024);
-    const uint32_t w[4] = {WIDE, (uint32_t)short_n, 1440, WORDS}; K(few ? D_WORDS3 : D_WORDS); C(0, w, 16); B(1, (place){file[FIRST_LOOK].b, 0}, 0); B(2, normed, 0); B(3, d_odds, 0); B(4, d_short, 0); G(few ? (short_n + 15) / 16 : (short_n + 127) / 128, 1, 1, 32, 4, 1);
+    return true;
 }
 
-enum { CUT = 512, NEXT = 256 };
-static float bend_by = 2;
-typedef struct { int32_t *id; float *p; int n; float most; } cut;
-static int32_t answer_id[WORDS], offer_id[GUESSES][CUT];
-static float answer_p[WORDS], offer_p[GUESSES][CUT];
-static cut answer_space = {answer_id, answer_p}, was_drawn_from[GUESSES];
-static uint64_t dice = 0x9E3779B97F4A7C15ull;
-static float temperature = 1, top_p = 1, min_p = .05f; static int top_k;
-static const uint16_t *next_word;
-static const uint8_t *pair_left, *pair_right;
-static float throw_dice(void) { dice ^= dice << 13; dice ^= dice >> 7; dice ^= dice << 17; return (float)(dice >> 40) / 16777216.0f; }
-static void settle(cut *c,double mass) {
-    const int most = top_k > 0 && top_k < c->n ? top_k : c->n; double all = 0, sum = 0; float plain = 0; const float top = c->p[0];
-    for (int i = 0; i < c->n; i++) plain += expf(c->p[i] - top); c->most = 1 / plain;
-    for (int i = 0; i < most; i++) all += c->p[i] = expf((c->p[i] - top) / temperature);
-    c->n = 0; for (int i = 0; i < most; i++) { if (i && c->p[i] < min_p) break; sum += c->p[i]; c->n = i + 1; if (top_p < 1 && sum >= top_p * (mass>0?mass:all)) break; }
-    for (int i = 0; i < c->n; i++) c->p[i] = (float)(c->p[i] / sum);
-}
-static void insert(cut *c, int limit, int32_t id, float z) { int j = c->n < limit ? c->n++ : limit - 1; while (j && c->p[j - 1] < z) { c->p[j] = c->p[j - 1]; c->id[j] = c->id[j - 1]; j--; } c->p[j] = z; c->id[j] = id; }
-
-static void every_word(const float *z,cut *c) {
-    static int ids[WORDS];
-    static uint32_t order_key[WORDS];
-    unsigned freq[4][256]={0};
-    for(int i=0;i<WORDS;i++){
-        uint32_t u;memcpy(&u,z+i,4);if(!(u<<1))u=0;
-        u^=u>>31?0:0x7fffffffU;
-        order_key[i]=u;c->id[i]=i;
-        for(int d=0;d<4;d++)freq[d][(u>>(d*8))&255]++;
-    }
-    for(int d=0;d<4;d++){
-        int *src=d&1?ids:c->id,*dst=d&1?c->id:ids;
-        unsigned total=0,*count=freq[d];
-        for(int j=0;j<256;j++){unsigned n=count[j];count[j]=total;total+=n;}
-        for(int i=0;i<WORDS;i++){int j=src[i];dst[count[(order_key[j]>>(d*8))&255]++]=j;}
-    }
-    c->n=top_k>0&&top_k<WORDS?top_k:WORDS;
-    for(int i=0;i<c->n;i++)c->p[i]=z[c->id[i]];
-    settle(c,0);
-}
-static void cut_of_model(const float *z, cut *c) {
-    const bool prefix=temperature==1 && !top_k && min_p==0 && top_p>0 && top_p<1;
-    if(!prefix&&temperature>0&&(min_p<=0||(top_p<1&&top_k>0))){every_word(z,c);return;}
-    float32x4_t m = vdupq_n_f32(-INFINITY); for (int i = 0; i < WORDS; i += 4) m = vmaxq_f32(m, vld1q_f32(z + i));
-    const float top = vmaxvq_f32(m), low = temperature > 0 ? top - 16 * temperature : top, edge = prefix ? top-logf((float)CUT) : min_p > 0 && temperature > 0 ? top + temperature * logf(min_p) - 1e-3f : low; const float32x4_t e = vdupq_n_f32(edge); c->n = 0; c->most = 1;
-
-    double mass=0;
-    if(temperature>0&&top_p<1){
-        int n=WORDS;const float sub=-top,inv=1.f/temperature;
-        vDSP_vsadd(z,1,&sub,c->p,1,n);
-        if(temperature!=1)vDSP_vsmul(c->p,1,&inv,c->p,1,n);
-        vvexpf(c->p,c->p,&n);
-        for(int j=0;j<n;j++)mass+=c->p[j];
-    }
-    for (int i = 0; i < WORDS; i += 16) { const uint32x4_t a = vorrq_u32(vcgeq_f32(vld1q_f32(z + i), e), vcgeq_f32(vld1q_f32(z + i + 4), e)), b = vorrq_u32(vcgeq_f32(vld1q_f32(z + i + 8), e), vcgeq_f32(vld1q_f32(z + i + 12), e)); if (vmaxvq_u32(vorrq_u32(a, b))) for (int j = i; j < i + 16; j++) if(z[j]>=edge){if(! (temperature>0)){c->id[0]=j;c->n=1;c->p[0]=1;return;}
-            if(c->n==CUT){every_word(z,c);return;}insert(c,CUT,j,z[j]);} }
-    if(prefix){
-
-        double need=mass*top_p, sum=0;
-        for(int i=0;i<c->n;i++){
-            sum+=expf(c->p[i]-top);
-            if(fabs(sum-need)<=mass*1.e-5)break;
-            if(sum>need) { settle(c,mass); c->most=1.0/mass; return; }
+static void remove_shelves_down_to(int slots)
+{
+    forget_finished_gpu_tasks();                                   /* a task holds the memory it was sent with */
+    [(id<MTLResidencySet>)resident_buffers endResidency];          /* so the memory leaves at once */
+    for (int position = active_delivery_count; position-- > 0;)
+        if (!active_delivery(position)->requested_bytes)
+            cancel_delivery(position);
+    while (slot_count > slots)
+        if (!remove_last_shelf()) {
+            wait_for_drive();
+            collect_deliveries();
         }
-        every_word(z,c);return;
-    }
-    if (temperature > 0) settle(c,mass); else { c->n = 1; c->p[0] = 1; }
-}
-static bool echo_of(int a, int b) {
-    static char both[2048]; static ds4_tokens t; const uint32_t m = word_len[a], n = word_len[b]; if (!n || n > m || m > 512 || memcmp(word_at[a] + m - n, word_at[b], n) || memmem(word_at[b], n, "｜", 3)) return false;
-    size_t x, y; char *p = ds4_token_text(NULL, a, &x), *q = ds4_token_text(NULL, b, &y); memcpy(both, p, x); memcpy(both + x, q, y); bool blank = false, far_ = false, sign = false; for (size_t i = 0; i < x + y; i++) { const uint8_t c = (uint8_t)both[i]; far_ |= c >= 128; sign |= c < 128 && !isalnum(c); blank |= i >= x && isspace(c); } free(p); free(q); if (blank || (far_ && sign)) return false; t.len = 0; words(both, x + y, &t); return t.len != 2 || t.v[0] != a || t.v[1] != b;
-}
-static float draw_scores[WORDS];
-static const float *exclude_score(const float *z, int i) { if (z != draw_scores) memcpy(draw_scores, z, sizeof draw_scores); draw_scores[i] = -1e30f; return draw_scores; }
-static const float *cut_behind(const float *z, int before, cut *c) {
-    for (bool bad = true; bad;) { cut_of_model(z, c); bad = false; for (int i = 0; before >= 0 && i < c->n; i++) if (echo_of(before, c->id[i])) z = exclude_score(z, c->id[i]), bad = true; } return z;
-}
-static float fits(const uint8_t *a, const uint8_t *b) {
-    float all = 0; for (int k = 0; k < 8; k++, a += 34, b += 34) { __fp16 g, h; memcpy(&g, a, 2); memcpy(&h, b, 2); const int8_t *x = (const int8_t *)a + 2, *y = (const int8_t *)b + 2; all += (float)g * (float)h * (float)vaddvq_s32(vdotq_s32(vdotq_s32(vdupq_n_s32(0), vld1q_s8(x), vld1q_s8(y)), vld1q_s8(x + 16), vld1q_s8(y + 16))); }
-    return all;
+    [(id<MTLResidencySet>)resident_buffers requestResidency];
 }
 
-static int8x16_t proposed_even[WIDE/32], proposed_odd[WIDE/32];
-static float proposed_step[WIDE/32];
-static void pack_proposed(const float *x) {
-    for (int k = 0; k < WIDE/32; k++) {
-        float32x4x4_t a=vld1q_f32_x4(x+32*k), b=vld1q_f32_x4(x+32*k+16);
-        float32x4_t h=vdupq_n_f32(0);
-        for(int j=0;j<4;j++) h=vmaxq_f32(h,vmaxq_f32(vabsq_f32(a.val[j]),vabsq_f32(b.val[j])));
-        const float peak=vmaxvq_f32(h), inv=peak>0 ? 127.f/peak : 0;
-        proposed_step[k]=peak/127.f;
-        int8x8_t q[4];
-        for (int j=0;j<2;j++) {
-            q[j]=vmovn_s16(vcombine_s16(vmovn_s32(vcvtnq_s32_f32(vmulq_n_f32(a.val[2*j],inv))),vmovn_s32(vcvtnq_s32_f32(vmulq_n_f32(a.val[2*j+1],inv)))));
-            q[j+2]=vmovn_s16(vcombine_s16(vmovn_s32(vcvtnq_s32_f32(vmulq_n_f32(b.val[2*j],inv))),vmovn_s32(vcvtnq_s32_f32(vmulq_n_f32(b.val[2*j+1],inv)))));
+static void exit_before_memory_is_exhausted(double swap_growth)
+{
+    fprintf(stderr, "\nThis Mac runs out of memory (%.1f GiB held, swap grew by %.1f GiB): the engine ends now to free its own.\n",
+        memory_figures.wired, swap_growth);
+    do_last_deeds();
+    _exit(76);
+}
+
+static bool memory_is_nearly_exhausted(void)
+{
+    return memory_figures.wired >= memory_figures.all - ALWAYS_FREE_GIB;
+}
+
+/* Others take still more: all shelves leave, the conversation stays, and the work goes on as soon as there is
+   room for the fewest shelves. That may take a quarter of an hour; one more GiB of swap ends the program. */
+static void wait_until_memory_is_available(double swap_growth)
+{
+    fprintf(stderr, "\nThis Mac is short of memory (%.1f GiB held, swap grew by %.1f GiB): waiting for room.\n",
+        memory_figures.wired, swap_growth);
+    remove_shelves_down_to(0);
+    const double begun = current_milliseconds(), highest_growth = swap_growth + 1;
+    double calm_since = begun, previous_growth = swap_growth;
+    for (;;) {
+        usleep(250000);
+        if (ds4_idle_soon)
+            ds4_idle_soon();
+        observe_memory();
+        double now = current_milliseconds(), growth = memory_figures.swapped - swap_at_start;
+        if (growth >= highest_growth || memory_is_nearly_exhausted() || now - begun > 900000)
+            exit_before_memory_is_exhausted(growth);
+        if (growth > previous_growth + .02 || memory_figures.pressure >= 4)
+            calm_since = now;
+        previous_growth = growth;
+        if (now - calm_since > 2000 &&
+            compute_spare_memory() > (double)FEWEST_SLOTS * EXPERT_BYTES / GIBIBYTE + .5)
+            break;
+    }
+    while (slot_count < FEWEST_SLOTS)
+        if (!add_shelf())
+            exit_before_memory_is_exhausted(previous_growth);
+    while (active_delivery_count || vacant_slot_count > SLOTS_LEFT_VACANT) {
+        begin_waiting_deliveries(true);
+        wait_for_drive();
+        collect_deliveries();
+    }
+    swap_at_start += previous_growth;   /* what others hold in the swap from now on is the new beginning */
+    shrink_at_growth = 1;
+    pause_at_growth = 2;
+    memory_calm_since = current_milliseconds();
+}
+
+/* Others have left room for some time: one shelf every half second while there is plenty. */
+static void add_shelf_if_affordable(double now)
+{
+    double room = fmin(compute_spare_memory() - 3,
+        memory_figures.free + fmax(0, memory_figures.files - 3) - ALWAYS_FREE_GIB);
+    double gpu_room =
+        ((double)gpu_device.recommendedMaxWorkingSetSize - (double)gpu_device.currentAllocatedSize) / GIBIBYTE;
+    if (slot_count >= slot_limit || vacant_slot_count > SLOTS_LEFT_VACANT || now - memory_calm_since < 30000)
+        return;
+    if (room < 1.5 || gpu_room < 1.6 || memory_figures.wired + .6 > memory_figures.all - ALWAYS_FREE_GIB - 2)
+        return;
+    if (!add_shelf())
+        return;
+    memory_calm_since = now - (room > 3 ? 29500 : 27000);
+}
+
+/* Looks four times a second how the memory is: between two evaluations (page_side -1), and inside a long text,
+   where the last task of that side has to end before a shelf may leave. (The task itself is not handed over:
+   whoever holds a task holds its memory.) */
+static void adapt_to_available_memory(int page_side)
+{
+    const bool is_inside_text = page_side >= 0;
+    const double now = last_activity_time = current_milliseconds();
+    reclaim_shelves();
+    if (now - last_memory_check[is_inside_text] < MEMORY_CHECK_INTERVAL_MS)
+        return;
+    last_memory_check[is_inside_text] = now;
+    observe_memory();
+    const double growth = memory_figures.swapped - swap_at_start;
+    if (memory_is_nearly_exhausted())
+        exit_before_memory_is_exhausted(growth);
+    const bool is_severe = growth >= shrink_at_growth || (memory_figures.pressure >= 4 && !is_inside_text);
+    if (is_severe && slot_count > FEWEST_SLOTS) {
+        if (is_inside_text)
+            wait_for_gpu_task(page_expert_task[page_side]);
+        remove_shelves_down_to(FEWEST_SLOTS);
+        if (growth >= shrink_at_growth) {
+            shrink_at_growth = growth + .1;
+            pause_at_growth = fmax(2, growth + .25);
         }
-        int8x16_t lo=vcombine_s8(q[0],q[1]),hi=vcombine_s8(q[2],q[3]);
-        proposed_even[k]=vuzp1q_s8(lo,hi);
-        proposed_odd[k]=vuzp2q_s8(lo,hi);
-    }
-}
-static inline float draft_four(const uint8_t *p) {
-    float32x4_t y=vdupq_n_f32(0);
-    const uint8x16_t mask=vdupq_n_u8(15), bias=vdupq_n_u8(8);
-    for (int k=0;k<WIDE/32;k++) {
-        const uint8x16_t z=vld1q_u8(p+16*k);
-        int32x4_t r=vdotq_s32(vdupq_n_s32(0),vreinterpretq_s8_u8(vsubq_u8(vandq_u8(z,mask),bias)),proposed_even[k]);
-        r=vdotq_s32(r,vreinterpretq_s8_u8(vsubq_u8(vshrq_n_u8(z,4),bias)),proposed_odd[k]);
-        const uint16_t u=p[WIDE/2+k], bits=((u&128)<<8)|((u&127)<<7);
-        __fp16 sc;memcpy(&sc,&bits,2);
-        y=vfmaq_n_f32(y,vcvtq_f32_s32(r),proposed_step[k]*(4.f*(float)sc));
-    }
-    return vaddvq_f32(y);
-}
-static void refine_proposed(cut *c,const float *x,const float *z,const uint8_t *head,int rows) {
-    pack_proposed(x);
-    const int n=c->n;c->n=0;
-    for (int i=0;i<n;i++){
-        const int w=c->id[i];
-        const float value=i<rows?draft_four(head+(size_t)w*(WIDE/32)*17)+(c->p[i]-z[w]):c->p[i];
-        insert(c,64,w,value);
+        memory_calm_since = now;
+    } else if (growth >= pause_at_growth) {
+        if (is_inside_text)
+            wait_for_gpu_task(page_expert_task[page_side]);
+        wait_until_memory_is_available(growth);
+    } else if (is_severe || memory_figures.pressure >= 2 || memory_figures.free + memory_figures.files < 3.5 ||
+               memory_figures.wired >= memory_figures.all - ALWAYS_FREE_GIB - 1) {
+        memory_calm_since = now;
+        if (!is_inside_text && slot_count > GENTLE_SLOTS)
+            remove_last_shelf();
+    } else if (!is_inside_text) {
+        add_shelf_if_affordable(now);
     }
 }
 
-static int refine_rows = 16;
-static int guess(int row, int last, cut *c) {
-    const int before = history[last]; const float *z = (const float *)at_(d_odds) + (uint64_t)row * WORDS; cut *near = &answer_space; near->n = 0; c->n = 0;
-    for (int i = 0; i < short_n; i++) { const float v = z[short_word[i]]; if ((near->n < 64 || v > near->p[63]) && short_word[i] != EOS) insert(near, 64, short_word[i], v); }
-    for (int i = 0; i < near->n; i++) in_short[near->id[i]] |= 2;
-    int n = near->n; for (int i = 0; i < NEXT; i++) { const uint16_t j = next_word[(uint64_t)before * NEXT + i]; if (j < SHORT) { const int32_t w = short_word[j]; if (w != EOS && !(in_short[w] & 2)) { in_short[w] |= 2; near->id[n] = w; near->p[n++] = z[w]; } } }
-    for (int i = 0; i < n; i++) { in_short[near->id[i]] &= ~2u; near->p[i] += fits(pair_left + 272ull * (uint32_t)before, pair_right + 272ull * (uint32_t)near->id[i]); if (c->n < 64 || near->p[i] > c->p[63]) insert(c, 64, near->id[i], near->p[i]); }
-    if (!c->n) return -1;
-    refine_proposed(c,(const float*)at_(normed)+(uint64_t)row*WIDE,z,(const uint8_t*)at_(output),refine_rows);
-    if (temperature > 0) settle(c,0); else { float all = 0; for (int i = 0; i < c->n; i++) all += expf(c->p[i] - c->p[0]); c->most = 1 / all; c->n = 1; c->p[0] = 1; return c->id[0]; }
-    float r = throw_dice(); for (int i = 0; i < c->n; i++) if ((r -= c->p[i]) <= 0) return c->id[i]; return c->id[c->n - 1];
+/* ======== WHICH EXPERTS A ROW GETS ======== */
+
+/* Each row spreads its part among its experts by their weights. */
+static void remember_demand(int layer, int rows, const int *names, const float *weights, float part)
+{
+    for (; rows--; names += 6, weights += 6) {
+        float total = 0;
+        for (int i = 0; i < 6; i++)
+            total += names[i] >= 0 && weights[i] > 0 ? weights[i] : 0;
+        for (int i = 0; i < 6; i++) {
+            if (names[i] < 0 || weights[i] <= 0)
+                continue;
+            int expert = layer * EXPERTS_PER_LAYER + names[i];
+            recent_demand[expert] = compute_recent_demand(expert) + part * weights[i] / total;
+            recent_demand_time[expert] = generated_row_count;
+        }
+    }
 }
-static const cut *bent(const cut *p, const cut *q) {
-    static float of_q[4096], p_[4096]; static cut b; float lo = 1 / bend_by, hi = 1; if (p->n > 4096) return p;
-    for (int i = 0; i < p->n; i++) { of_q[i] = 0; for (int j = 0; j < q->n; j++) if (q->id[j] == p->id[i]) { of_q[i] = q->p[j]; break; } }
-    for (int t = 0; t < 20; t++) { const float c = (lo + hi) / 2; float s = 0; for (int i = 0; i < p->n; i++) s += fminf(fmaxf(of_q[i], c * p->p[i]), c * bend_by * p->p[i]); if (s < 1) lo = c; else hi = c; }
-    float s = 0; for (int i = 0; i < p->n; i++) s += p_[i] = fminf(fmaxf(of_q[i], hi * p->p[i]), hi * bend_by * p->p[i]); for (int i = 0; i < p->n; i++) p_[i] /= s;
-    b = *p; b.p = p_; return &b;
+
+/* An expert is minor when its weight to the power of 3.5 is less than a twenty-fifth of the row's. Minor
+   experts are never fetched, and the others share their part. */
+static void discard_minor_experts(int *names, float *weights)
+{
+    float importance[6], total = 0, kept = 0;
+    int count = 0;
+    for (int i = 0; i < 6; i++) {
+        bool is_present = names[i] >= 0 && weights[i] > 0;
+        importance[i] = is_present ? weights[i] * weights[i] * weights[i] * sqrtf(weights[i]) : 0;
+        total += importance[i];
+        count += is_present;
+    }
+    if (count < 2)
+        return;
+    for (int i = 0; i < 6; i++) {
+        if (importance[i] >= minor_share * total) {
+            kept += importance[i] / total;
+        } else if (importance[i] > 0) {
+            names[i] = -1;
+            weights[i] = 0;
+        }
+    }
+    if (kept < 1)
+        for (int i = 0; i < 6; i++)
+            weights[i] *= fminf(1.3f, 1 / kept);
 }
-static int from_the_rest(const cut *p, const cut *q) {
-    static float by_id[WORDS];float sum=0;
-    for(int i=0;i<p->n;i++)by_id[p->id[i]]=p->p[i];
-    if(q)for(int j=0;j<q->n;j++)by_id[q->id[j]]-=q->p[j];
-    int last=p->id[0];
-    for(int i=0;i<p->n;i++){const int w=p->id[i];if(by_id[w]>0)sum+=by_id[w],last=w;}
-    if(!(sum>0))return last;
-    float r=throw_dice()*sum;
-    for(int i=0;i<p->n;i++){int w=p->id[i];if(by_id[w]>0&&(r-=by_id[w])<=0)return w;}
+
+/* The price follows what waiting has cost; a thought may wait a third longer than a tool call, an answer
+   four times as long. With few shelves the price has to stay low. What is read ahead of its layer costs no
+   waiting, so it does not get dearer than at a price of .35. */
+static void adapt_waiting_price(void)
+{
+    if (priced_row_count > 0) {
+        float affordable = .25f * affordable_waits_per_row * patience_by_text_kind[priced_text_kind] * priced_row_count;
+        float price = waiting_prices[priced_text_kind] * expf(.06f * (price_paid / affordable - 1));
+        float highest = fmaxf(.25f, .25f + .25f * ((float)slot_count - 1400) / 1400);
+        waiting_prices[priced_text_kind] = fminf(fminf(highest, highest_waiting_price), fmaxf(.02f, price));
+    }
+    priced_text_kind = current_text_kind;
+    waiting_price = waiting_prices[priced_text_kind];
+    lowest_prediction_bid = prediction_threshold * fminf(waiting_price * waiting_price, .1225f);
+    price_paid = priced_row_count = 0;
+}
+
+static void await_expert(int name, float price)
+{
+    is_available[name] = true;
+    price_paid += price;
+    awaited_expert_count++;
+}
+
+static bool lies_in_memory(int expert)
+{
+    return has_shelf_slot(expert) && !(slot_of_expert[expert] & ON_ITS_WAY);
+}
+
+/* The next expert in the router's order that lies in memory, if it is among the first forty. */
+static int find_substitute(int layer, const float *probabilities, const int *used, const int *substitutes)
+{
+    const float *bias = (const float *)cpu_address(router_bias[layer]);
+    int best = -1, rank = 0;
+    for (int name = 0; name < EXPERTS_PER_LAYER; name++) {
+        if (best >= 0 && probabilities[name] + bias[name] <= probabilities[best] + bias[best])
+            continue;
+        if (!lies_in_memory(layer * EXPERTS_PER_LAYER + name))
+            continue;
+        bool is_used = false;
+        for (int i = 0; i < 6; i++)
+            is_used |= used[i] == name || substitutes[i] == name;
+        if (!is_used)
+            best = name;
+    }
+    if (best < 0 || !(probabilities[best] > 0))
+        return -1;
+    for (int name = 0; name < EXPERTS_PER_LAYER; name++)
+        rank += probabilities[name] + bias[name] > probabilities[best] + bias[best];
+    return rank < substitute_rank_limit ? best : -1;
+}
+
+/* Substitutes take the places of the experts the row does without, and the row is scaled up by the root of
+   what is still missing. */
+static void complete_row(int layer, int row, const float *probabilities, int *names, float *weights)
+{
+    float total = 0, present = 0, scale_of_probability = 0;
+    int heaviest = -1, substitutes[6] = {-1, -1, -1, -1, -1, -1};
+    for (int i = 0; i < 6; i++) {
+        if (names[i] < 0)
+            continue;
+        total += weights[i];
+        present += is_available[names[i]] ? weights[i] : 0;
+        if (heaviest < 0 || weights[i] > weights[heaviest])
+            heaviest = i;
+    }
+    if (heaviest < 0)
+        return;
+    if (!(present > 0)) {   /* a row needs one expert at least */
+        await_expert(names[heaviest], 1);
+        present = weights[heaviest];
+    }
+    observed_row_count++;
+    missing_share_total += (total - present) / total;
+    for (int i = 0; i < 6 && !scale_of_probability; i++)
+        if (router_names[row][i] >= 0 && router_weights[row][i] > 0 && probabilities[router_names[row][i]] > 0)
+            scale_of_probability = router_weights[row][i] / probabilities[router_names[row][i]];
+    float substitute_weights[6] = {0};
+    for (int i = 0; i < 6 && scale_of_probability && substitute_rank_limit; i++) {
+        if (names[i] < 0 || is_available[names[i]])
+            continue;
+        substitutes[i] = find_substitute(layer, probabilities, router_names[row], substitutes);
+        if (substitutes[i] < 0)
+            break;
+        substitute_weights[i] = scale_of_probability * probabilities[substitutes[i]];
+        present += substitute_weights[i];
+        substitute_count++;
+    }
+    const float gain = sqrtf(total / present);
+    for (int i = 0; i < 6; i++) {
+        if (names[i] < 0)
+            continue;
+        if (is_available[names[i]]) {
+            weights[i] *= gain;
+            continue;
+        }
+        float share = weights[i] / total, cost = share * share * absence_cost[layer * EXPERTS_PER_LAYER + names[i]];
+        skipped_expert_count++;
+        missing_cost_total += cost * row_reach_probability[row];
+        missing_cost_of_row[row] += cost;
+        names[i] = substitutes[i];
+        weights[i] = substitutes[i] < 0 ? 0 : substitute_weights[i] * gain;
+    }
+}
+
+/* Decides for up to six rows which missing experts are worth waiting for; the others are left out. */
+static void choose_experts_for_rows(int layer, int first_row, int rows)
+{
+    const int layer_start = layer * EXPERTS_PER_LAYER;
+    int (*names)[6] = (int (*)[6])cpu_address(chosen_experts) + first_row;
+    float (*weights)[6] = (float (*)[6])cpu_address(chosen_weights) + first_row;
+    const float *probabilities = (const float *)cpu_address(router_probabilities) + first_row * EXPERTS_PER_LAYER;
+
+    if (!layer && !first_row)
+        adapt_waiting_price();
+    for (int row = 0; row < rows && !layer; row++) {
+        priced_row_count += row_reach_probability[row];
+        missing_cost_of_row[row] = 0;
+    }
+    memcpy(router_names, names, sizeof *names * (size_t)rows);
+    memcpy(router_weights, weights, sizeof *weights * (size_t)rows);
+    for (int use = 0; use < 6 * rows; use++) {
+        int name = names[0][use];
+        if (name >= 0) {
+            expert_bid[name] = 0;
+            is_available[name] = lies_in_memory(layer_start + name);
+        }
+    }
+    for (int row = 0; row < rows; row++)
+        discard_minor_experts(names[row], weights[row]);
+    for (int use = 0; use < 6 * rows; use++)
+        is_minor[use] = router_names[0][use] >= 0 && router_weights[0][use] > 0 && names[0][use] < 0;
+
+    /* A row bids for a missing expert by the square of its share. */
+    for (int row = 0; row < rows; row++) {
+        float total = 0;
+        for (int i = 0; i < 6; i++)
+            total += names[row][i] >= 0 ? weights[row][i] : 0;
+        for (int i = 0; i < 6; i++) {
+            int name = names[row][i];
+            if (name < 0 || is_available[name])
+                continue;
+            float share = weights[row][i] / total;
+            expert_bid[name] += row_importance[row] * row_reach_probability[row] * share * share *
+                                absence_cost[layer_start + name];
+        }
+    }
+    for (int use = 0; use < 6 * rows; use++) {
+        int name = names[0][use];
+        if (name < 0 || is_available[name])
+            continue;
+        float undelivered = has_shelf_slot(layer_start + name) ? compute_undelivered_share(layer_start + name) : 1;
+        if (expert_bid[name] >= waiting_price * waiting_price * undelivered * price_factor)
+            await_expert(name, undelivered);
+    }
+
+    /* A row that has read a piece of a word, or is looked at for the second time, waits for more. */
+    for (int row = 0; row < rows; row++) {
+        const bool is_reconsidered = row_is_inside_word[row] == RECONSIDERED;
+        if (!is_reconsidered && (row_is_inside_word[row] != INSIDE_WORD || layer < INSIDE_WORD_FIRST_LAYER))
+            continue;
+        float total = 0;
+        for (int i = 0; i < 6; i++)
+            total += names[row][i] >= 0 ? weights[row][i] : 0;
+        for (int i = 0; i < 6; i++)
+            if (names[row][i] >= 0 && !is_available[names[row][i]] &&
+                weights[row][i] >= (is_reconsidered ? reconsidered_share : inside_word_share) * total)
+                await_expert(names[row][i], 1);
+    }
+    for (int row = 0; row < rows; row++)
+        complete_row(layer, row, probabilities + row * EXPERTS_PER_LAYER, names[row], weights[row]);
+
+    /* A minor expert that is available anyway comes back with its own weight. */
+    for (int use = 0; use < 6 * rows; use++) {
+        int name = router_names[0][use];
+        if (is_minor[use] && is_available[name]) {
+            names[0][use] = name;
+            weights[0][use] = router_weights[0][use];
+        }
+    }
+}
+
+/* ======== THE CURRENT LAYER ======== */
+
+static void add_use_to_group(int is_missing, int name, int use)
+{
+    int newest = newest_group[is_missing][name];
+    if (newest < 0 || expert_groups[is_missing][newest].use_count == ROWS_PER_EXPERT_GROUP) {
+        newest = newest_group[is_missing][name] = expert_group_count[is_missing]++;
+        expert_groups[is_missing][newest].name = (uint16_t)name;
+        expert_groups[is_missing][newest].use_count = 0;
+    }
+    ExpertGroup *group = &expert_groups[is_missing][newest];
+    group->uses[group->use_count++] = (uint16_t)use;
+}
+
+/* The list tells the GPU how many groups there are and what is in each of them. */
+static void write_expert_work_list(uint32_t *list, int is_missing)
+{
+    const float *weights = (const float *)cpu_address(chosen_weights);
+    const uint32_t count = (uint32_t)expert_group_count[is_missing];
+    memcpy(list + 4, (uint32_t[3]){18, count, 1}, 12);     /* the size of the second step, down */
+    memcpy(list + 12, (uint32_t[3]){72, 1, count}, 12);    /* the size of the first step, gate and up */
+    for (uint32_t i = 0; i < count; i++) {
+        const ExpertGroup *group = &expert_groups[is_missing][i];
+        uint32_t *entry = list + 16 + 10 * i, heavy_uses = 0;
+        entry[0] = group->name;
+        entry[1] = group->use_count;
+        for (int j = 0; j < ROWS_PER_EXPERT_GROUP; j++)
+            entry[2 + j] = group->uses[j];
+        for (int j = 0; j < group->use_count; j++)
+            heavy_uses |= (uint32_t)(weights[group->uses[j]] >= .3f) << j;
+        entry[6] = heavy_uses;
+    }
+}
+
+/* What was predicted for this layer and is not used waits behind everything else. */
+static void postpone_wrong_predictions(int layer)
+{
+    for (int position = active_delivery_count; position-- > 0;) {
+        const Delivery *delivery = active_delivery(position);
+        if (delivery->urgency == URGENT && is_predicted[delivery->expert] &&
+            delivery->expert / EXPERTS_PER_LAYER <= layer)
+            postpone_delivery(position);
+    }
+}
+
+/* The router has answered for the current layer: the GPU begins with the experts in memory, and the others
+   are brought meanwhile. */
+static void handle_chosen_experts(void)
+{
+    const int layer = current_layer, layer_start = layer * EXPERTS_PER_LAYER;
+    const int rows = current_row_count - second_row_is_padding;
+    int *names = (int *)cpu_address(chosen_experts);
+    const float *weights = (const float *)cpu_address(chosen_weights);
+    uint32_t *lists = cpu_address(expert_work_lists) + (uint64_t)(ticket_number % TICKET_TOTAL) * 2 * WORK_LIST_LENGTH;
+
+    oldest_busy_clock = ++layer_clock;
+    if (!layer)
+        generated_row_count += (uint32_t)rows;
+    if (second_row_is_padding)
+        memset(names + 6 * rows, -1, 6 * sizeof *names);
+    remember_demand(layer, rows, names, weights, 1);
+    if (!every_expert_required)
+        choose_experts_for_rows(layer, 0, rows);
+
+    for (int use = 0; use < 6 * rows; use++)   /* nobody gives up a slot that this layer needs */
+        if (names[use] >= 0 && has_shelf_slot(layer_start + names[use]))
+            slot_last_needed[slot_of_expert[layer_start + names[use]] & ~ON_ITS_WAY] = layer_clock;
+    memset(newest_group, -1, sizeof newest_group);
+    memset(is_awaited, 0, sizeof is_awaited);
+    expert_group_count[0] = expert_group_count[1] = 0;
+    for (int use = 0; use < 6 * rows; use++) {
+        if (names[use] < 0)
+            continue;
+        int expert = layer_start + names[use];
+        experts_wanted++;
+        correct_prediction_count += is_predicted[expert];
+        is_predicted[expert] = false;
+        if (!has_shelf_slot(expert))
+            bring_expert(expert, URGENT, layer);
+        else if (slot_of_expert[expert] & ON_ITS_WAY)
+            hasten_delivery(expert, layer);
+        experts_found += lies_in_memory(expert);
+        add_use_to_group(!lies_in_memory(expert), names[use], use);
+    }
+    int missing = 0;
+    for (int i = 0; i < expert_group_count[1]; i++) {
+        int name = expert_groups[1][i].name;
+        if (!is_awaited[name] && !lies_in_memory(layer_start + name)) {
+            is_awaited[name] = true;
+            missing++;
+        }
+    }
+    missing_expert_count = missing;
+    postpone_wrong_predictions(layer);
+    write_expert_work_list(lists, 0);
+    write_expert_work_list(lists + WORK_LIST_LENGTH, 1);
+    begin_waiting_deliveries(false);
+    if (missing) {
+        waiting_since = current_milliseconds();
+        waiting_count++;
+    }
+    tell_gpu(2 * ticket_number + (missing ? 1 : 2));
+}
+
+/* ---- prediction */
+static void bring_predicted_expert(int layer, int name)
+{
+    const int expert = layer * EXPERTS_PER_LAYER + name;
+    if (has_shelf_slot(expert) || delivery_count[URGENT] >= prediction_queue_limit ||
+        active_delivery_count >= DELIVERY_TOTAL / 2)
+        return;
+    bring_expert(expert, URGENT, layer);
+    /* it keeps its slot until its layer has come */
+    slot_last_needed[slot_of_expert[expert] & ~ON_ITS_WAY] = layer_clock + (uint32_t)(layer < 6 ? layer + 2 : 6);
+    is_predicted[expert] = true;
+    predicted_expert_count++;
+}
+
+/* As soon as the token is certain, while the small model still works. */
+static void predict_experts_from_token(int token)
+{
+    const uint16_t *entries = first_layers_table + 36 * (size_t)token;
+    if (!available_prediction_maps || !first_layers_table || every_expert_required)
+        return;
+    for (int i = 0; i < 6; i++) {
+        for (int layer = 0; layer < 6; layer++) {
+            const int name = entries[6 * layer + i] & 511;
+            const float probability = (float)(entries[6 * layer + i] >> 9) / 127;
+            if (name < EXPERTS_PER_LAYER && probability >= .3f &&
+                probability * probability * absence_cost[layer * EXPERTS_PER_LAYER + name] >=
+                    lowest_prediction_bid)
+                bring_predicted_expert(layer, name);
+        }
+    }
+    begin_waiting_deliveries(false);
+}
+
+/* The router's own rule: the weight of an expert is the root of its softened score, and its bias counts for
+   the order alone. A score below zero has a root of .8326 at most, so hardly one of these is among six. */
+static void choose_six_experts(const float *scores, const float *offsets, const float *bias, int *six)
+{
+    float highest_bias;
+    int count = 0;
+    vDSP_maxv(bias, 1, &highest_bias, EXPERTS_PER_LAYER);
+    for (int name = 0; name < EXPERTS_PER_LAYER; name++) {
+        const float score = scores[name] + offsets[name];
+        if (score <= 0 && count == 6 && predicted_order[six[5]] >= .8326f + highest_bias)
+            continue;
+        predicted_weights[name] = sqrtf(score > 20 ? score : log1pf(expf(score)));
+        predicted_order[name] = predicted_weights[name] + bias[name];
+        if (count == 6 && predicted_order[six[5]] >= predicted_order[name])
+            continue;
+        int place = count < 6 ? count++ : 5;
+        for (; place && predicted_order[six[place - 1]] < predicted_order[name]; place--)
+            six[place] = six[place - 1];
+        six[place] = name;
+    }
+}
+
+/* Where both maps name the same missing expert, a row that will wait for it anyway has it brought early. */
+static int find_doubly_predicted_expert(int layer, int target, int map, int row, const int *six, float *highest)
+{
+    int names[6], heaviest = -1, found = -1;
+    float weights[6], total = 0;
+    bool has_one = false;
+    for (int i = 0; i < 6; i++) {
+        names[i] = six[i];
+        weights[i] = predicted_weights[six[i]];
+    }
+    discard_minor_experts(names, weights);
+    for (int i = 0; i < 6; i++) {
+        if (names[i] < 0)
+            continue;
+        if (!map)
+            distant_predictions[layer & 1][names[i]] |= 1u << row;
+        has_one |= has_shelf_slot(target * EXPERTS_PER_LAYER + names[i]);
+        total += weights[i];
+        if (heaviest < 0 || weights[i] > weights[heaviest])
+            heaviest = i;
+    }
+    if (!map || layer < 2 || !(total > 0))
+        return -1;
+    const bool waits = row_is_inside_word[row] == RECONSIDERED ||
+                       (row_is_inside_word[row] == INSIDE_WORD && target >= INSIDE_WORD_FIRST_LAYER);
+    const float share = row_is_inside_word[row] == RECONSIDERED ? reconsidered_share : inside_word_share;
+    for (int i = 0; i < 6; i++) {
+        if (names[i] < 0 || !(distant_predictions[layer & 1][names[i]] >> row & 1) ||
+            has_shelf_slot(target * EXPERTS_PER_LAYER + names[i]))
+            continue;
+        if (!(waits && weights[i] >= share * total) && !(!has_one && i == heaviest))
+            continue;
+        const float value = weights[i] / total * row_reach_probability[row];
+        if (value > *highest) {
+            *highest = value;
+            found = names[i];
+        }
+    }
+    return found;
+}
+
+/* Behind the answer for a layer: what will the routers two and four layers later ask for? */
+static void predict_experts_from_rows(int layer, int rows)
+{
+    const float threshold = lowest_prediction_bid;
+    int doubly_predicted = -1, six[6];
+    float highest = 0;
+    memset(is_predicted + layer * EXPERTS_PER_LAYER, 0, EXPERTS_PER_LAYER);
+    if (!available_prediction_maps || every_expert_required)
+        return;
+    for (int map = PREDICTION_MAPS - 1; map >= 0; map--) {   /* the nearer layer first */
+        const int target = layer + prediction_distance[map];
+        if (!(available_prediction_maps >> map & 1) || target >= LAYERS)
+            continue;
+        memset(expert_bid, 0, sizeof expert_bid);
+        if (!map)   /* until now it held what was said two layers ago about the layer after the next */
+            memset(distant_predictions[layer & 1], 0, EXPERTS_PER_LAYER);
+        for (int row = 0; row < rows; row++) {
+            choose_six_experts((const float *)cpu_address(predicted_scores[layer & 1]) +
+                    (size_t)(map * ROWS_PER_EVALUATION + row) * EXPERTS_PER_LAYER,
+                prediction_offsets[map][layer], (const float *)cpu_address(router_bias[target]), six);
+            float total = 0;
+            for (int i = 0; i < 6; i++)
+                total += predicted_weights[six[i]];
+            for (int i = 0; i < 6 && total > 0; i++) {
+                const float share = predicted_weights[six[i]] / total;
+                expert_bid[six[i]] += row_importance[row] * row_reach_probability[row] * share * share *
+                                      absence_cost[target * EXPERTS_PER_LAYER + six[i]];
+            }
+            if (available_prediction_maps == 3) {
+                int name = find_doubly_predicted_expert(layer, target, map, row, six, &highest);
+                doubly_predicted = name < 0 ? doubly_predicted : name;
+            }
+        }
+        while (delivery_count[URGENT] < prediction_queue_limit) {
+            vDSP_Length best;
+            float bid;
+            vDSP_maxvi(expert_bid, 1, &bid, &best, EXPERTS_PER_LAYER);
+            if (bid < threshold)
+                break;
+            bring_predicted_expert(target, (int)best);
+            expert_bid[best] = 0;
+        }
+    }
+    if (doubly_predicted >= 0 && delivery_count[URGENT] < 2)
+        bring_predicted_expert(layer + 2, doubly_predicted);
+    begin_waiting_deliveries(false);
+}
+
+/* ---- waiting for what happens next */
+static uint32_t scramble_bits(uint32_t number, uint32_t position)
+{
+    uint32_t bits = number ^ position * 0x9E3779B9u;
+    bits *= 0x85EBCA6Bu;
+    bits ^= bits >> 13;
+    bits *= 0xC2B2AE35u;
+    return bits ^ bits >> 16;
+}
+
+/* The numbers of a router arrive in any order; they are complete when their checksum is right. */
+static bool router_has_answered(void)
+{
+    const uint32_t *answers = cpu_address(router_mailbox) + 32 + 16 * (ticket_number & 31);
+    const uint32_t *probabilities = cpu_address(router_probabilities);
+    const uint32_t *names = cpu_address(chosen_experts), *weights = cpu_address(chosen_weights);
+    const uint32_t probability_count = (uint32_t)(EXPERTS_PER_LAYER * current_row_count);
+    const uint32_t use_count = (uint32_t)(6 * current_row_count);
+    uint32_t expected = 0, checksum = 0;
+    for (int row = 0; row < current_row_count; row++) {
+        if (__atomic_load_n(answers + 2 * row, __ATOMIC_ACQUIRE) != ticket_number)
+            return false;
+        expected += answers[2 * row + 1];
+    }
+    for (uint32_t i = 0; i < probability_count; i++)
+        checksum += scramble_bits(probabilities[i], i);
+    for (uint32_t i = 0; i < use_count; i++)
+        checksum += scramble_bits(names[i], probability_count + i) +
+                    scramble_bits(weights[i], probability_count + use_count + i);
+    return checksum == expected;
+}
+
+/* How long the GPU takes until it asks again is learned for every layer, behind its last question and behind
+   the arrival it stood for. An answer that was there before the processor woke shortens the sleep. */
+static void learn_event_timing(double now)
+{
+    double *expected = &expected_delay[was_released][current_layer][delay_class];
+    if (has_slept) {
+        late_wakeup_count++;
+        *expected *= .93;
+    } else {
+        *expected += (*expected ? .25 : 1) * (now - last_event_time - *expected);
+    }
+    last_event_time = now;
+    has_slept = was_released = false;
+}
+
+/* One look at everything that can have happened: the drive, then the GPU. */
+static bool collect_events(void)
+{
+    const bool has_news = collect_deliveries();
+    if (current_layer == LAYERS || missing_expert_count || !router_has_answered()) {
+        begin_waiting_deliveries(false);
+        return has_news;
+    }
+    learn_event_timing(current_milliseconds());
+    handle_chosen_experts();
+    predict_experts_from_rows(current_layer, current_row_count - second_row_is_padding);
+    if (!missing_expert_count) {
+        ticket_number++;
+        current_layer++;
+    }
+    return true;
+}
+
+/* The processor sleeps while the GPU works: whatever it uses comes out of the GPU's power. */
+static void wait_for_next_event(void)
+{
+    if (ds4_idle_soon)
+        ds4_idle_soon();
+    if (missing_expert_count && wait_for_drive())
+        return;
+    double left = last_event_time + expected_delay[was_released][current_layer][delay_class] - .12 -
+                  current_milliseconds();
+    if (missing_expert_count || left < .06) {
+        __asm__ volatile("wfe");
+        has_slept = false;
+        return;
+    }
+    left = fmin(left, active_delivery_count ? .3 : 4);
+    mach_wait_until(mach_absolute_time() + (uint64_t)(left * 24000));
+    has_slept = true;
+    sleep_count++;
+}
+
+/* ======== PHRASES ======== what the last four tokens mean together stands in 24 rows of a table on the drive */
+
+static int picture_containing(int position)
+{
+    for (int i = 0; i < picture_count; i++)
+        if (position >= pictures_in_text[i].at && position < pictures_in_text[i].at + pictures_in_text[i].n)
+            return i;
+    return -1;
+}
+
+/* Every eight of the rows have one name: a hash of the last two, three or four tokens. */
+static void name_phrase(int position, int table, uint64_t *names)
+{
+    uint32_t tokens[4];
+    bool is_outside = false;   /* in front of the text, or in a picture */
+    for (int back = 0; back < 4; back++) {
+        is_outside |= position < back || picture_containing(position - back) >= 0;
+        tokens[back] = is_outside ? phrase_blank : phrase_token_of[text_tokens[position - back]];
+    }
+    uint64_t name = tokens[0] * phrase_factors[table][0];
+    for (int group = 0; group < PHRASE_GROUPS; group++)
+        names[group] = name ^= tokens[group + 1] * phrase_factors[table][group + 1];
+}
+
+/* What has been read once is found again in memory. Two names may share an entry, so the name is compared as well. */
+static uint16_t *entry_of_phrase(int table, int group, uint64_t name)
+{
+    return &phrase_table[table][group][(name ^ name >> 32) % PHRASE_TABLE_SIZE];
+}
+
+static bool is_phrase_in_memory(int table, int group, uint64_t name)
+{
+    const int row = *entry_of_phrase(table, group, name) - 1;
+    return row >= 0 && phrase_names[table][group][row] == name;
+}
+
+static off_t drive_offset_of_phrase(int table, int column, uint64_t name)
+{
+    return (off_t)(phrase_column_offsets[table][column] + name % phrase_primes[table][column] * PHRASE_BYTES);
+}
+
+/* Tells the drive what will be read soon. */
+static void announce_phrase(int position, int table)
+{
+    uint64_t names[PHRASE_GROUPS];
+    name_phrase(position, table, names);
+    for (int column = 0; column < PHRASE_COLUMNS; column++) {
+        struct radvisory place = {drive_offset_of_phrase(table, column, names[column / 8]), PHRASE_BYTES};
+        if (!is_phrase_in_memory(table, column / 8, names[column / 8]))
+            fcntl(phrase_file, F_RDADVISE, &place);
+    }
+}
+
+static void announce_phrases(int position)
+{
+    for (int table = 0; table < PHRASE_TABLES; table++)
+        announce_phrase(position, table);
+}
+
+static void read_phrase(int position, int table, int row)
+{
+    uint8_t (*rows)[PHRASE_COLUMNS][PHRASE_BYTES] = (void *)cpu_address(raw_phrase_rows[table]);
+    uint64_t names[PHRASE_GROUPS];
+    name_phrase(position, table, names);
+    for (int group = 0; group < PHRASE_GROUPS; group++) {
+        uint16_t *entry = entry_of_phrase(table, group, names[group]);
+        const int known_row = is_phrase_in_memory(table, group, names[group]) ? *entry - 1 : -1;
+        for (int column = 8 * group; known_row < 0 && column < 8 * (group + 1); column++)
+            if (pread(phrase_file, rows[row][column], PHRASE_BYTES, drive_offset_of_phrase(table, column, names[group])) != PHRASE_BYTES)
+                abort_with_message("the memory of phrases cannot be read");
+        if (known_row >= 0 && known_row != row)
+            memcpy(rows[row][8 * group], rows[known_row][8 * group], 8 * PHRASE_BYTES);
+        phrase_names[table][group][row] = names[group];
+        *entry = (uint16_t)(row + 1);
+    }
+}
+
+static void decode_phrases(int table, int first_row, int rows)
+{
+    begin_operation(DECODE_PHRASES);
+    ATTACH(0, inside(raw_phrase_rows[table], (uint64_t)first_row * PHRASE_COLUMNS * PHRASE_BYTES),
+        inside(phrase_vectors, (uint64_t)table * PAGE_ROWS * 6144 * 4));
+    execute_threads(PHRASE_COLUMNS * 8, (uint64_t)rows, 192);
+}
+
+/* The phrases of the rows of an evaluation. Those of the certain token were announced while the small model worked. */
+static void insert_phrases_into_rows(int rows)
+{
+    phrase_first_row = phrase_next_row + rows > RAW_PHRASE_ROWS ? 0 : phrase_next_row;
+    phrase_next_row = phrase_first_row + rows;
+    FOR_EACH_PART
+        for (int row = 0; row < PART_ROWS - second_row_is_padding; row++) {
+            if (PART_POSITION + row == announced_phrase_position && active_conversation == announced_phrase_owner)
+                continue;
+            announce_phrases(PART_POSITION + row);
+            collect_events();
+        }
+    announced_phrase_position = -1;
+    for (int table = 0; table < PHRASE_TABLES; table++)
+        FOR_EACH_PART {
+            for (int row = 0; row < PART_ROWS; row++)
+                read_phrase(PART_POSITION + (second_row_is_padding ? 0 : row), table, phrase_first_row + (int)PART_FIRST_ROW + row);
+            collect_events();
+        }
+}
+
+/* ======== AN EVALUATION ======== of up to six rows: predictions that are verified, or the last tokens of a text */
+
+/* Layers 0 and 1, and those of the small model, have none. */
+static int memory_of_layer(int layer)
+{
+    return layer < 2 || layer >= LAYERS ? -1 : layer < 8 ? 0 : layer < 14 ? 1 : layer < 20 ? 2 : 3;
+}
+
+/* These layers write a long memory; the layers above them read the same one. */
+static bool writes_long_memory(int layer)
+{
+    return layer == 2 || layer == 8 || layer == 14 || layer == 20;
+}
+
+/* These choose which 512 of its places a row looks at; the layers above them look at the same ones. */
+static bool selects_memories(int layer)
+{
+    return writes_long_memory(layer) || (layer > 20 && layer % 4 == 0 && layer < LAYERS);
+}
+
+/* The conversation of this row becomes the active one. It returns nothing, so it cannot stand inside an expression that asks a conversation for
+   something: C does not say which of the two comes first. */
+static void enter_row(int row)
+{
+    active_conversation = evaluated_rows[row].conversation;
+}
+
+static void add_rows_of_conversation(int position, int count)
+{
+    const int first = evaluated_row_count, part = evaluated_part_count++;
+    evaluated_row_count += count;
+    evaluated_parts[part] = (typeof(evaluated_parts[0])){active_conversation, position, count, first};
+    for (int row = 0; row < count; row++)
+        evaluated_rows[first + row] = (typeof(evaluated_rows[0])){active_conversation, position + row, part};
+}
+
+static GpuLocation half_precision_query(uint64_t row)
+{
+    return inside(query_rows, (ROWS_PER_EVALUATION * 4 + row * 2) * HEADS * HEAD_WIDTH);
+}
+
+static GpuLocation scores_of_memories(uint64_t row)
+{
+    return inside(search_scores, 4 * row * LONGEST_TEXT);
+}
+
+/* Copies keys and values of successive rows into a ring of 256. */
+static void copy_into_ring(GpuLocation rows, GpuLocation ring, int position, int count)
+{
+    for (int done = 0, some; done < count; done += some) {
+        const int place = (position + done) % RING_ROWS;
+        some = count - done < RING_ROWS - place ? count - done : RING_ROWS - place;
+        replicate_gpu_memory(inside(rows, (uint64_t)done * 2048), inside(ring, (uint64_t)place * 2048), KEY_VALUE_WIDTH * (uint32_t)some);
+    }
+}
+
+/* ---- the streams */
+
+/* All four of them begin as the vector of the token. */
+static void insert_token_vector(float *streams, int token)
+{
+    const __fp16 *vector = token_vectors + (size_t)token * ROW_WIDTH;
+    for (int stream = 0; stream < STREAMS; stream++)
+        for (int i = 0; i < ROW_WIDTH; i++)
+            streams[stream * ROW_WIDTH + i] = (float)vector[i];
+}
+
+/* The mixer's 24 numbers become shares: how the streams are combined, and what each of them gets back. */
+static void compute_stream_shares(GpuLocation scale, GpuLocation base, GpuLocation shares, uint32_t rows)
+{
+    begin_operation(BALANCE_SHARES);
+    ATTACH(0, mixer_output, scale, base, shares);
+    execute_threads(rows, 1, rows);
+}
+
+static void combine_streams(GpuLocation streams, GpuLocation shares, uint32_t shares_per_row, uint32_t rows)
+{
+    begin_operation(COMBINE_STREAMS);
+    ATTACH_NUMBERS(0, shares_per_row);
+    ATTACH(1, streams, shares, combined_row);
+    execute_threads(ROW_WIDTH / 4, rows, 256);
+}
+
+static void distribute_to_streams(uint32_t rows, GpuLocation from, GpuLocation shares, GpuLocation to)
+{
+    begin_operation(DISTRIBUTE_TO_STREAMS);
+    ATTACH(0, layer_output, from, shares, to);
+    execute_threads(ROW_WIDTH / 4, rows, 256);
+}
+
+/* An answer goes back into the four streams, and they are combined and normalized for the next half of the layer. */
+static void finish_half_of_layer(int layer, uint32_t rows, GpuLocation from, GpuLocation shares, GpuLocation to, GpuLocation norm)
+{
+    begin_operation(BEGIN_NEXT_HALF);
+    ATTACH_NUMBERS(0, output_needs_correction);
+    ATTACH(1, layer_output, from, shares, to, mixer_output, norm, normalized_row, half_precision_row, correction_amounts(L_OUT),
+        correction_directions(layer, L_OUT));
+    attach_scratch(64);
+    execute_groups(rows, 1, 1, 512, 1);
+    output_needs_correction = false;
+}
+
+/* Where the streams stand already: at the beginning of both models, and behind the phrases in front of layers 1 and 14. */
+static void begin_from_streams(GpuLocation streams, GpuLocation shares, uint32_t shares_per_row, GpuLocation norm, uint32_t rows)
+{
+    begin_overlap();
+    combine_streams(streams, shares, shares_per_row, rows);
+    begin_operation(MEASURE_STREAMS);
+    ATTACH(0, streams, mixer_output);
+    attach_scratch(128);
+    execute_groups(rows, 1, 1, 1024, 1);
+    end_overlap();
+    normalize_rows(NORMALIZE_WITH_HALVES, combined_row, ROW_WIDTH, norm, normalized_row, half_precision_row, rows);
+}
+
+/* Two matrices over the same rows, and beside them how the streams will be shared out next: 24 outputs for a row, each in eight slices. */
+static void multiply_pair_of_matrices(uint32_t rows, GpuLocation matrix_a, uint32_t outputs_a, GpuLocation a, GpuLocation matrix_b, uint32_t outputs_b,
+    GpuLocation b, GpuLocation streams, GpuLocation mixer, GpuLocation mixer_scale, GpuLocation mixer_base, GpuLocation shares)
+{
+    const uint32_t teams = rows < 5 ? 2 : 4, outputs = rows < 5 ? 8 : 16;   /* of a group */
+    const uint32_t groups[3] = {24 * (8 / teams) * rows, outputs_a / outputs, outputs_b / outputs};
+    begin_operation(FOR_ROWS(MATRIX_PAIR_2, rows));
+    ATTACH_NUMBERS(0, ROW_WIDTH, outputs_a);
+    ATTACH(1, matrix_a, half_precision_row, a);
+    ATTACH_NUMBERS(4, ROW_WIDTH, outputs_b);
+    ATTACH(5, matrix_b, b);
+    attach_numbers(7, groups, sizeof groups);
+    ATTACH(8, streams, mixer, mixer_output, mixer_notes, mixer_scale, mixer_base, shares);
+    attach_scratch(1024);
+    execute_groups(groups[0] + groups[1] + groups[2], 1, 1, 32, teams);
+}
+
+/* What the phrases mean is added to the streams in front of layers 1 and 14. */
+static void add_phrases_to_streams(int layer, GpuLocation streams, uint32_t rows)
+{
+    begin_operation(ADD_PHRASES);
+    ATTACH(0, streams, query_rows, phrase_query_norm[layer], phrase_key_norm[layer]);
+    attach_scratch(16400);
+    execute_groups(rows, 4, 1, 1024, 1);
+}
+
+static void append_phrase_operations(int layer, uint32_t rows)
+{
+    const int table = layer == 14;
+    if (table == 0)
+        insert_phrases_into_rows((int)rows);   /* the GPU is at layer 0 meanwhile */
+    begin_overlap();
+    decode_phrases(table, phrase_first_row, (int)rows);
+    distribute_to_streams(rows, stream_rows[1], expert_split, stream_rows[0]);
+    end_overlap();
+    begin_operation(FOR_ROWS(PHRASE_MATRIX_2, rows));
+    ATTACH_NUMBERS(0, rows);
+    ATTACH(1, compressed_phrase_projection[table], inside(compressed_phrase_projection[table], PHRASE_MATRIX_BYTES),
+        inside(phrase_vectors, (uint64_t)table * PAGE_ROWS * PHRASE_COLUMNS * PHRASE_WIDTH * 4), query_rows);
+    execute_groups(1600, 1, 1, 32, 4);
+    add_phrases_to_streams(layer, stream_rows[0], rows);
+}
+
+/* ---- the long memory */
+
+/* Layer 20 writes every row; the others make one place of two rows, when the second one is there. */
+static void append_to_long_memory(int layer, int memory, uint32_t rows)
+{
+    const bool is_paired = memory != 3;
+    int places[ROWS_PER_EVALUATION], count = 0;
+    for (int row = 0; row < rows; row++)
+        if (!is_paired || evaluated_rows[row].position % 2)
+            places[count++] = row;
+    if (is_paired) {
+        if (evaluated_part_count > 1) {
+            begin_overlap();
+            FOR_EACH_PART
+                for (int gate = 0; gate < 2; gate++)
+                    copy_into_ring(inside(pair_rows, (gate * ROWS_PER_EVALUATION + PART_FIRST_ROW) * 2048),
+                        inside(pair_ring, PAIR_RING_BYTES * (uint64_t)(gate * LONG_MEMORIES + memory)), PART_POSITION, PART_ROWS);
+        }
+        begin_overlap();
+        for (int i = 0; i < count; i++) {
+            enter_row(places[i]);
+            const int first = evaluated_rows[places[i]].position - 1;
+            const GpuLocation pair = inside(pair_ring, PAIR_RING_BYTES * (uint64_t)memory + (uint64_t)first % RING_ROWS * 2048);
+            begin_operation(MERGE_PAIRS);
+            ATTACH_NUMBERS(0, 0);
+            ATTACH(1, inside(memory_rows, 2048ull * places[i]), pair, inside(pair, PAIR_RING_BYTES * LONG_MEMORIES), pair, pair);
+            execute_threads(KEY_VALUE_WIDTH, 1, 256);
+        }
+        end_overlap();
+    }
+    normalize_rows(NORMALIZE, memory_rows, KEY_VALUE_WIDTH, memory_norm[layer], memory_rows, NOWHERE, rows);
+    multiply_plain_rows(F16_MATRIX_2, KEY_VALUE_WIDTH, SEARCH_WIDTH, search_key_matrix[layer], memory_rows, search_keys, rows, 2);
+    normalize_rows(NORMALIZE, search_keys, SEARCH_WIDTH, search_key_norm[layer], search_keys, NOWHERE, rows);
+    begin_overlap();
+    for (int i = 0; i < count; i++) {
+        const int first = evaluated_rows[places[i]].position - is_paired;
+        turn_by_position(inside(memory_rows, 2048ull * places[i]), KEY_VALUE_WIDTH, 1, first, 1, 1, false, later_layer_speeds);
+        turn_by_position(inside(search_keys, 512ull * places[i]), SEARCH_WIDTH, 1, first, 1, 1, false, later_layer_speeds);
+    }
+    begin_overlap();
+    reduce_precision(memory_rows, KEY_VALUE_WIDTH, rows, 3);
+    reduce_precision(search_keys, SEARCH_WIDTH, rows, 2);
+    begin_overlap();
+    for (int i = 0; i < count; i++) {
+        enter_row(places[i]);
+        const uint64_t place = (uint64_t)evaluated_rows[places[i]].position >> is_paired;
+        convert_to_halves(inside(memory_rows, 2048ull * places[i]), inside(long_memory_values[memory], 1024 * place), KEY_VALUE_WIDTH);
+        convert_to_halves(inside(search_keys, 512ull * places[i]), inside(long_memory_keys[memory], 256 * place), SEARCH_WIDTH);
+    }
+    end_overlap();
+}
+
+/* The best places of a list of scores. They are named as they stand in the list (1), or through the list of groups
+   (2) or blocks (3) that stands behind the scores. */
+static void select_best(GpuLocation scores, uint32_t count, uint32_t score_stride, GpuLocation best, uint32_t best_count,
+    uint32_t best_stride, uint32_t rows, uint32_t naming)
+{
+    begin_operation(SELECT_BEST);
+    ATTACH_NUMBERS(0, count, best_count, score_stride, best_stride, naming);
+    ATTACH(1, scores, best);
+    attach_scratch(16448);
+    execute_groups(rows, 1, 1, 1024, 1);
+}
+
+/* Among many places the search takes four steps: the best score of every eight places, the 512 best of these groups,
+   the scores in them, the 512 best of those. */
+static bool has_many_scores(uint32_t count, uint32_t selected)
+{
+    return count >= 32768 && count <= LONGEST_TEXT && selected == SELECTED_MEMORIES;
+}
+
+static void select_best_in_groups(int step, uint32_t count, uint32_t rows, GpuLocation scores, GpuLocation space, GpuLocation best)
+{
+    const uint32_t groups = (count + 7) / 8, stride = groups + SELECTED_MEMORIES;
+    if (step == 1) {
+        select_best(space, groups, stride, inside(space, groups * 4), SELECTED_MEMORIES, stride, rows, 1);
+    } else if (step == 3) {
+        select_best(space, 8 * SELECTED_MEMORIES, stride, best, SELECTED_MEMORIES, SELECTED_MEMORIES, rows, 2);
+    } else {
+        begin_operation(FIND_PEAKS_OF_EIGHT);
+        ATTACH_NUMBERS(0, count, (uint32_t)step);
+        ATTACH(1, scores, space);
+        execute_threads(step ? 8 * SELECTED_MEMORIES : groups, rows, 256);
+    }
+}
+
+/* In a long conversation layer 20 keeps its 2,048 best blocks of eight places, always with the newest one, and the
+   layers above it search only in those. This is how the model was published. */
+static bool is_long_conversation(int memory, uint32_t count)
+{
+    return memory == 3 && count > 8 * BEST_BLOCK_TOTAL && count <= LONGEST_TEXT;
+}
+
+static void select_best_blocks(int step, uint32_t count, const uint32_t *newest, uint32_t rows, GpuLocation scores,
+    GpuLocation space, GpuLocation blocks)
+{
+    const uint32_t groups = (count + 7) / 8;
+    if (step) {
+        select_best(space, groups, groups, blocks, BEST_BLOCK_TOTAL, BEST_BLOCK_TOTAL, rows, 1);
+        return;
+    }
+    begin_operation(FIND_PEAKS_OF_BLOCKS);
+    ATTACH_NUMBERS(0, count);
+    attach_numbers(1, newest, 4 * (size_t)rows);
+    ATTACH(2, scores, space);
+    execute_threads(groups, rows, 256);
+}
+
+static void copy_scores_of_blocks(uint32_t count, uint32_t rows, GpuLocation scores, GpuLocation blocks, GpuLocation space)
+{
+    begin_operation(GATHER_BLOCK_SCORES);
+    ATTACH_NUMBERS(0, count);
+    ATTACH(1, scores, blocks, space);
+    execute_threads(8 * BEST_BLOCK_TOTAL, rows, 256);
+}
+
+static void compute_scores_inside_blocks(const uint32_t *places, uint32_t rows, GpuLocation queries, GpuLocation radii,
+    GpuLocation keys, GpuLocation space, GpuLocation blocks)
+{
+    begin_operation(SCORE_INSIDE_BLOCKS);
+    attach_numbers(0, places, 4 * (size_t)rows);
+    ATTACH(1, queries, radii, keys, space, blocks);
+    attach_scratch(4096);
+    execute_groups(BEST_BLOCK_TOTAL / 4, rows, 1, 32, 1);
+}
+
+static void select_best_inside_blocks(uint32_t rows, GpuLocation space, GpuLocation best)
+{
+    select_best(space, 8 * BEST_BLOCK_TOTAL, 9 * BEST_BLOCK_TOTAL, best, SELECTED_MEMORIES, SELECTED_MEMORIES, rows, 3);
+}
+
+/* How many places of the long memory are written, and how many a row looks at. Returns whether it has to choose. */
+static bool count_memories(int memory, uint32_t rows)
+{
+    bool must_choose = false;
+    for (int row = 0; row < rows; row++) {
+        enter_row(row);
+        const int stored = memory == 3 ? evaluated_rows[row].position + 1 : (evaluated_rows[row].position + 1) / 2;
+        const int hidden = hidden_position_count[memory != 3], visible = stored - hidden;
+        stored_memory_count[row] = (uint32_t)stored;
+        selected_memory_count[row] = visible < SELECTED_MEMORIES ? (uint32_t)visible : SELECTED_MEMORIES;
+        must_choose |= stored > SELECTED_MEMORIES || (stored && hidden);
+    }
+    return must_choose;
+}
+
+/* How well every place of the long memory answers the question of a row. */
+static void compute_memory_scores(const uint32_t *places, uint32_t score_stride, uint32_t rows, GpuLocation queries, GpuLocation radii, GpuLocation keys,
+    GpuLocation scores)
+{
+    begin_operation(SCORE_MEMORIES);
+    attach_numbers(0, places, 4 * (size_t)rows);
+    ATTACH(1, queries, radii, keys, scores);
+    ATTACH_NUMBERS(5, score_stride);
+    attach_scratch(4096);
+    execute_groups((places[rows - 1] + 31) / 32, rows, 1, 32, 1);
+}
+
+static void append_memory_scores(int layer, int memory, uint32_t rows)
+{
+    convert_to_halves(search_queries, packed_queries, SEARCH_HEADS * SEARCH_WIDTH * rows);
+    begin_overlap();
+    for (uint64_t row = 0; row < rows; row++) {
+        const uint32_t count = stored_memory_count[row];
+        const GpuLocation radii = inside(search_radii, 128 * row), queries = inside(packed_queries, 8192 * row);
+        enter_row((int)row);
+        if (!count)
+            continue;
+        if (layer > 20 && is_long_conversation(memory, count))
+            compute_scores_inside_blocks(&count, 1, queries, radii, long_memory_keys[memory], inside(page_output, BLOCK_SCORES_BYTES * row),
+                inside(best_blocks, 8192 * row));
+        else
+            compute_memory_scores(&count, count, 1, queries, radii, long_memory_keys[memory], scores_of_memories(row));
+    }
+    begin_overlap();
+    for (uint64_t row = 0; row < rows; row++) {
+        const uint32_t count = stored_memory_count[row];
+        enter_row((int)row);
+        if (!count || !hidden_position_count[memory != 3])
+            continue;
+        if (layer > 20 && is_long_conversation(memory, count)) {
+            begin_operation(HIDE_INSIDE_BLOCKS);
+            ATTACH(0, inside(page_output, BLOCK_SCORES_BYTES * row), inside(best_blocks, 8192 * row));
+        } else {
+            begin_operation(HIDE_MEMORIES);
+            ATTACH_NUMBERS(0, count);
+            ATTACH(1, scores_of_memories(row));
+        }
+        ATTACH(2, hidden_positions[memory != 3]);
+        execute_threads((uint64_t)hidden_position_count[memory != 3], 1, 256);
+    }
+}
+
+static void append_memory_selection(int layer, int memory, uint32_t rows)
+{
+    append_memory_scores(layer, memory, rows);
+    for (int step = 0; step < 2 && layer == 20; step++) {
+        begin_overlap();
+        for (uint64_t row = 0; row < rows; row++)
+            if (is_long_conversation(memory, stored_memory_count[row]))
+                select_best_blocks(step, stored_memory_count[row], &stored_memory_count[row], 1, scores_of_memories(row),
+                    inside(page_output, (5 << 20) + row * (LONGEST_TEXT / 8) * 4), inside(best_blocks, 8192 * row));
+    }
+    for (int step = 0; step < 4; step++) {
+        begin_overlap();
+        for (uint64_t row = 0; row < rows; row++) {
+            const uint32_t count = stored_memory_count[row], selected = selected_memory_count[row];
+            const GpuLocation best = inside(selected_memories, 2048 * row), space = inside(page_output, BLOCK_SCORES_BYTES * row);
+            const bool is_long = is_long_conversation(memory, count) && (layer > 20 || selected == SELECTED_MEMORIES);
+            if (is_long && layer == 20 && step == 0) {
+                copy_scores_of_blocks(count, 1, scores_of_memories(row), inside(best_blocks, 8192 * row), space);
+            } else if (is_long) {
+                if (step == (layer == 20))
+                    select_best_inside_blocks(1, space, best);
+            } else if (has_many_scores(count, selected)) {
+                select_best_in_groups(step, count, 1, scores_of_memories(row),
+                    inside(page_output, 4 * row * (LONGEST_TEXT / 8 + SELECTED_MEMORIES)), best);
+            } else if (count && step == 0) {
+                select_best(scores_of_memories(row), count, count, best, selected, selected, 1, 1);
+            }
+        }
+    }
+    end_overlap();
+}
+
+/* ---- looking back */
+
+/* Every row sees the recent rows, and from layer 2 on the selected places of the long memory. The rows of the small model stand for tokens that
+   nobody knows yet: they also see each other, for their keys and values lie in the ring until the true ones take their place. */
+static void describe_sights(int layer, uint32_t rows)
+{
+    for (int row = 0; row < rows; row++) {
+        enter_row(row);
+        const uint32_t position = (uint32_t)evaluated_rows[row].position, reach = layer < LAYERS ? (uint32_t)visible_row_count : RECENT_ROWS + rows;
+        const uint32_t end = layer < LAYERS ? position + 1 : position - (uint32_t)row + rows, recent = end < reach ? end : reach;
+        const uint32_t selected = memory_of_layer(layer) < 0 ? 0 : selected_memory_count[row];
+        memcpy(sights[row], (uint32_t[5]){recent, (end - recent) % RING_ROWS, selected, (recent + selected + 15) / 16, position}, sizeof sights[row]);
+    }
+}
+
+/* The heads come out in head_outputs and half_precision_row. */
+static void append_attention(int layer, uint32_t rows)
+{
+    const int memory = memory_of_layer(layer);
+    describe_sights(layer, rows);
+    begin_overlap();
+    FOR_EACH_PART {
+        begin_operation(ATTEND);
+        attach_numbers(0, sights[PART_FIRST_ROW], sizeof sights[0] * (size_t)PART_ROWS);
+        ATTACH(1, half_precision_query(PART_FIRST_ROW), recent_keys_values[layer], memory < 0 ? NOWHERE : long_memory_values[memory],
+            inside(selected_memories, 2048 * PART_FIRST_ROW), inside(partial_heads, PARTIAL_HEADS_BYTES * PART_FIRST_ROW));
+        attach_scratch(23552);
+        execute_groups(sights[PART_FIRST_ROW + PART_ROWS - 1][3], 2 * (uint64_t)PART_ROWS, 1, 512, 1);
+    }
+    begin_overlap();
+    FOR_EACH_PART {
+        begin_operation(FINISH_HEADS);
+        attach_numbers(0, sights[PART_FIRST_ROW], sizeof sights[0] * (size_t)PART_ROWS);
+        ATTACH(1, inside(partial_heads, PARTIAL_HEADS_BYTES * PART_FIRST_ROW), attention_sinks[layer],
+            inside(head_outputs, HEADS * HEAD_WIDTH * 4 * PART_FIRST_ROW), inside(half_precision_row, HEADS * HEAD_WIDTH * 2 * PART_FIRST_ROW));
+        attach_numbers(5, rotation_speeds(layer), sizeof later_layer_speeds);
+        execute_groups(HEADS, (uint64_t)PART_ROWS, 1, 128, 1);
+    }
+    end_overlap();
+}
+
+/* ---- a layer */
+
+/* Keys and values are finished and stored in the ring, where later rows find them. */
+static void store_keys_values(int layer, const uint32_t *turning, GpuLocation x, GpuLocation amounts, uint64_t rows)
+{
+    begin_operation(STORE_KEYS_VALUES);
+    attach_numbers(0, turning, sizeof turnings[0]);
+    ATTACH(1, x, key_value_norm[layer], recent_keys_values[layer], amounts, correction_directions(layer, L_KEYS));
+    attach_scratch(64);
+    execute_groups(rows, 1, 1, KEY_VALUE_WIDTH, 1);
+}
+
+static void describe_turning(uint32_t *turning, int layer, int position)
+{
+    turning[0] = is_corrected(layer);
+    turning[1] = (uint32_t)position;
+    memcpy(turning + 2, rotation_speeds(layer), 128);
+}
+
+/* The question of every row, and what the row itself will answer to later ones. */
+static void append_queries(int layer, uint32_t rows, bool must_search)
+{
+    FOR_EACH_PART
+        describe_turning(turnings[part], layer, PART_POSITION);
+    begin_operation(FINISH_SHORT_QUERY);
+    ATTACH_NUMBERS(0, is_corrected(layer));
+    ATTACH(1, short_query, query_norm[layer], half_precision_row, correction_amounts(L_QUERY_A), correction_directions(layer, L_QUERY_A));
+    attach_scratch(48);
+    execute_groups(rows, 1, 1, SHORT_QUERY_WIDTH / 4, 1);
+    begin_overlap();
+    multiply_rows(OWN_MATRIX_2, SHORT_QUERY_WIDTH, HEADS * HEAD_WIDTH, query_matrix_b[layer], half_precision_row, query_rows, rows, 8, 1);
+    compute_correction_amounts(layer, L_QUERY_B, short_query, rows);
+    FOR_EACH_PART
+        store_keys_values(layer, turnings[part], inside(key_value_rows, PART_FIRST_ROW * 2048), inside(correction_amounts(L_KEYS), PART_FIRST_ROW * 64),
+            (uint64_t)PART_ROWS);
+    if (must_search)
+        multiply_plain_rows(F16_MATRIX_2, SHORT_QUERY_WIDTH, SEARCH_HEADS * SEARCH_WIDTH, search_query_matrix[layer], short_query, search_queries, rows, 2);
+    begin_overlap();
+    FOR_EACH_PART {
+        begin_operation(FINISH_QUERIES);
+        attach_numbers(0, turnings[part], sizeof turnings[part]);
+        ATTACH(1, inside(query_rows, PART_FIRST_ROW * HEADS * HEAD_WIDTH * 4), inside(correction_amounts(L_QUERY_B), PART_FIRST_ROW * 64),
+            correction_directions(layer, L_QUERY_B), half_precision_query(PART_FIRST_ROW));
+        execute_threads(HEADS * HEAD_WIDTH / 4, (uint64_t)PART_ROWS, 256);
+    }
+    if (must_search)
+        FOR_EACH_PART
+            turn_by_position(inside(search_queries, PART_FIRST_ROW * SEARCH_HEADS * SEARCH_WIDTH * 4), SEARCH_WIDTH, SEARCH_HEADS, PART_POSITION, 1,
+                (uint32_t)PART_ROWS, false, rotation_speeds(layer));
+    end_overlap();
+    if (must_search)
+        reduce_precision(search_queries, SEARCH_WIDTH, SEARCH_HEADS * rows, 2);
+}
+
+/* What the long memory will keep of the rows, and how strict their search is. */
+static void append_memory_matrices(int layer, int memory, uint32_t rows, bool must_search)
+{
+    const int position = evaluated_parts[0].position % RING_ROWS;
+    if (must_search)
+        multiply_plain_rows(F16_MATRIX_2, ROW_WIDTH, SEARCH_HEADS, search_radius_matrix[layer], normalized_row, search_radii, rows, 4);
+    for (int gate = 0; writes_long_memory(layer) && gate < (layer == 20 ? 1 : 2); gate++) {
+        const GpuLocation ring = inside(pair_ring, PAIR_RING_BYTES * (uint64_t)(gate * LONG_MEMORIES + memory) + (uint64_t)position * 2048);
+        multiply_plain_rows(F16_MATRIX_2, ROW_WIDTH, KEY_VALUE_WIDTH, gate ? memory_gate_matrix[layer] : memory_value_matrix[layer], normalized_row,
+            layer == 20 ? memory_rows : evaluated_part_count > 1 ? inside(pair_rows, gate * ROWS_PER_EVALUATION * 2048) : ring, rows, 4);
+    }
+    if (!writes_long_memory(layer) || layer == 20 || evaluated_part_count > 1 || position + (int)rows <= RING_ROWS)
+        return;
+    begin_overlap();
+    for (int gate = 0; gate < 2; gate++) {   /* the ring closes */
+        const GpuLocation ring = inside(pair_ring, PAIR_RING_BYTES * (uint64_t)(gate * LONG_MEMORIES + memory));
+        replicate_gpu_memory(inside(ring, RING_ROWS * 2048), ring, KEY_VALUE_WIDTH * ((uint32_t)position + rows - RING_ROWS));
+    }
+}
+
+/* The heads become an answer: a matrix for each of eight groups of heads, then one over all of them. */
+static void multiply_output_matrices(GpuLocation matrices_a, GpuLocation matrix_b, uint32_t rows)
+{
+    begin_operation(FOR_ROWS(HEAD_GROUPS_2, rows));
+    ATTACH(1, matrices_a, half_precision_row, attention_middle);
+    attach_scratch(1024);
+    execute_groups(OUTPUT_MIDDLE_WIDTH / (4 * outputs_at_once(rows)), 1, OUTPUT_GROUPS, 32, 8);
+    begin_overlap();
+    multiply_rows(OUTPUT_MATRIX_2, OUTPUT_GROUPS * OUTPUT_MIDDLE_WIDTH, ROW_WIDTH, matrix_b, attention_middle, layer_output, rows, 4, 1);
+}
+
+static void append_attention_output(int layer, uint32_t rows)
+{
+    multiply_output_matrices(attention_output_a[layer], attention_output_b[layer], rows);
+    compute_correction_amounts(layer, L_OUT, head_outputs, rows);
+    end_overlap();
+    if (layer >= LAYERS || (user_attention_strength == 0 && !has_steering(layer))) {
+        output_needs_correction = is_corrected(layer);
+        return;
+    }
+    apply_corrections(layer, L_OUT, layer_output, rows);
+    steer_answers(layer, rows, false);
+    subtract_direction(user_directions, layer, rows, user_attention_strength);
+}
+
+/* The layers 37 to 39 are what the small model sees of a row. */
+static void give_rows_to_small_model(GpuLocation streams, int layer, int row, uint32_t rows)
+{
+    begin_operation(KEEP_FOR_SMALL_MODEL);
+    ATTACH(0, streams, inside(small_model_input, ((uint64_t)row * 3 + (uint64_t)(layer - 37)) * ROW_WIDTH * 2));
+    execute_threads(ROW_WIDTH / 4, rows, 256);
+}
+
+/* The first half of a layer of either model: every row looks back. */
+static void append_first_half(int layer, uint32_t rows)
+{
+    const int memory = memory_of_layer(layer);
+    const bool must_search = selects_memories(layer) && count_memories(memory, rows);
+    if (layer == 1 || layer == 14)
+        append_phrase_operations(layer, rows);
+    if (layer == 0 || layer == LAYERS)
+        begin_from_streams(stream_rows[0], first_split, 4, attention_norm[layer], rows);
+    else if (layer == 1 || layer == 14)
+        begin_from_streams(stream_rows[0], expert_split, 24, attention_norm[layer], rows);
+    else
+        finish_half_of_layer(layer, rows, stream_rows[1], expert_split, stream_rows[0], attention_norm[layer]);
+    begin_overlap();
+    multiply_pair_of_matrices(rows, query_matrix_a[layer], SHORT_QUERY_WIDTH, short_query, key_value_matrix[layer], KEY_VALUE_WIDTH, key_value_rows,
+        stream_rows[0], attention_mixer[layer], attention_mixer_scale[layer], attention_mixer_base[layer], attention_split);
+    if (layer >= 37 && layer < LAYERS)
+        give_rows_to_small_model(stream_rows[0], layer, 0, rows);
+    append_memory_matrices(layer, memory, rows, must_search);
+    compute_correction_amounts(layer, L_QUERY_A, normalized_row, rows);
+    compute_correction_amounts(layer, L_KEYS, normalized_row, rows);
+    end_overlap();
+    append_queries(layer, rows, must_search);
+    if (writes_long_memory(layer))
+        append_to_long_memory(layer, memory, rows);
+    if (must_search) {
+        append_memory_selection(layer, memory, rows);
+    } else if (selects_memories(layer)) {   /* every row looks at all places, in their order */
+        begin_overlap();
+        for (uint64_t row = 0; row < rows; row++)
+            if (stored_memory_count[row])
+                replicate_gpu_memory(first_512_numbers, inside(selected_memories, 2048 * row), stored_memory_count[row]);
+        end_overlap();
+    }
+    append_attention(layer, rows);
+    append_attention_output(layer, rows);
+}
+
+/* The second half: one expert that every row asks, and six of 384. */
+static void append_second_half(int layer, uint32_t rows, uint32_t ticket)
+{
+    const GpuLocation gate = shared_middle, up = inside(shared_middle, PAGE_ROWS * EXPERT_WIDTH * 4);
+    const GpuLocation product = inside(shared_middle, PAGE_ROWS * EXPERT_WIDTH * 8);
+    finish_half_of_layer(layer, rows, stream_rows[0], attention_split, stream_rows[1], expert_norm[layer]);
+    begin_overlap();
+    multiply_plain_rows(ROUTER_MATRIX_2, ROW_WIDTH, EXPERTS_PER_LAYER, compressed_router[layer], normalized_row, router_scores, rows, 4);
+    for (int map = 0; map < PREDICTION_MAPS; map++)   /* what the routers of later layers will say */
+        if (available_prediction_maps >> map & 1 && layer + prediction_distance[map] < LAYERS)
+            multiply_plain_rows(ROUTER_MATRIX_2, ROW_WIDTH, EXPERTS_PER_LAYER, prediction_maps[map][layer], normalized_row,
+                inside(predicted_scores[layer % 2], (uint64_t)map * ROWS_PER_EVALUATION * EXPERTS_PER_LAYER * 4), rows, 4);
+    end_overlap();
+    append_router(layer, rows, ticket, false, router_scores, router_probabilities, chosen_experts, chosen_weights, position_of_row);
+    begin_operation_list();
+    begin_overlap();
+    multiply_pair_of_matrices(rows, shared_expert_gate[layer], EXPERT_WIDTH, gate, shared_expert_up[layer], EXPERT_WIDTH, up, stream_rows[1],
+        expert_mixer[layer], expert_mixer_scale[layer], expert_mixer_base[layer], expert_split);
+    cut_rows_into_bit_planes(rows, 6, true);
+    compute_correction_amounts(layer, L_GATE, normalized_row, rows);
+    compute_correction_amounts(layer, L_UP, normalized_row, rows);
+    end_overlap();
+    apply_shared_gate(layer, rows, gate, up, product, half_precision_row, is_corrected(layer));
+    begin_overlap();
+    multiply_rows(OWN_MATRIX_2, EXPERT_WIDTH, ROW_WIDTH, shared_expert_down[layer], half_precision_row, combined_row, rows, 4, 1);
+    compute_correction_amounts(layer, L_DOWN, product, rows);
+    append_expert_operations(layer, rows, ticket);
+}
+
+/* The rows of evaluated_parts go through all layers. The GPU begins while the later layers are being written. */
+static void append_all_layers(uint32_t rows, uint32_t ticket)
+{
+    for (int layer = 0; layer < LAYERS; layer++) {
+        append_first_half(layer, rows);
+        append_second_half(layer, rows, ticket + (uint32_t)layer);
+        if (layer % 4 == 0) {
+            send_gpu_task();
+            collect_events();
+        }
+    }
+    distribute_to_streams(rows, stream_rows[1], expert_split, stream_rows[0]);
+}
+
+/* ======== THE SMALL MODEL ======== three more layers, 40 to 42, that look back at what the layers 37 to 39 saw of the last rows */
+
+/* It may predict the usual tokens and those that this conversation has used. */
+static void teach_small_model_new_tokens(int position)
+{
+    while (small_vocabulary_position <= position) {
+        const int token = text_tokens[small_vocabulary_position++];
+        if (small_vocabulary_flags[token])
+            continue;
+        small_vocabulary_flags[token] = 1 | (uint32_t)small_vocabulary_position << 2;
+        small_vocabulary[small_vocabulary_size++] = token;
+    }
+}
+
+/* Tokens that came into its vocabulary behind this position leave it. */
+static void remove_small_model_tokens(int position)
+{
+    while (small_vocabulary_size > USUAL_VOCABULARY_SIZE &&
+           small_vocabulary_flags[small_vocabulary[small_vocabulary_size - 1]] >> 2 > (uint32_t)position)
+        small_vocabulary_flags[small_vocabulary[--small_vocabulary_size]] = 0;
+    if (small_vocabulary_position > position)
+        small_vocabulary_position = position;
+}
+
+/* What the layers 37 to 39 saw of the last rows becomes keys and values of its three layers. */
+static void show_rows_to_small_model(int position, int count, int first_row)
+{
+    const uint32_t rows = (uint32_t)count;
+    const uint64_t room = ROWS_PER_EVALUATION * 2048;
+    multiply_rows(OWN_MATRIX_2, 3 * ROW_WIDTH, ROW_WIDTH, small_input_matrix, inside(small_model_input, (uint64_t)first_row * 3 * ROW_WIDTH * 2),
+        combined_row, rows, 4, 1);
+    normalize_rows(NORMALIZE_WITH_HALVES, combined_row, ROW_WIDTH, small_input_norm, combined_row, half_precision_row, rows);
+    describe_turning(turnings[0], LAYERS, position);
+    begin_overlap();
+    for (uint64_t i = 0; i < 3; i++)
+        multiply_rows(SHARED_MATRIX_2, ROW_WIDTH, KEY_VALUE_WIDTH, key_value_matrix[LAYERS + i], half_precision_row, inside(key_value_rows, i * room), rows, 2, 2);
+    begin_overlap();
+    for (uint64_t i = 0; i < 3; i++)
+        store_keys_values(LAYERS + (int)i, turnings[0], inside(key_value_rows, i * room), correction_amounts(L_KEYS), rows);
+    end_overlap();
+}
+
+/* The second half of its layers: a shared expert and three of 128. All of them lie in memory, so the GPU never waits. */
+static void append_small_experts(int layer, uint32_t rows)
+{
+    const uint32_t uses = SMALL_EXPERTS_PER_ROW * rows;
+    const int which = layer - LAYERS;
+    const GpuLocation gate = shared_middle, up = inside(shared_middle, PAGE_ROWS * EXPERT_WIDTH * 4);
+    const GpuLocation product = inside(shared_middle, PAGE_ROWS * EXPERT_WIDTH * 8);
+    finish_half_of_layer(layer, rows, stream_rows[0], attention_split, stream_rows[1], expert_norm[layer]);
+    begin_overlap();
+    multiply_pair_of_matrices(rows, shared_expert_gate[layer], EXPERT_WIDTH, gate, shared_expert_up[layer], EXPERT_WIDTH, up, stream_rows[1],
+        expert_mixer[layer], expert_mixer_scale[layer], expert_mixer_base[layer], expert_split);
+    multiply_plain_rows(F16_MATRIX_2, ROW_WIDTH, SMALL_EXPERTS_PER_LAYER, router_matrix[layer], normalized_row, router_scores, rows, 4);
+    cut_rows_into_bit_planes(rows, 5, false);
+    begin_overlap();
+    begin_operation(SMALL_CHOOSE_EXPERTS);
+    ATTACH_NUMBERS(0, 0, 0, rows);
+    ATTACH(1, router_scores, router_bias[layer], router_probabilities, chosen_experts, chosen_weights, position_of_row, router_mailbox);
+    execute_groups(rows, 1, 1, SMALL_EXPERTS_PER_LAYER, 1);
+    apply_shared_gate(layer, rows, gate, up, product, half_precision_row, false);
+    begin_overlap();
+    multiply_rows(OWN_MATRIX_2, EXPERT_WIDTH, ROW_WIDTH, shared_expert_down[layer], half_precision_row, combined_row, rows, 4, 1);
+    begin_operation(SMALL_EXPERT_GATES);
+    ATTACH(0, small_gate_addresses[which], small_up_addresses[which], chosen_experts, chosen_weights, bit_planes_a, bit_planes_b, NOWHERE, expert_middle);
+    attach_scratch(1280);
+    execute_groups(EXPERT_WIDTH / 32, 1, uses, 32, 5);
+    end_overlap();
+    begin_operation(CUT_MIDDLE_INTO_PLANES);
+    ATTACH_NUMBERS(0, 5);
+    ATTACH(1, expert_middle, bit_planes_a, bit_planes_b, ascending_numbers);
+    execute_threads(EXPERT_WIDTH, uses, 128);
+    begin_operation(SMALL_EXPERTS_DOWN);
+    ATTACH(0, small_down_addresses[which], chosen_experts, bit_planes_a, bit_planes_b, expert_outputs);
+    execute_groups(ROW_WIDTH / 128, uses, 1, 32, 4);
+    begin_operation(ADD_SMALL_EXPERTS);
+    ATTACH(0, expert_outputs, combined_row, layer_output);
+    execute_threads(ROW_WIDTH, rows, 256);
+}
+
+/* The certain token at this position, and behind it tokens nobody knows yet. */
+static void append_small_model_operations(int position, uint32_t rows)
+{
+    teach_small_model_new_tokens(position);
+    evaluated_part_count = evaluated_row_count = 0;
+    add_rows_of_conversation(position, (int)rows);
+    for (int row = 0; row < rows; row++)
+        insert_token_vector((float *)cpu_address(stream_rows[0]) + (size_t)row * STREAMS_WIDTH, row ? UNKNOWN_TOKEN : text_tokens[position]);
+    for (int layer = LAYERS; layer < ALL_LAYERS; layer++) {
+        append_first_half(layer, rows);
+        append_small_experts(layer, rows);
+        if (layer == LAYERS)
+            send_gpu_task();
+    }
+    distribute_to_streams(rows, stream_rows[1], expert_split, stream_rows[0]);
+    combine_streams(stream_rows[0], expert_split, 24, rows);
+    normalize_rows(NORMALIZE, combined_row, ROW_WIDTH, small_final_norm, normalized_row, NOWHERE, rows);
+    begin_operation(SMALL_VOCABULARY);
+    ATTACH_NUMBERS(0, (uint32_t)small_vocabulary_size);
+    ATTACH(1, (GpuLocation){model_files[FIRST_LOOK].b, 0}, normalized_row, small_token_scores, small_vocabulary_list);
+    execute_groups((small_vocabulary_size + 127) / 128, 1, 1, 32, 4);
+}
+
+/* ======== CHOOSING A TOKEN ======== */
+
+static float random_fraction(void)
+{
+    random_state ^= random_state << 13;
+    random_state ^= random_state >> 7;
+    random_state ^= random_state << 17;
+    return (float)(random_state >> 40) / 16777216.0f;
+}
+
+static void insert_by_score(TokenChoice *choice, int limit, int32_t token, float score)
+{
+    int i = choice->n < limit ? choice->n++ : limit - 1;
+    for (; i && choice->p[i - 1] < score; i--) {
+        choice->p[i] = choice->p[i - 1];
+        choice->id[i] = choice->id[i - 1];
+    }
+    choice->p[i] = score;
+    choice->id[i] = token;
+}
+
+/* Scores, the best first, become probabilities, and what top_k, min_p and top_p exclude is cut off. top_p is a share
+   of the sum over the whole vocabulary where that is known, otherwise of the sum over this choice. */
+static void convert_scores_to_probabilities(TokenChoice *choice, double vocabulary_sum)
+{
+    const int count = top_k > 0 && top_k < choice->n ? top_k : choice->n;
+    const float best = choice->p[0];
+    float plain_sum = 0;
+    double all = 0, sum = 0;
+    for (int i = 0; i < choice->n; i++)
+        plain_sum += expf(choice->p[i] - best);
+    choice->most = 1 / plain_sum;
+    for (int i = 0; i < count; i++)
+        all += choice->p[i] = expf((choice->p[i] - best) / temperature);
+    choice->n = 0;
+    while (choice->n < count && (!choice->n || choice->p[choice->n] >= min_p)) {
+        sum += choice->p[choice->n++];
+        if (top_p < 1 && sum >= top_p * (vocabulary_sum > 0 ? vocabulary_sum : all))
+            break;
+    }
+    for (int i = 0; i < choice->n; i++)
+        choice->p[i] = (float)(choice->p[i] / sum);
+}
+
+/* Without a limit that keeps the choice small. Four passes over the bytes of the scores; equal ones stay in order. */
+static void sort_entire_vocabulary(const float *scores, TokenChoice *choice)
+{
+    unsigned count[4][256] = {0};
+    for (int token = 0; token < VOCABULARY_SIZE; token++) {
+        uint32_t bits = scores[token] == 0 ? 0 : float_as_bits(scores[token]);
+        bits ^= bits >> 31 ? 0 : 0x7fffffffu;   /* the highest score gets the lowest key */
+        sorting_keys[token] = bits;
+        choice->id[token] = token;
+        for (int byte = 0; byte < 4; byte++)
+            count[byte][bits >> 8 * byte & 255]++;
+    }
+    for (int byte = 0; byte < 4; byte++) {
+        const int *from = byte & 1 ? sorted_tokens : choice->id;
+        int *to = byte & 1 ? choice->id : sorted_tokens;
+        for (unsigned key = 0, before = 0, here; key < 256; key++, before += here) {
+            here = count[byte][key];
+            count[byte][key] = before;
+        }
+        for (int i = 0; i < VOCABULARY_SIZE; i++)
+            to[count[byte][sorting_keys[from[i]] >> 8 * byte & 255]++] = from[i];
+    }
+    choice->n = top_k > 0 && top_k < VOCABULARY_SIZE ? top_k : VOCABULARY_SIZE;
+    for (int i = 0; i < choice->n; i++)
+        choice->p[i] = scores[choice->id[i]];
+    convert_scores_to_probabilities(choice, 0);
+}
+
+static void select_probable_tokens(const float *scores, TokenChoice *choice)
+{
+    float best;
+    vDSP_Length best_token;
+    vDSP_maxvi(scores, 1, &best, &best_token, VOCABULARY_SIZE);
+    if (temperature <= 0) {
+        choice->id[0] = (int32_t)best_token;
+        choice->p[0] = choice->most = 1;
+        choice->n = 1;
+        return;
+    }
+    if (min_p <= 0 || (top_p < 1 && top_k > 0)) {
+        sort_entire_vocabulary(scores, choice);
+        return;
+    }
+    double vocabulary_sum = 0;
+    if (top_p < 1) {
+        const int count = VOCABULARY_SIZE;
+        for (int token = 0; token < VOCABULARY_SIZE; token++)
+            choice->p[token] = (scores[token] - best) / temperature;
+        vvexpf(choice->p, choice->p, &count);
+        for (int token = 0; token < VOCABULARY_SIZE; token++)
+            vocabulary_sum += choice->p[token];
+    }
+    const float lowest = best + temperature * logf(min_p) - 1e-3f;
+    choice->n = 0;
+    for (int block = 0; block < VOCABULARY_SIZE; block += 64) {
+        float highest;
+        vDSP_maxv(scores + block, 1, &highest, 64);
+        for (int token = block; highest >= lowest && token < block + 64; token++) {
+            if (scores[token] < lowest)
+                continue;
+            if (choice->n == CHOICE_LIMIT) {
+                sort_entire_vocabulary(scores, choice);
+                return;
+            }
+            insert_by_score(choice, CHOICE_LIMIT, token, scores[token]);
+        }
+    }
+    convert_scores_to_probabilities(choice, vocabulary_sum);
+}
+
+static int choose_token(const TokenChoice *choice)
+{
+    float left = random_fraction();
+    for (int i = 0; i < choice->n; i++)
+        if ((left -= choice->p[i]) <= 0)
+            return choice->id[i];
+    return choice->id[choice->n - 1];
+}
+
+/* Whether a token says the end of the one before it once more in a way no text is ever cut into tokens. The model has
+   never seen such a pair. */
+static bool repeats_end_of_token(int before, int token)
+{
+    const uint32_t length_before = token_length[before], length = token_length[token];
+    if (!length || length > length_before || length_before > 512 ||
+        memcmp(token_text[before] + length_before - length, token_text[token], length) || memmem(token_text[token], length, "｜", 3))
+        return false;
+    const size_t first = write_token_bytes(before, joined_letters), second = write_token_bytes(token, joined_letters + first);
+    bool has_blank = false, has_sign = false, has_foreign_letter = false;
+    for (size_t i = 0; i < first + second; i++) {
+        const uint8_t letter = (uint8_t)joined_letters[i];
+        has_foreign_letter |= letter >= 128;
+        has_sign |= letter < 128 && !isalnum(letter);
+        has_blank |= i >= first && isspace(letter);
+    }
+    if (has_blank || (has_foreign_letter && has_sign))
+        return false;
+    joined_tokens.len = 0;
+    append_text_as_tokens(joined_letters, first + second, &joined_tokens);
+    return joined_tokens.len != 2 || joined_tokens.v[0] != before || joined_tokens.v[1] != token;
+}
+
+static const float *exclude_token(const float *scores, int token)
+{
+    if (scores != adjusted_scores)
+        memcpy(adjusted_scores, scores, sizeof adjusted_scores);
+    adjusted_scores[token] = -1e30f;
+    return adjusted_scores;
+}
+
+static const float *select_tokens_without_echo(const float *scores, int before, TokenChoice *choice)
+{
+    for (bool has_echo = true; has_echo;) {
+        has_echo = false;
+        select_probable_tokens(scores, choice);
+        for (int i = 0; before >= 0 && i < choice->n; i++)
+            if (repeats_end_of_token(before, choice->id[i])) {
+                scores = exclude_token(scores, choice->id[i]);
+                has_echo = true;
+            }
+    }
+    return scores;
+}
+
+/* A token was refused: the next one is drawn from what the large model gives more than the small one did, so that in
+   the end every token comes as often as the large model says. */
+static int choose_from_remaining_probability(const TokenChoice *large, const TokenChoice *small)
+{
+    float sum = 0;
+    int last = large->id[0];
+    for (int i = 0; i < large->n; i++)
+        remaining_probability[large->id[i]] = large->p[i];
+    for (int i = 0; small && i < small->n; i++)
+        remaining_probability[small->id[i]] -= small->p[i];
+    for (int i = 0; i < large->n; i++)
+        if (remaining_probability[large->id[i]] > 0) {
+            last = large->id[i];
+            sum += remaining_probability[last];
+        }
+    if (!(sum > 0))
+        return last;
+    float left = random_fraction() * sum;
+    for (int i = 0; i < large->n; i++) {
+        const float probability = remaining_probability[large->id[i]];
+        if (probability > 0 && (left -= probability) <= 0)
+            return large->id[i];
+    }
     return last;
 }
-static const float chance_at[10] = {0, .3f, .6f, .85f, .95f, .99f, .998f, .9995f, .99995f, 1.0001f};
-static int chance_near(float most, float *w) { int j = 1; while (j < 9 && most > chance_at[j]) j++; *w = fminf(1, fmaxf(0, (most - chance_at[j - 1]) / (chance_at[j] - chance_at[j - 1]))); return j; }
-static float stands(int n, float most) {
-    float w; const int j = chance_near(most, &w); const float (*y)[2] = counted[way_of_writing == 1][n]; return (1 - w) * y[j - 1][0] / y[j - 1][1] + w * y[j][0] / y[j][1];
-}
-static void stood_so(int n, float most, float right) {
-    float w; const int j = chance_near(most, &w); float (*y)[2] = counted[way_of_writing == 1][n]; for (int i = 0; i < 2; i++) { float *c = y[j - 1 + i]; const float v = i ? w : 1 - w; c[0] += v * right; if ((c[1] += v) > 400) c[0] *= .5f, c[1] *= .5f; }
-}
-static const float first_count[2][5][10] = {{{0.607f, 0.63f, 0.761f, 0.855f, 0.895f, 0.972f, 0.987f, 0.995f, 0.997f, 0.999f}, {0.478f, 0.511f, 0.742f, 0.849f, 0.914f, 0.963f, 0.996f, 0.996f, 0.998f, 0.999f}, {0.474f, 0.559f, 0.678f, 0.79f, 0.928f, 0.958f, 0.993f, 0.998f, 0.999f, 0.999f}, {0.458f, 0.531f, 0.665f, 0.784f, 0.895f, 0.962f, 0.998f, 0.998f, 0.998f, 0.999f}, {0.403f, 0.444f, 0.636f, 0.799f, 0.928f, 0.962f, 0.992f, 0.997f, 0.998f, 0.999f}}, {{0.474f, 0.639f, 0.748f, 0.832f, 0.945f, 0.975f, 0.999f, 0.999f, 0.999f, 0.999f}, {0.322f, 0.475f, 0.663f, 0.776f, 0.902f, 0.977f, 0.982f, 0.999f, 0.999f, 0.999f}, {0.237f, 0.43f, 0.616f, 0.749f, 0.9f, 0.971f, 0.983f, 0.996f, 0.999f, 0.999f}, {0.218f, 0.397f, 0.561f, 0.752f, 0.891f, 0.971f, 0.973f, 0.999f, 0.999f, 0.999f}, {0.311f, 0.315f, 0.552f, 0.751f, 0.861f, 0.98f, 0.992f, 0.999f, 0.999f, 0.999f}}};
 
-static void tiles_lay(void); static bool is_blank[WORDS], ends_line[WORDS]; static place ngram_raw[NGRAMS];
-static id<MTLBuffer> talk_room[TALKS];
-static bool talk_lay(talk *k, int longest) {
-    talk *const was = now_talk; id<MTLBuffer> b = nil; uint64_t at = 0; const uint64_t far = (uint64_t)longest + 8, near = (uint64_t)longest / 2 + 8;
-    if (k != &first_talk) @autoreleasepool { int i = 0; while (talk_of[i] != k) i++; b = talk_room[i] = [gpu newBufferWithLength:(LAYERS + 3) * RING * 2048ull + 2ull * OWNERS * (RING + 8) * 2048 + (3 * near + far) * 1280 + far * 8 + WORDS * 4 + (1 << 16) options:MTLResourceStorageModeShared]; if (!b) return false; id<MTLResidencySet> set = stay; [set addAllocation:b]; [set commit]; [set requestResidency]; }
-    #define LAID(bytes) (b ? (place){b, (at += ((uint64_t)(bytes) + 255) / 256 * 256) - ((uint64_t)(bytes) + 255) / 256 * 256} : room(bytes))
-    now_talk = &first_talk; const int *const usual = short_word; now_talk = k; d_short = LAID(WORDS * 4); short_word = (int *)at_(d_short); if (k != &first_talk) for (short_n = 0; short_n < SHORT; short_n++) in_short[short_word[short_n] = usual[short_n]] = 1;
-    window_now = 128; pending_at = next_sure = -1; for (int l = 0; l < LAYERS; l++) window_kv[l] = LAID(RING * 2048); for (int i = 0; i < 3; i++) d_window[i] = LAID(RING * 2048); pool_ring = LAID(2 * OWNERS * (RING + 8) * 2048);
-    for (int o = 0; o < OWNERS; o++) { const uint64_t n = o == 3 ? far : near; long_kv[o] = LAID(n * 1024); long_index[o] = LAID(n * 256); } gone_list[0] = LAID(far * 4); gone_list[1] = LAID(far * 4); k->laid = true; now_talk = was; return true;
-    #undef LAID
-}
-static const char *lay_memory(int longest) {
-    const uint64_t t = TILE, f = 4;
-    streams[0] = room(t * STATE * f); streams[1] = room(t * STATE * f); next_x = room(t * WIDE * f); normed = room(t * WIDE * f); half = room(t * HEADS * HEAD * 2); half_low = room(t * 8192 * 2); mixes = room(t * 96);
-    split_attn = room(t * 96); split_ffn = room(t * 96); split_first = room(256 * 16); scratch_a = room(1 << 18); scratch_b = room(1 << 18); scratch_c = room(1 << 18);
-    query = room(t * HEADS * HEAD * f); query_low = room(t * QUERY * f); kv = room(t * KEYVALUE * f); heads = room(t * HEADS * HEAD * f); partial = room(ROWS * PARTIAL); low = room(t * 8192 * f); block = room(t * WIDE * f);
-    scores = room(t * NAMES * f); odds = room(t * NAMES * f); picked = room(t * PICKS * f); picked_weight = room(t * PICKS * f); chosen = room(t * CHOSEN * f);
-    index_query = room(t * INDEX_HEADS * INDEX * f); index_radius_of = room(t * INDEX_HEADS * f); index_key = room(t * INDEX * f); pooled = room(t * KEYVALUE * f); turn_table = room(ROWS * 64 * 512); pool_rows = room(2 * ROWS * 2048);
-    planes_a = room(4 << 20); planes_b = room(1 << 20); middle = room(16 << 20); tails = room(32 << 20); tails_b = room(16 << 20); ngram_in = room(2 * t * NGRAM_COLUMNS * NGRAM_WIDE * f);
-    out_odds = room((uint64_t)ROWS * WORDS * f); draft_sees = room(3 * t * WIDE * 2);
-    plans = room(BOOK * 2 * PLAN * 4); flag = room(64); flag_marks = room(64); box = room(4096); words_of_rows = room(t * 4); not_first = room(1028); for (int i = 1; i < 257; i++) ((uint32_t *)at_(not_first))[i] = 1; gate_table = room(LAYERS * NAMES * 8); up_table = room(LAYERS * NAMES * 8); down_table = room(LAYERS * NAMES * 8);
-    steer = room(LAYERS * WIDE * f); own_ways = room(LAYERS * WIDE * f); longest_text = longest; index_scores = room(ROWS * (uint64_t)longest * f > 34 << 20 ? ROWS * (uint64_t)longest * f : 34 << 20);
-    talk_lay(&first_talk, longest);
-    for (int j = 0; j < 2; j++) ahead[j] = room(LOOKS * ROWS * NAMES * f); for (int l = 0; l < LAYERS; l++) { router8[l] = room(NAMES * 5280ull); for (int g = 0; g < LOOKS; g++) if (l + lead[g] < LAYERS) sight8[g][l] = room(NAMES * 5280ull); if (taught && l > 5) directions[l] = room(215808 * 4); sizes[l] = room(4 * WIDE * 4); } lean_far = room(LEANS * TILE * 64);
-    for (int g = 0; g < NGRAMS; g++) ngram_raw[g] = room(GRAM_ROWS * NGRAM_COLUMNS * NGRAM_ROW);
-    for (int g = 0; g < NGRAMS; g++) ngram8[g] = room(6144ull * 25600 + 6144 * 25600 / 1024);
-    for (int r = 0; r < 256; r++) memcpy(at_(split_first) + 4 * r, (float[4]){1, 0, 0, 0}, 16);
-    return NULL;
-}
-static void router_to_8(const uint32_t *w, int8_t *to) {
-    for (int r = 0; r < NAMES; r++, to += 5280) for (int b = 0; b < 160; b++, w += 32) {
-        float v[32], most = 0; memcpy(v, w, 128); for (int j = 0; j < 32; j++) most = fmaxf(most, fabsf(v[j]));
-        const int e = most > 0 ? (int)fmaxf(-126, ceilf(log2f(most / 127))) : 0; const float s = ldexpf(1, e);
-        for (int j = 0; j < 32; j++) to[32 * b + j] = (int8_t)fmaxf(-127, fminf(127, rintf(v[j] / s)));
-        to[5120 + b] = (int8_t)e;
+/* Tokens of a thought: every probability of the large model may move towards the small one's by a factor of at most
+   adjustment_limit. That lets more predictions stand and costs .017 nats a token at 2. */
+static const TokenChoice *adjust_towards_small_model(const TokenChoice *large, const TokenChoice *small)
+{
+    float low = 1 / adjustment_limit, high = 1, sum = 0;
+    if (large->n > 4096)
+        return large;
+    for (int i = 0; i < large->n; i++) {
+        small_probabilities[i] = 0;
+        for (int j = 0; j < small->n; j++)
+            if (small->id[j] == large->id[i])
+                small_probabilities[i] = small->p[j];
     }
-}
-static void maps_open(const char *name, int g) {
-    char p[1100]; struct stat t; snprintf(p, sizeof p, "%s/dense/%s", pack, name); const int fd = open(p, O_RDONLY); const uint8_t *m = fd < 0 || fstat(fd, &t) ? MAP_FAILED : mmap(NULL, (size_t)t.st_size, PROT_READ, MAP_PRIVATE, fd, 0); if (fd >= 0) close(fd); if (m == MAP_FAILED) return; static float v[NAMES * WIDE];
-    const uint32_t *h = (const uint32_t *)m, by = (uint32_t)lead[g]; if (h[0] == 0x54484753u) for (uint32_t i = 0; i < h[1]; i++) {
-        const uint32_t from = h[2 + 4 * i]; const int8_t *w = (const int8_t *)m + ((uint64_t)h[4 + 4 * i] << 12); const float *s = (const float *)(w + NAMES * WIDE); if (from + by >= LAYERS || h[3 + 4 * i] != from + by) continue;
-        for (int e = 0; e < NAMES; e++) for (int j = 0; j < WIDE; j++) v[e * WIDE + j] = s[e] * (float)w[e * WIDE + j]; router_to_8((const uint32_t *)v, (int8_t *)at_(sight8[g][from])); memcpy(sight_base[g][from], s + NAMES, NAMES * 4); look_set |= 1 << g;
+    for (int step = 0; step <= 20; step++) {   /* the scale at which they sum to one */
+        const float scale = step == 20 ? high : (low + high) / 2;
+        sum = 0;
+        for (int i = 0; i < large->n; i++) {
+            const float least = scale * large->p[i], most = scale * adjustment_limit * large->p[i];
+            sum += adjusted_probabilities[i] = fminf(fmaxf(small_probabilities[i], least), most);
+        }
+        *(sum < 1 ? &low : &high) = scale;
     }
-    munmap((void *)m, (size_t)t.st_size);
+    for (int i = 0; i < large->n; i++)
+        adjusted_probabilities[i] /= sum;
+    adjusted_choice = *large;
+    adjusted_choice.p = adjusted_probabilities;
+    return &adjusted_choice;
 }
-static int ngram_to_8(const uint16_t *x, uint8_t *code, int8_t *gain) {
-    for (int i = 0; i < 25600; i += 32) for (int j = 0; j < 6144; j += 32) {
-        uint32_t top = 0; for (int r = i; r < i + 32; r++) for (int c = j; c < j + 32; c++) { const uint32_t a = x[(uint64_t)r * 6144 + c] & 32767; top = a > top ? a : top; }
-        int s = 0; if (top) { const uint64_t a = (uint64_t)(top >> 10 ? (top & 1023) | 1024 : top & 1023) << (top >> 10 ? (top >> 10) - 1 : 0); const int h = 63 - __builtin_clzll(a); s = h - 32 + (4 * a > 7ull << h); }
-        gain[i / 32 * 192 + j / 32] = (int8_t)s;
-        for (int r = i; r < i + 32; r++) for (int c = j; c < j + 32; c++) {
-            const uint32_t b = x[(uint64_t)r * 6144 + c], e = b >> 10 & 31; const uint64_t a = (uint64_t)(e ? (b & 1023) | 1024 : b & 1023) << (e ? e - 1 : 0); uint32_t k = 0;
-            if (a) { const int h = 63 - __builtin_clzll(a), field = h - s - 17, shift = field > 0 ? h - 3 : s + 15; if (shift > 0 && a & ((1ull << shift) - 1)) return -3; const uint64_t m = shift >= 0 ? a >> shift : a << -shift; k = (field > 0 ? 8u * (uint32_t)(field - 1) : 0) + (uint32_t)m; if (!k || k > 126) return -4; }
-            code[(uint64_t)r * 6144 + c] = (uint8_t)((b >> 8 & 128) | k);
+
+/* ---- predictions of the small model */
+
+/* How well a token follows another one: 256 numbers of each, 32 with one scale. */
+static float compute_pair_affinity(const uint8_t *left, const uint8_t *right)
+{
+    float affinity = 0;
+    for (int group = 0; group < 8; group++, left += 34, right += 34) {
+        const int8_t *a = (const int8_t *)left + 2, *b = (const int8_t *)right + 2;
+        int32_t sum = 0;
+        for (int i = 0; i < 32; i++)
+            sum += a[i] * b[i];
+        affinity += (float)*(const __fp16 *)left * (float)*(const __fp16 *)right * (float)sum;
+    }
+    return affinity;
+}
+
+/* A row in eight bits, 32 numbers with one scale; even and odd ones apart, as the four-bit matrix has them. */
+static void compress_hidden_row(const float *row)
+{
+    for (int group = 0; group < ROW_WIDTH / 32; group++, row += 32) {
+        float peak = 0;
+        for (int i = 0; i < 32; i++)
+            peak = fmaxf(peak, fabsf(row[i]));
+        const float scale = peak > 0 ? 127 / peak : 0;
+        hidden_scales[group] = peak / 127;
+        for (int i = 0; i < 16; i++) {
+            hidden_even[group][i] = (int8_t)lrintf(row[2 * i] * scale);
+            hidden_odd[group][i] = (int8_t)lrintf(row[2 * i + 1] * scale);
         }
     }
-    return 0;
 }
-static MTLFunctionConstantValues *constants_of(int k) { MTLFunctionConstantValues *v = [MTLFunctionConstantValues new]; const short n = kernel_is[k].groups ?: 1; [v setConstantValue:&n type:MTLDataTypeShort atIndex:600]; const bool yes = true; [v setConstantValue:&yes type:MTLDataTypeBool atIndex:700]; [v setConstantValue:&yes type:MTLDataTypeBool atIndex:701]; return v; }
-static const char *kernels_make(const char *path) {
-    NSError *e = nil; NSString *s = [NSString stringWithContentsOfFile:@(path) encoding:NSUTF8StringEncoding error:&e]; if (!s) return bad("%s is missing", path);
-    MTLCompileOptions *o = [MTLCompileOptions new]; o.mathMode = MTLMathModeFast;
-    id<MTLLibrary> lib = [gpu newLibraryWithSource:s options:o error:&e]; if (!lib) return bad("the kernels do not compile: %s", e.localizedDescription.UTF8String);
-    for (int k = 0; k < KERNELS; k++) {
-        id<MTLFunction> f = [lib newFunctionWithName:@(kernel_is[k].name) constantValues:constants_of(k) error:&e];
-        if (f) kernel[k] = [gpu newComputePipelineStateWithFunction:f error:&e];
-        if (!kernel[k]) return bad("the kernel %s: %s", kernel_is[k].name, e.localizedDescription.UTF8String ?: "is not there");
+
+/* The score that the large model's matrix gives to a token. */
+static float compute_exact_score(int token)
+{
+    const uint8_t *matrix = (const uint8_t *)cpu_address(vocabulary_matrix) + (size_t)token * (ROW_WIDTH / 32 * 17);
+    const uint8_t *scales = matrix + ROW_WIDTH / 2;
+    const uint8x16_t low = vdupq_n_u8(15), middle = vdupq_n_u8(8);
+    float32x4_t score = vdupq_n_f32(0);
+    for (int group = 0; group < ROW_WIDTH / 32; group++) {
+        const uint8x16_t pairs = vld1q_u8(matrix + 16 * group);
+        const int8x16_t even = vreinterpretq_s8_u8(vsubq_u8(vandq_u8(pairs, low), middle));
+        const int8x16_t odd = vreinterpretq_s8_u8(vsubq_u8(vshrq_n_u8(pairs, 4), middle));
+        const int32x4_t sum = vdotq_s32(vdotq_s32(vdupq_n_s32(0), even, vld1q_s8(hidden_even[group])), odd, vld1q_s8(hidden_odd[group]));
+        const uint16_t bits = (uint16_t)((scales[group] & 128) << 8 | (scales[group] & 127) << 7);
+        score = vfmaq_n_f32(score, vcvtq_f32_s32(sum), hidden_scales[group] * (4 * (float)*(const __fp16 *)&bits));
+    }
+    return vaddvq_f32(score);
+}
+
+/* A prediction for the token behind this one: from the 64 best of the row and the 256 usual followers, weighed with how
+   well they follow it. The best 16 are scored by the large model's matrix. Returns -1 when there is none. */
+static int predict_token(int row, int position, TokenChoice *choice)
+{
+    const int before = text_tokens[position];
+    const uint16_t *followers = usual_followers + (size_t)before * FOLLOWERS_PER_TOKEN;
+    const float *scores = (const float *)cpu_address(small_token_scores) + (size_t)row * VOCABULARY_SIZE;
+    TokenChoice *candidates = &prediction_candidates;
+    candidates->n = choice->n = 0;
+    for (int i = 0; i < small_vocabulary_size; i++) {
+        const float score = scores[small_vocabulary[i]];
+        if ((candidates->n < 64 || score > candidates->p[63]) && small_vocabulary[i] != EOS)
+            insert_by_score(candidates, 64, small_vocabulary[i], score);
+    }
+    for (int i = 0; i < candidates->n; i++)
+        small_vocabulary_flags[candidates->id[i]] |= 2;
+    for (int i = 0; i < FOLLOWERS_PER_TOKEN; i++) {
+        const int token = followers[i] < USUAL_VOCABULARY_SIZE ? small_vocabulary[followers[i]] : EOS;
+        if (token == EOS || small_vocabulary_flags[token] & 2)
+            continue;
+        small_vocabulary_flags[token] |= 2;
+        candidates->id[candidates->n] = token;
+        candidates->p[candidates->n++] = scores[token];
+    }
+    for (int i = 0; i < candidates->n; i++) {
+        const int token = candidates->id[i];
+        const float score = candidates->p[i] + compute_pair_affinity(pair_vectors_left + 272ull * (uint32_t)before,
+            pair_vectors_right + 272ull * (uint32_t)token);
+        small_vocabulary_flags[token] &= ~2u;
+        if (choice->n < 64 || score > choice->p[63])
+            insert_by_score(choice, 64, token, score);
+    }
+    if (!choice->n)
+        return -1;
+    compress_hidden_row((const float *)cpu_address(normalized_row) + (size_t)row * ROW_WIDTH);
+    const int count = choice->n;
+    choice->n = 0;
+    for (int i = 0; i < count; i++) {
+        const int token = choice->id[i];
+        const float score = choice->p[i];
+        insert_by_score(choice, 64, token, i < EXACT_SCORE_COUNT ? compute_exact_score(token) + (score - scores[token]) : score);
+    }
+    if (temperature > 0) {
+        convert_scores_to_probabilities(choice, 0);
+        return choose_token(choice);
+    }
+    float sum = 0;
+    for (int i = 0; i < choice->n; i++)
+        sum += expf(choice->p[i] - choice->p[0]);
+    choice->most = 1 / sum;
+    choice->n = 1;
+    choice->p[0] = 1;
+    return choice->id[0];
+}
+
+/* ---- how often predictions are accepted, by the probability they were given: between two bins both count */
+static int find_probability_bin(float probability, float *share)
+{
+    int bin = 1;
+    while (bin < 9 && probability > probability_bins[bin])
+        bin++;
+    *share = (probability - probability_bins[bin - 1]) / (probability_bins[bin] - probability_bins[bin - 1]);
+    *share = fminf(1, fmaxf(0, *share));
+    return bin;
+}
+
+static float estimate_acceptance(int number, float probability)
+{
+    float share;
+    const int bin = find_probability_bin(probability, &share);
+    const float (*history)[2] = acceptance_history[current_text_kind == IS_THOUGHT][number];
+    return (1 - share) * history[bin - 1][0] / history[bin - 1][1] + share * history[bin][0] / history[bin][1];
+}
+
+static void remember_acceptance(int number, float probability, float accepted)
+{
+    float share;
+    const int bin = find_probability_bin(probability, &share);
+    for (int i = 0; i < 2; i++) {
+        float *history = acceptance_history[current_text_kind == IS_THOUGHT][number][bin - 1 + i];
+        const float weight = i ? share : 1 - share;
+        history[0] += weight * accepted;
+        history[1] += weight;
+        if (history[1] > 400) {   /* what is long past counts less */
+            history[0] /= 2;
+            history[1] /= 2;
+        }
+    }
+}
+
+/* ======== THE START ======== */
+
+static const char *compile_kernels(const char *path)
+{
+    NSError *problem = nil;
+    NSString *source = [NSString stringWithContentsOfFile:@(path) encoding:NSUTF8StringEncoding error:&problem];
+    if (!source)
+        return describe_problem("%s is missing", path);
+    MTLCompileOptions *options = [MTLCompileOptions new];
+    options.mathMode = MTLMathModeFast;
+    id<MTLLibrary> library = [gpu_device newLibraryWithSource:source options:options error:&problem];
+    if (!library)
+        return describe_problem("the kernels do not compile: %s", problem.localizedDescription.UTF8String);
+    for (int kernel = 0; kernel < KERNELS; kernel++) {
+        id<MTLFunction> function = [library newFunctionWithName:[@(kernel_names[kernel]) lowercaseString]];
+        MTLComputePipelineReflection *reflection = nil;
+        if (function)
+            pipelines[kernel] = [gpu_device newComputePipelineStateWithFunction:function
+                                                                        options:MTLPipelineOptionBindingInfo
+                                                                     reflection:&reflection
+                                                                          error:&problem];
+        if (!pipelines[kernel])
+            return describe_problem("the kernel %s: %s", kernel_names[kernel],
+                problem.localizedDescription.UTF8String ?: "is not there");
     }
     return NULL;
 }
-static const char *experts_open(int how_many) {
-    if (!keep_wanted) kept_gone(); const double kept_ = keep_wanted ? kept_size() : 0; int fit = 0; for (int i = 0; i < 48 && (fit = places_that_fit((double)work_used / GIB + .2 + 1.9 + 4.9 - kept_)) < 1139; i++) usleep(250000);
-    if (fit < 1139) { fprintf(stderr, "Not enough free memory: %d experts fit, 1,139 are the least. Close other programs first.\n", fit); _exit(77); }
-    places_most = cache_limit(how_many);
-    how_many = fit < places_most ? fit : places_most; if (how_many > SLAB * 56) how_many = SLAB * 56;
-    MTLResidencySetDescriptor *d = [MTLResidencySetDescriptor new]; d.initialCapacity = SLABS; NSError *e = nil; id<MTLResidencySet> set = stay = [gpu newResidencySetWithDescriptor:d error:&e];
-    memset(place_of, -1, sizeof place_of); memset(holds, -1, sizeof holds); for (int i = 0; i < FLYING; i++) flying[i].expert = -1;
-    if (keep_wanted && (kept = kept_room(SLABS, sizeof *kept))) {
-        uint64_t pack_ = sizeof *kept; struct stat t; for (int l = 0; l < LAYERS; l++) if (!fstat(expert_file[l], &t)) pack_ = pack_ * 1099511628211ull + (uint64_t)t.st_size * 31 + (uint64_t)t.st_mtime; if (kept->pack != pack_) memset(kept->lies, -1, sizeof kept->lies), kept->pack = pack_; kept_watch();
+
+static void allocate_work_memory(void)
+{
+    for (size_t i = 0; i < sizeof work_layout / sizeof *work_layout; i++)
+        for (int k = 0; k < work_layout[i].count; k++)
+            work_layout[i].first[k] = allocate_gpu_memory(work_layout[i].name, work_layout[i].bytes);
+    for (int i = 0; i < 7; i++)
+        page_buffers[0][i] = *page_buffer_in_use[i];
+    for (int i = 0; i < 257; i++)
+        cpu_address(not_first_token)[i] = i > 0;
+    for (int i = 0; i < SELECTED_MEMORIES; i++)
+        cpu_address(first_512_numbers)[i] = (uint32_t)i;
+    for (int i = 0; i < SMALL_EXPERTS_PER_ROW * PREDICTION_LIMIT; i++)
+        cpu_address(ascending_numbers)[i] = (uint32_t)i;
+    for (int i = 0; i < PAGE_ROWS * STREAMS; i++)
+        ((float *)cpu_address(first_split))[i] = i % STREAMS == 0;
+}
+
+/* ---- the memory of a conversation. What it knows of its last rows has a buffer of its own. The long memory grows with the text: each part of
+   it has addresses for the longest one, and a buffer over as many of them as are used, for Metal holds in memory what a buffer covers. */
+static GpuLocation take_room(id<MTLBuffer> buffer, uint64_t *used, uint64_t bytes)
+{
+    const GpuLocation location = {buffer, *used};
+    *used += (bytes + 255) / 256 * 256;
+    return location;
+}
+
+static bool allocate_conversation(int number)
+{
+    Conversation *const previous = active_conversation;
+    id<MTLBuffer> buffer = nil;
+    active_conversation = conversations[number];
+    for (int turn = 0; turn < 2; turn++) {   /* how much it needs, then where it lies */
+        uint64_t used = 0;
+        for (int layer = 0; layer < ALL_LAYERS; layer++)
+            recent_keys_values[layer] = take_room(buffer, &used, RING_ROWS * 2048);
+        pair_ring = take_room(buffer, &used, 2 * LONG_MEMORIES * PAIR_RING_BYTES);
+        small_vocabulary_list = take_room(buffer, &used, VOCABULARY_SIZE * 4);
+        if (turn)
+            break;
+        @autoreleasepool {
+            buffer = conversation_buffers[number] = [gpu_device newBufferWithLength:used options:MTLResourceStorageModeShared];
+        }
+        long_memory_address = mmap(NULL, LONGEST_TEXT * ALL_LONG_MEMORY_BYTES_PER_TOKEN, PROT_READ | PROT_WRITE,
+            MAP_ANON | MAP_PRIVATE | MAP_NORESERVE, -1, 0);
+        if (!buffer || (void *)long_memory_address == MAP_FAILED) {
+            active_conversation = previous;
+            return false;
+        }
     }
-    for (int i = 0; i < SLABS && places + SLAB <= how_many; i++) { if (!slab_made(i)) return bad("no memory for the experts"); places += SLAB; [set addAllocation:slab[i]]; }
-    for (int p = 0; kept && p < PLACES; p++) { const int32_t x = kept->lies[p]; if (p < places && x >= 0 && x < LAYERS * NAMES && place_of[x] < 0) { holds[p] = x; place_of[x] = p; lies_at(x, p); } else kept->lies[p] = -1; }
-    [set commit]; [set requestResidency]; [line_up addResidencySet:set]; box_ticket = 1; open_layer = LAYERS;
+    small_vocabulary = (int *)cpu_address(small_vocabulary_list);
+    memcpy(small_vocabulary, usual_vocabulary, sizeof usual_vocabulary);
+    for (small_vocabulary_size = 0; small_vocabulary_size < USUAL_VOCABULARY_SIZE; small_vocabulary_size++)
+        small_vocabulary_flags[small_vocabulary[small_vocabulary_size]] = 1;
+    visible_row_count = RECENT_ROWS;
+    pending_exit_position = certain_next_token = -1;
+    active_conversation->has_memory = true;
+    active_conversation = previous;
+    return true;
+}
+
+/* The long memory gets room for so many tokens. What stands there stays, what is no longer covered goes back to macOS. Experts make room
+   where memory is short. Returns false when it cannot be: then everything is as before. */
+static bool resize_long_memory(int room)
+{
+    GpuLocation *const parts[LONG_MEMORY_PARTS] = {long_memory_values, long_memory_values + 1, long_memory_values + 2, long_memory_values + 3,
+        long_memory_keys, long_memory_keys + 1, long_memory_keys + 2, long_memory_keys + 3, hidden_positions, hidden_positions + 1};
+    id<MTLBuffer> resized[LONG_MEMORY_PARTS];
+    int number = 0;
+    while (conversations[number] != active_conversation)
+        number++;
+    observe_memory();
+    const double needed = (double)(room - long_memory_room) * (double)ALL_LONG_MEMORY_BYTES_PER_TOKEN / GIBIBYTE;
+    const double gpu_room = ((double)gpu_device.recommendedMaxWorkingSetSize - (double)gpu_device.currentAllocatedSize) / GIBIBYTE;
+    const double lacking = needed + .5 - fmin(compute_spare_memory(), gpu_room);
+    const int shelves = needed > 0 && lacking > 0 ? 1 + (int)(lacking * GIBIBYTE / EXPERT_BYTES) / EXPERTS_PER_SHELF : 0;
+    if (shelves && slot_count > FEWEST_SLOTS)
+        remove_shelves_down_to(slot_count - shelves * EXPERTS_PER_SHELF > FEWEST_SLOTS ? slot_count - shelves * EXPERTS_PER_SHELF : FEWEST_SLOTS);
+    forget_finished_gpu_tasks();
+    @autoreleasepool {
+        uint8_t *address = long_memory_address;
+        for (int part = 0; part < LONG_MEMORY_PARTS; address += (size_t)LONGEST_TEXT * (size_t)long_memory_bytes_per_token[part++]) {
+            resized[part] = [gpu_device newBufferWithBytesNoCopy:address
+                                                          length:(size_t)room * (size_t)long_memory_bytes_per_token[part]
+                                                         options:MTLResourceStorageModeShared
+                                                     deallocator:nil];
+            if (!resized[part])
+                return false;
+        }
+        for (int part = 0; part < LONG_MEMORY_PARTS; part++)
+            *parts[part] = (GpuLocation){long_memory_buffers[number][part] = resized[part], 0};
+    }
+    uint8_t *address = long_memory_address;
+    for (int part = 0; room < long_memory_room && part < LONG_MEMORY_PARTS; address += (size_t)LONGEST_TEXT * (size_t)long_memory_bytes_per_token[part++])
+        mmap(address + (size_t)room * (size_t)long_memory_bytes_per_token[part], (size_t)(long_memory_room - room) * (size_t)long_memory_bytes_per_token[part],
+            PROT_READ | PROT_WRITE, MAP_FIXED | MAP_ANON | MAP_PRIVATE | MAP_NORESERVE, -1, 0);
+    long_memory_room = room;
+    return true;
+}
+
+/* Twice as much whenever it is full. */
+static bool extend_long_memory(int tokens)
+{
+    int room = long_memory_room ? long_memory_room : FIRST_LONG_MEMORY_ROOM;
+    while (room < tokens)
+        room *= 2;
+    return room <= long_memory_room || resize_long_memory(room);
+}
+
+static void ensure_long_memory(int tokens)
+{
+    if (!extend_long_memory(tokens))
+        abort_with_message("there is no memory for a text of %d tokens", tokens);
+}
+
+/* Half as much, and half again, while a quarter is enough: the text has been summed up, or a new one has begun. */
+static void shorten_long_memory(void)
+{
+    int room = long_memory_room;
+    while (room > FIRST_LONG_MEMORY_ROOM && 4 * text_length <= room)
+        room /= 2;
+    if (room < long_memory_room)
+        resize_long_memory(room);
+}
+
+/* ---- numbers of the model that are made smaller, once */
+
+/* Eight bits a number, and a power of two for every 32 of them. */
+static void compress_scores_matrix(const float *matrix, int8_t *to)
+{
+    for (int expert = 0; expert < EXPERTS_PER_LAYER; expert++, to += ROW_WIDTH / 32 * 33)
+        for (int group = 0; group < ROW_WIDTH / 32; group++, matrix += 32) {
+            float peak = 0;
+            for (int i = 0; i < 32; i++)
+                peak = fmaxf(peak, fabsf(matrix[i]));
+            const int exponent = peak > 0 ? (int)fmaxf(-126, ceilf(log2f(peak / 127))) : 0;
+            const float unit = ldexpf(1, exponent);
+            for (int i = 0; i < 32; i++)
+                to[32 * group + i] = (int8_t)fmaxf(-127, fminf(127, rintf(matrix[i] / unit)));
+            to[ROW_WIDTH + group] = (int8_t)exponent;
+        }
+}
+
+/* A half float as a whole number of 2^-24. */
+static uint64_t units_of_half_float(uint32_t bits)
+{
+    const uint32_t exponent = bits >> 10 & 31, fraction = bits & 1023;
+    return exponent ? (uint64_t)(fraction | 1024) << (exponent - 1) : fraction;
+}
+
+/* The matrix of the phrases fits without loss into a byte a number: a sign, four bits of exponent, three of fraction,
+   and a power of two for every 32 by 32. Returns false if it did not. */
+static bool compress_phrase_matrix(const uint16_t *matrix, uint8_t *codes, int8_t *exponents)
+{
+    enum { INPUTS = PHRASE_COLUMNS * PHRASE_WIDTH, OUTPUTS = 5 * ROW_WIDTH };
+    for (int first_row = 0; first_row < OUTPUTS; first_row += 32)
+        for (int first_column = 0; first_column < INPUTS; first_column += 32) {
+            uint32_t peak = 0;
+            for (int row = first_row; row < first_row + 32; row++)
+                for (int column = first_column; column < first_column + 32; column++) {
+                    const uint32_t size = matrix[(size_t)row * INPUTS + column] & 32767;
+                    peak = size > peak ? size : peak;
+                }
+            const uint64_t most = units_of_half_float(peak);
+            const int highest = most ? 63 - __builtin_clzll(most) : 0;
+            const int exponent = most ? highest - 32 + (4 * most > 7ull << highest) : 0;
+            exponents[first_row / 32 * (INPUTS / 32) + first_column / 32] = (int8_t)exponent;
+            for (int row = first_row; row < first_row + 32; row++)
+                for (int column = first_column; column < first_column + 32; column++) {
+                    const uint32_t bits = matrix[(size_t)row * INPUTS + column];
+                    const uint64_t units = units_of_half_float(bits & 32767);
+                    uint32_t code = 0;
+                    if (units) {
+                        const int top = 63 - __builtin_clzll(units), field = top - exponent - 17;
+                        const int shift = field > 0 ? top - 3 : exponent + 15;
+                        code = (field > 0 ? 8u * (uint32_t)(field - 1) : 0) + (uint32_t)(shift >= 0 ? units >> shift : units << -shift);
+                        if ((shift > 0 && units & ((1ull << shift) - 1)) || !code || code > 126)
+                            return false;
+                    }
+                    codes[(size_t)row * INPUTS + column] = (uint8_t)(bits >> 8 & 128) | (uint8_t)code;
+                }
+        }
+    return true;
+}
+
+static const char *prepare_phrases(void)
+{
+    uint8_t header[80];
+    if (pread(phrase_file, header, sizeof header, 0) != sizeof header || memcmp(header, "EIQ4", 4))
+        return "engram_iq4nl.bin is not the memory of phrases of this pack";
+    for (int table = 0; table < PHRASE_TABLES; table++) {
+        uint8_t *compressed = (uint8_t *)cpu_address(compressed_phrase_projection[table]);
+        uint64_t offset;
+        memcpy(&offset, header + 32 + 32 * table, 8);
+        for (int column = 0; column < PHRASE_COLUMNS; column++) {
+            phrase_column_offsets[table][column] = offset;
+            offset += phrase_primes[table][column] * PHRASE_BYTES;
+        }
+        if (!compress_phrase_matrix(phrase_projection[table], compressed, (int8_t *)compressed + PHRASE_MATRIX_BYTES))
+            return "the matrix of the phrases does not fit into a byte a number";
+    }
     return NULL;
 }
 
-static uint64_t ngram_at[NGRAMS];
+/* ---- what tuning has found: norms and routers are corrected here, the dense matrices while they are used */
+static void correct_norm(GpuLocation norm, const __fp16 *correction)
+{
+    float *weight = (float *)cpu_address(norm);
+    for (int i = 0; i < ROW_WIDTH; i++)
+        weight[i] += (float)correction[i] * fabsf(weight[i]);
+}
 
-enum { GRAM_GROUPS = NGRAM_COLUMNS / 8, GRAM_SLOTS = 2 * GRAM_ROWS };
-static uint16_t gram_slot[NGRAMS][GRAM_GROUPS][GRAM_SLOTS];
-static uint64_t gram_tag[NGRAMS][GRAM_GROUPS][GRAM_ROWS], gram_column[NGRAMS][NGRAM_COLUMNS];
-static void grams(const int *w, int n, int from, int to, int row) {
-    uint32_t id[4]; bool gone = false; for (int j = 0; j < 4; j++) { gone |= n < j || (pictures && picture_of(n - j) >= 0); id[j] = gone ? ngram_blank : ngram_word[w[n - j]]; }
-    for (int g = from; g < to; g++) {
-        uint64_t h = id[0] * ngram_mult[g][0];
-        uint8_t *base = (uint8_t *)at_(ngram_raw[g]);
-        for (int q = 0; q < GRAM_GROUPS; q++) {
-            h ^= id[q + 1] * ngram_mult[g][q + 1];
-            uint16_t *slot = &gram_slot[g][q][(h ^ (h >> 32)) & (GRAM_SLOTS - 1)];
-            const int src = *slot - 1;
-            const bool hit = src >= 0 && gram_tag[g][q][src] == h;
-            if (hit && row < 0) continue;
-            if (hit) {
-                if (src != row) memcpy(base + (row * NGRAM_COLUMNS + q * 8) * NGRAM_ROW,
-                                       base + (src * NGRAM_COLUMNS + q * 8) * NGRAM_ROW, 8 * NGRAM_ROW);
-            } else for (int c = 8 * q; c < 8 * (q + 1); c++) {
-                const off_t off = (off_t)(gram_column[g][c] + (h % ngram_prime[g][c]) * NGRAM_ROW);
-                if (row < 0) { struct radvisory a = {off, NGRAM_ROW}; fcntl(ngram_file, F_RDADVISE, &a); }
-                else if (pread(ngram_file, base + (row * NGRAM_COLUMNS + c) * NGRAM_ROW, NGRAM_ROW, off) != NGRAM_ROW) die("the n-gram memory cannot be read");
+static const char *prepare_routers(void)
+{
+    const LayerCorrections *corrections = (const LayerCorrections *)model_files[TAUGHT].at;
+    if (model_files[TAUGHT].bytes != LAYERS * sizeof *corrections)
+        return describe_problem("%s is not of this pack", model_files[TAUGHT].name);
+    for (int layer = 0; layer < LAYERS; layer++, corrections++) {
+        uint16_t *half_router = (uint16_t *)cpu_address(router_matrix[layer]);
+        correct_norm(attention_norm[layer], corrections->attention_norm);
+        correct_norm(expert_norm[layer], corrections->expert_norm);
+        for (int expert = 0; expert < EXPERTS_PER_LAYER; expert++) {
+            const float *row = router_in_file[layer] + expert * ROW_WIDTH;
+            float squares = 0;
+            vDSP_svesq(row, 1, &squares, ROW_WIDTH);
+            const float unit = (float)corrections->router_unit[expert] * sqrtf(squares / ROW_WIDTH);
+            for (int i = 0; i < ROW_WIDTH; i++)
+                corrected_router[expert * ROW_WIDTH + i] = row[i] + unit * corrections->router[expert][i];
+        }
+        if (is_corrected(layer))
+            memcpy(cpu_address(correction_vectors[layer]), corrections->directions, sizeof corrections->directions);
+        compress_scores_matrix(corrected_router, (int8_t *)cpu_address(compressed_router[layer]));
+        for (int i = 0; i < EXPERTS_PER_LAYER * ROW_WIDTH; i++) {   /* pages read it in sixteen bits */
+            const uint32_t bits = float_as_bits(corrected_router[i]);
+            half_router[i] = (uint16_t)((bits + 0x7fff + (bits >> 16 & 1)) >> 16);
+        }
+    }
+    return NULL;
+}
+
+/* ---- maps that predict the experts of a later layer from the row an earlier router sees: a header, and for every
+   layer a matrix of bytes, a scale and an offset for each expert. The engine works without them. */
+static const void *map_whole_file(const char *name, size_t *size)
+{
+    char path[1200];
+    struct stat facts;
+    void *address = MAP_FAILED;
+    snprintf(path, sizeof path, "%s/%s", model_folder, name);
+    const int file = open(path, O_RDONLY);
+    if (file >= 0 && !fstat(file, &facts))
+        address = mmap(NULL, *size = (size_t)facts.st_size, PROT_READ, MAP_PRIVATE, file, 0);
+    if (file >= 0)
+        close(file);
+    return address == MAP_FAILED ? NULL : address;
+}
+
+static void open_prediction_maps(const char *name, int map)
+{
+    size_t size;
+    const uint32_t *header = map_whole_file(name, &size);
+    if (!header)
+        return;
+    for (uint32_t i = 0; header[0] == PREDICTION_MAP_SIGNATURE && i < header[1]; i++) {
+        const uint32_t from = header[2 + 4 * i], to = header[3 + 4 * i];
+        const int8_t *matrix = (const int8_t *)header + ((size_t)header[4 + 4 * i] << 12);
+        const float *scales = (const float *)(matrix + EXPERTS_PER_LAYER * ROW_WIDTH);
+        if (to >= LAYERS || to != from + (uint32_t)prediction_distance[map])
+            continue;
+        for (int k = 0; k < EXPERTS_PER_LAYER * ROW_WIDTH; k++)
+            corrected_router[k] = scales[k / ROW_WIDTH] * (float)matrix[k];
+        compress_scores_matrix(corrected_router, (int8_t *)cpu_address(prediction_maps[map][from]));
+        memcpy(prediction_offsets[map][from], scales + EXPERTS_PER_LAYER, EXPERTS_PER_LAYER * 4);
+        available_prediction_maps |= 1 << map;
+    }
+    munmap((void *)header, size);
+}
+
+/* ---- the small model */
+static const char *read_usual_vocabulary(void)
+{
+    char path[1200];
+    int count = 0;
+    snprintf(path, sizeof path, "%s/draft/short_32k.txt", model_folder);
+    FILE *file = fopen(path, "r");
+    while (file && count < USUAL_VOCABULARY_SIZE && fscanf(file, "%d", &usual_vocabulary[count]) == 1)
+        count++;
+    if (file)
+        fclose(file);
+    return count == USUAL_VOCABULARY_SIZE ? NULL : describe_problem("%s is missing or cut short", path);
+}
+
+/* bank192.txt has a line for each of its three layers: the experts that are worth their memory. */
+static const char *read_small_experts(void)
+{
+    enum { ONE = 2 * SMALL_GATE_BYTES + SMALL_DOWN_BYTES };
+    char path[1200], line[2048];
+    uint8_t header[2][60];
+    int files[2], total = 0;
+    for (int i = 0; i < 2; i++) {
+        snprintf(path, sizeof path, "%s/draft/%s", model_folder, small_expert_files[i]);
+        files[i] = open(path, O_RDONLY);
+        if (files[i] < 0 || pread(files[i], header[i], 60, 0) != 60 || memcmp(header[i], small_expert_signatures[i], 4))
+            return describe_problem("%s is missing", path);
+    }
+    snprintf(path, sizeof path, "%s/draft/bank192.txt", model_folder);
+    FILE *list = fopen(path, "r");
+    small_expert_buffer = [gpu_device newBufferWithLength:(uint64_t)ONE * SMALL_EXPERT_TOTAL options:MTLResourceStorageModeShared];
+    if (!list || !small_expert_buffer)
+        return describe_problem(list ? "no memory for the small model" : "%s is missing", path);
+    for (int layer = 0; layer < 3; layer++) {
+        uint64_t gates, downs;
+        bool is_there[SMALL_EXPERTS_PER_LAYER] = {false};
+        memcpy(&gates, header[0] + 36 + 8 * layer, 8);
+        memcpy(&downs, header[1] + 36 + 8 * layer, 8);
+        char *text = fgets(line, sizeof line, list) ? line : "", *end;
+        for (uint64_t expert; expert = strtoul(text, &end, 10), end != text && total < SMALL_EXPERT_TOTAL; text = end, total++) {
+            uint8_t *to = (uint8_t *)small_expert_buffer.contents + (size_t)total * ONE;
+            const uint64_t address = small_expert_buffer.gpuAddress + (uint64_t)total * ONE;
+            if (pread(files[0], to, SMALL_GATE_BYTES, (off_t)(gates + expert * SMALL_GATE_BYTES)) != SMALL_GATE_BYTES ||
+                pread(files[0], to + SMALL_GATE_BYTES, SMALL_GATE_BYTES,
+                    (off_t)(gates + (SMALL_EXPERTS_PER_LAYER + expert) * SMALL_GATE_BYTES)) != SMALL_GATE_BYTES ||
+                pread(files[1], to + 2 * SMALL_GATE_BYTES, SMALL_DOWN_BYTES, (off_t)(downs + expert * SMALL_DOWN_BYTES)) != SMALL_DOWN_BYTES)
+                return "the small model cannot be read";
+            is_there[expert] = true;
+            ((uint64_t *)cpu_address(small_gate_addresses[layer]))[expert] = address;
+            ((uint64_t *)cpu_address(small_up_addresses[layer]))[expert] = address + SMALL_GATE_BYTES;
+            ((uint64_t *)cpu_address(small_down_addresses[layer]))[expert] = address + 2 * SMALL_GATE_BYTES;
+        }
+        for (int expert = 0; expert < SMALL_EXPERTS_PER_LAYER; expert++)
+            if (!is_there[expert])   /* the router never names it */
+                ((float *)cpu_address(router_bias[LAYERS + layer]))[expert] = -1e30f;
+    }
+    fclose(list);
+    close(files[0]);
+    close(files[1]);
+    [(id<MTLResidencySet>)resident_buffers addAllocation:small_expert_buffer];
+    [(id<MTLResidencySet>)resident_buffers commit];
+    return NULL;
+}
+
+/* The large model has these matrices in sixteen bits. */
+static void convert_matrix_to_halves(GpuLocation matrix, int numbers)
+{
+    const float *from = (const float *)cpu_address(matrix);
+    __fp16 *to = (__fp16 *)cpu_address(matrix);
+    for (int i = 0; i < numbers; i++)
+        to[i] = (__fp16)from[i];
+}
+
+static void prepare_small_model(void)
+{
+    for (int layer = LAYERS; layer < ALL_LAYERS; layer++) {
+        convert_matrix_to_halves(attention_mixer[layer], 24 * STREAMS_WIDTH);
+        convert_matrix_to_halves(expert_mixer[layer], 24 * STREAMS_WIDTH);
+        convert_matrix_to_halves(router_matrix[layer], SMALL_EXPERTS_PER_LAYER * ROW_WIDTH);
+    }
+    for (int i = 0; i < PREDICTION_LIMIT; i++)
+        small_model_choices[i] = (TokenChoice){small_choice_tokens[i], small_choice_probabilities[i]};
+    for (int kind = 0; kind < 2; kind++)
+        for (int number = 0; number < PREDICTION_LIMIT; number++)
+            for (int bin = 0; bin < 10; bin++) {
+                acceptance_history[kind][number][bin][0] = 100 * initial_acceptance[kind][number][bin];
+                acceptance_history[kind][number][bin][1] = 100;
             }
-            if (row >= 0) { gram_tag[g][q][row] = h; *slot = (uint16_t)(row + 1); }
-        }
-    }
+    usual_followers = (const uint16_t *)(model_files[FOLLOWERS].at + 24);
+    pair_vectors_left = model_files[PAIRS].at + 599949312;
+    pair_vectors_right = model_files[PAIRS].at + 635125760;
 }
-static void ngram_ask(const int *w,int n,int from,int to) { grams(w,n,from,to,-1); }
-static void ngram_row(const int *w,int n,int g,int row) { grams(w,n,g,g+1,row); }
-static void ngram_opened(int g, int row, int k) { K(NGRAM_OPEN); B(0, ngram_raw[g], (uint64_t)row * NGRAM_COLUMNS * NGRAM_ROW); B(1, ngram_in, (uint64_t)g * TILE * 6144 * 4); E(NGRAM_COLUMNS * 8, (uint64_t)k, 1, 192); }
-static const char *draft_open(void) {
-    char path[1200]; const uint64_t one = 2 * D_GATE + D_DOWN; int all = 0, got = 0; uint8_t h[2][60]; int fd[2]; FILE *f;
-    d_state = room(GUESSES * STATE * 4); d_flat = room(GUESSES * STATE * 4); d_quarter = room(16); d_split_a = room(GUESSES * 96); d_split_b = room(GUESSES * 96); d_streams[0] = room(GUESSES * STATE * 4); d_streams[1] = room(GUESSES * STATE * 4);
-    d_bias = room(3 * D_NAMES * 4); for (int i = 0; i < 3; i++) { d_mid[i] = room(3 * GUESSES * INNER * 4); d_gate_bank[i] = room(D_NAMES * 8); d_up_bank[i] = room(D_NAMES * 8); d_down_bank[i] = room(D_NAMES * 8); }
-    d_order = room(4 * 3 * GUESSES); d_odds = room((uint64_t)GUESSES * WORDS * 4);
-    for (uint32_t i = 0; i < 3 * GUESSES; i++) at_(d_order)[i] = i; for (int i = 0; i < 4; i++) ((float *)at_(d_quarter))[i] = .25f;
-    for (int r = 1; r < GUESSES; r++) { float *to = (float *)at_(d_state) + r * STATE; for (int i = 0; i < STATE; i++) to[i] = (float)embedding[(uint64_t)BLANK * WIDE + (uint64_t)(i % WIDE)]; }
-    snprintf(path, sizeof path, "%s/draft/short_32k.txt", pack); if (!(f = fopen(path, "r"))) return bad("%s is missing", path);
-    while (got < SHORT && fscanf(f, "%d", &short_word[got]) == 1) got++; fclose(f); if (got != SHORT) return bad("%s is cut short", path);
-    memset(in_short, 0, sizeof in_short); for (short_n = 0; short_n < SHORT; short_n++) in_short[short_word[short_n]] = 1;
-    next_word = (const uint16_t *)(file[FOLLOWERS].at + 24); pair_left = file[PAIRS].at + 599949312; pair_right = file[PAIRS].at + 635125760; for (int i = 0; i < 100; i++) ((float *)counted)[2 * i + 1] = 100, ((float *)counted)[2 * i] = 100 * ((const float *)first_count)[i];
-    for (int i = 0; i < 2; i++) { snprintf(path, sizeof path, "%s/draft/%s", pack, i ? "down_fir.bin" : "gateup_fir.bin"); fd[i] = open(path, O_RDONLY); if (fd[i] < 0 || pread(fd[i], h[i], 60, 0) != 60 || memcmp(h[i], i ? "DF32" : "DF64", 4)) return bad("%s is missing", path); }
-    snprintf(path, sizeof path, "%s/draft/bank192.txt", pack); if (!(f = fopen(path, "r"))) return bad("%s is missing", path);
-    for (int s = 0; s < 3; s++) { char l[2048], *p = l, *q; if (fgets(l, sizeof l, f)) for (long e; e = strtol(p, &q, 10), q != p && d_bank_n[s] < D_NAMES; p = q) { d_bank[s][d_bank_n[s]++] = (int)e; all++; } } fclose(f);
-    d_experts = [gpu newBufferWithLength:one * (uint64_t)all options:MTLResourceStorageModeShared]; if (!d_experts) return bad("no memory for the draft model");
-    uint8_t *to = d_experts.contents; uint64_t there = d_experts.gpuAddress;
-    for (int s = 0; s < 3; s++) {
-        uint64_t up, down; memcpy(&up, h[0] + 36 + 8 * s, 8); memcpy(&down, h[1] + 36 + 8 * s, 8); float *bias = (float *)at_(d_bias) + s * D_NAMES; for (int e = 0; e < D_NAMES; e++) bias[e] = -1e30f;
-        for (int i = 0; i < d_bank_n[s]; i++, to += one, there += one) {
-            const uint64_t e = (uint64_t)d_bank[s][i]; bias[e] = ((float *)at_(d_router_bias[s]))[e];
-            if (pread(fd[0], to, D_GATE, (off_t)(up + e * D_GATE)) != D_GATE || pread(fd[0], to + D_GATE, D_GATE, (off_t)(up + (D_NAMES + e) * D_GATE)) != D_GATE || pread(fd[1], to + 2 * D_GATE, D_DOWN, (off_t)(down + e * D_DOWN)) != D_DOWN) return bad("the draft model cannot be read");
-            ((uint64_t *)at_(d_gate_bank[s]))[e] = there; ((uint64_t *)at_(d_up_bank[s]))[e] = there + D_GATE; ((uint64_t *)at_(d_down_bank[s]))[e] = there + 2 * D_GATE;
-        }
-    }
-    close(fd[0]); close(fd[1]); [(id<MTLResidencySet>)stay addAllocation:d_experts]; [(id<MTLResidencySet>)stay commit]; d_on = true; return NULL;
+
+/* ---- the experts */
+
+/* The usual demand was counted on sessions of the agent, the cost of an absence on their texts. */
+static const char *read_expert_numbers(const char *name, float *numbers)
+{
+    char path[1200];
+    snprintf(path, sizeof path, "%s/%s", model_folder, name);
+    FILE *file = fopen(path, "rb");
+    const size_t count = file ? fread(numbers, 4, EXPERT_TOTAL, file) : 0;
+    if (file)
+        fclose(file);
+    return count == EXPERT_TOTAL ? NULL : describe_problem("%s is missing or cut short", path);
 }
-static const char *engine_start(const char *model, const char *kernels, int longest, int how_many) {
-    for(int i=0;i<GUESSES;i++)was_drawn_from[i]=(cut){offer_id[i],offer_p[i]};
-    const char *wrong; uint8_t h[80]; one_engine();
-    if ((wrong = files_open(model)) || (wrong = kernels_make(kernels)) || (wrong = lay_memory(longest)) || (tiles_lay(), 0) || (wrong = experts_open(how_many)) || (wrong = draft_open())) return wrong; maps_open("sight_4.bin", 0); maps_open("sight_2.bin", 1); { char p[1100]; struct stat t; snprintf(p, sizeof p, "%s/dense/sight_first.bin", pack); const int fd = open(p, O_RDONLY); void *m = fd < 0 || fstat(fd, &t) || t.st_size != WORDS * 72 ? MAP_FAILED : mmap(NULL, (size_t)t.st_size, PROT_READ, MAP_PRIVATE, fd, 0); if (fd >= 0) close(fd); if (m != MAP_FAILED) sight_first = m; }
-    if (pread(ngram_file, h, 80, 0) != 80 || memcmp(h, "EIQ4", 4)) return bad("engram_iq4nl.bin is not the n-gram memory of this pack");
-    memset(gram_slot, 0, sizeof gram_slot); gram_cursor = 0;
-    for (int g = 0; g < NGRAMS; g++) {
-        memcpy(&ngram_at[g], h + 32 + 32 * g, 8);
-        uint64_t off = ngram_at[g];
-        for (int c = 0; c < NGRAM_COLUMNS; c++) { gram_column[g][c] = off; off += ngram_prime[g][c] * NGRAM_ROW; }
-        const int e = ngram_to_8(ngram_kv[g], (uint8_t *)at_(ngram8[g]), (int8_t *)at_(ngram8[g]) + 157286400); if (e) return bad("the n-gram projection does not fit eight bits (%d)", e); }
-    for (int l = 0; l < LAYERS; l++) {
-        const uint32_t *w = router_from[l]; uint16_t *to = (uint16_t *)at_(router[l]); float *size = (float *)at_(sizes[l]); for (int i = 0; i < 4 * WIDE; i++) size[i] = i < 3 * WIDE;
-        if (taught) {
-            static float changed[NAMES * WIDE]; const uint8_t *t = file[TAUGHT].at + (uint64_t)l * (file[TAUGHT].bytes / LAYERS); const __fp16 *an = (const __fp16 *)t, *step = an + 2 * WIDE; const int8_t *q = (const int8_t *)(step + NAMES);
-            for (int h = 0; h < 2; h++) { float *n = (float *)at_(h ? ffn_norm[l] : attn_norm[l]); for (int i = 0; i < WIDE; i++) n[i] += (float)an[h * WIDE + i] * fabsf(n[i]); }
-            for (int e = 0; e < NAMES; e++) { const float *from = (const float *)w + e * WIDE; float all = 0; vDSP_svesq(from, 1, &all, WIDE); const float by = (float)step[e] * sqrtf(all / WIDE); for (int i = 0; i < WIDE; i++) changed[e * WIDE + i] = from[i] + by * q[e * WIDE + i]; }
-            if (l > 5) memcpy(at_(directions[l]), q + NAMES * WIDE, 215808 * 4); w = (const uint32_t *)changed;
-            const __fp16 *more = (const __fp16 *)(q + NAMES * WIDE + 215808 * 4); if (file[TAUGHT].bytes / LAYERS >= (uint64_t)((const uint8_t *)more - t) + 34304) {
-                float *a = (float *)at_(query_norm[l]), *b = (float *)at_(keyval_norm[l]); for (int i = 0; i < QUERY; i++) a[i] += (float)more[i] * fabsf(a[i]); for (int i = 0; i < KEYVALUE; i++) b[i] += (float)more[QUERY + i] * fabsf(b[i]); for (int i = 0; i < 3 * WIDE; i++) size[i] += (float)more[QUERY + KEYVALUE + i]; }
-            if (file[TAUGHT].bytes / LAYERS >= (uint64_t)((const uint8_t *)more - t) + 34304 + 2 * WIDE) for (int i = 0; i < WIDE; i++) size[3 * WIDE + i] = (float)more[QUERY + KEYVALUE + 3 * WIDE + i];
-        }
-        router_to_8(w, (int8_t *)at_(router8[l])); for (int i = 0; i < NAMES * WIDE; i++) to[i] = (uint16_t)((w[i] + 0x7fff + (w[i] >> 16 & 1)) >> 16); }
-    static const uint32_t near_[32] = {0x3f800000, 0x3f3ff911, 0x3f0ff59a, 0x3ed7e89b, 0x3ea1e89b, 0x3e72d423, 0x3e361887, 0x3e088d77, 0x3dcccccd, 0x3d99940d, 0x3d6655c2, 0x3d2cba15, 0x3d0186e3, 0x3cc2434f, 0x3c91ad39, 0x3c5a7bf2, 0x3c23d70a, 0x3bf5b9b0, 0x3bb8449c, 0x3b8a2e77, 0x3b4f3e38, 0x3b1b690d, 0x3ae91528, 0x3aaec98e, 0x3a83126f, 0x3a44948c, 0x3a136a16, 0x39dd1725, 0x39a5cb60, 0x3978a815, 0x393a7753, 0x390bd472},
-        far_[32] = {0x3f800000, 0x3f300a3a, 0x3ef21c1f, 0x3ea67d01, 0x3e64f92e, 0x3e1d7475, 0x3dd88cb4, 0x3d94e963, 0x3d4ccccd, 0x3d0cd4fb, 0x3cc1b019, 0x3c8530ce, 0x3c372dbf, 0x3bfbed88, 0x3bad3d5e, 0x3b6e4237, 0x3b147ae1, 0x3ab714e0, 0x3a5ebdb6, 0x3a0530ce, 0x399bb3af, 0x39305978, 0x38be904d, 0x383e9b5f, 0x37a3d70c, 0x36b443d0, 0x3677eba6, 0x362a7be8, 0x35ea77ff, 0x35a13bdc, 0x355dbf30, 0x35187c4d};
-    atexit(let_go); for (int i = 0; i < 4; i++) { const int s = (int[]){SIGHUP, SIGTERM, SIGINT, SIGQUIT}[i]; struct sigaction was; if (!sigaction(s, NULL, &was) && was.sa_handler == SIG_DFL) signal(s, leaves); }
-    thread_time_constraint_policy_data_t punctual = {24000, 12000, 24000, true}; thread_policy_set(pthread_mach_thread_np(pthread_self()), THREAD_TIME_CONSTRAINT_POLICY, (thread_policy_t)&punctual, THREAD_TIME_CONSTRAINT_POLICY_COUNT);
-    for (int i = 0; i < WORDS; i++) { size_t n; char *s = ds4_token_text(NULL, i, &n); size_t j = 0; while (j < n && isspace((uint8_t)s[j])) j++; is_blank[i] = n && j == n; ends_line[i] = n && s[n - 1] == '\n'; const uint8_t *u = (const uint8_t *)s; starts_digit[i] = n && isdigit(u[0]); starts_letter[i] = n && (isalpha(u[0]) || (u[0] >= 0xC3 && u[0] <= 0xD4)); starts_bare[i] = n && !isspace(u[0]); has_letter[i] = false; for (size_t k = 0; k < n; k++) has_letter[i] |= isalpha(u[k]) || u[k] >= 128; ends_open[i] = n && (isalpha(u[n - 1]) || u[n - 1] == '_' || u[n - 1] == '\'' || (n > 1 && u[n - 2] >= 0xC3 && u[n - 2] <= 0xD4) || (n > 2 && !memcmp(u + n - 3, "\xe2\x80\x99", 3))); free(s); }
-    for (int i = 0; i < 256; i++) fading[i] = expf(-(float)i / 30); for (int i = 0; i < LAYERS * NAMES; i++) dear[i] = 1, first_ones[i] = (uint16_t)i;
-    snprintf(fault, sizeof fault, "%s/name_price4.f32", pack); FILE *f = fopen(fault, "rb"); if (f) { if (fread(dear, 4, LAYERS * NAMES, f) != LAYERS * NAMES) return bad("name_price4.f32 is cut short"); fclose(f); }
-    snprintf(fault, sizeof fault, "%s/taught/habit.f32", pack); f = fopen(fault, "rb"); if (!f || fread(habit, 4, LAYERS * NAMES, f) != LAYERS * NAMES) return bad("%s is missing", fault); fclose(f);
-    first_n = LAYERS * NAMES; qsort_b(first_ones, first_n, 2, ^(const void *a, const void *b) { const float x = habit[*(const uint16_t *)a], y = habit[*(const uint16_t *)b]; return x < y ? 1 : x > y ? -1 : 0; });
-    memcpy(speed_near, near_, 128); memcpy(speed_far, far_, 128);
-    work = [gpu newBufferWithBytesNoCopy:work_at length:(work_used + 16383) / 16384 * 16384 options:MTLResourceStorageModeShared deallocator:nil]; if (!work) return bad("no memory for the work of the GPU");
-    begin();
-    ds4_spare = spare;
+
+static void rank_experts(void)
+{
+    for (int expert = 0; expert < EXPERT_TOTAL; expert++)
+        experts_by_rank[expert] = (uint16_t)expert;
+    qsort_b(experts_by_rank, EXPERT_TOTAL, 2, ^(const void *a, const void *b) {
+        const float first = usual_demand[*(const uint16_t *)a], second = usual_demand[*(const uint16_t *)b];
+        return first < second ? 1 : first > second ? -1 : 0;
+    });
+    for (int rank = 0; rank < EXPERT_TOTAL; rank++)
+        rank_of_expert[experts_by_rank[rank]] = (uint16_t)rank;
+    for (int age = 0; age < 256; age++)
+        demand_decay[age] = expf(-(float)age / 30);
+}
+
+/* A shelf in shared memory is worth something only with the files it was filled from. */
+static void open_shared_shelves(void)
+{
+    uint64_t fingerprint = sizeof *shared_shelves;
+    shared_shelves = open_shared_memory(SHELF_TOTAL, sizeof *shared_shelves);
+    if (!shared_shelves)
+        return;
+    for (int layer = 0; layer < LAYERS; layer++) {
+        struct stat facts;
+        if (!fstat(expert_files[layer], &facts))
+            fingerprint = fingerprint * 1099511628211ull + (uint64_t)facts.st_size * 31 + (uint64_t)facts.st_mtime;
+    }
+    if (shared_shelves->files_fingerprint != fingerprint)
+        memset(shared_shelves->expert_in_slot, -1, sizeof shared_shelves->expert_in_slot);
+    shared_shelves->files_fingerprint = fingerprint;
+    appoint_caretaker();
+}
+
+/* As many shelves as this Mac can spare now; the others come while the engine works. */
+static const char *open_expert_shelves(int wanted_slots)
+{
+    const double other_needs = (double)(work_size + conversation_buffers[0].length) / GIBIBYTE + 7;
+    int affordable = 0;
+    if (!keep_shelves_after_exit)
+        delete_shared_memory();
+    for (int quarter_second = 0; quarter_second < 48; quarter_second++) {   /* an engine that has just ended */
+        const double already_ours = keep_shelves_after_exit ? compute_shared_memory_size() : 0;
+        affordable = compute_affordable_slots(other_needs - already_ours);
+        if (affordable >= FEWEST_SLOTS)
+            break;
+        usleep(250000);
+    }
+    if (affordable < FEWEST_SLOTS) {
+        fprintf(stderr, "Not enough free memory: %d experts fit, %d are the least. Close other programs first.\n",
+            affordable, FEWEST_SLOTS);
+        _exit(77);
+    }
+    slot_limit = (wanted_slots < EXPERT_TOTAL ? wanted_slots : EXPERT_TOTAL) / EXPERTS_PER_SHELF * EXPERTS_PER_SHELF;
+
+    MTLResidencySetDescriptor *description = [MTLResidencySetDescriptor new];
+    description.initialCapacity = SHELF_TOTAL;
+    resident_buffers = [gpu_device newResidencySetWithDescriptor:description error:nil];
+    memset(slot_of_expert, -1, sizeof slot_of_expert);
+    memset(expert_in_slot, -1, sizeof expert_in_slot);
+    for (int i = 0; i < DELIVERY_TOTAL; i++)
+        delivery_order[i] = i;
+    if (keep_shelves_after_exit)
+        open_shared_shelves();
+    while (slot_count + EXPERTS_PER_SHELF <= affordable && slot_count < slot_limit && slot_count < SLOTS_AT_START)
+        if (!add_shelf())
+            return "no memory for the experts";
+    [(id<MTLResidencySet>)resident_buffers requestResidency];
+    [gpu_task_queue addResidencySet:resident_buffers];
+    ticket_number = 1;
+    current_layer = LAYERS;
     return NULL;
 }
 
-static int cut_n;
-static void rows_in(int k) {
-    for (int r = 0; r < k; r++) {
-        now_talk = row_talk[r]; const int w = history[row_at[r]]; const __fp16 *e = embedding + (uint64_t)w * WIDE; float *to = (float *)at_(streams[0]) + (uint64_t)r * STATE;
-        for (int i = 0; i < WIDE; i++) to[i] = (float)e[i]; for (int s = 1; s < STREAMS; s++) memcpy(to + s * WIDE, to, WIDE * 4);
-        at_(words_of_rows)[r] = (uint32_t)w;
-    }
-}
-static int gram_next = -1, gram_asked = -1;
-static talk *gram_of;
-static void ngrams_in(int k) {
-    gram_base = gram_cursor + k > GRAM_ROWS ? 0 : gram_cursor;
-    gram_cursor = gram_base + ((k + 1) & ~1);
-    EACH for (int r = 0; r < ITS_K - filling; r++) if (ITS_AT + r != gram_asked || now_talk != gram_of) ngram_ask(history, ITS_AT + r, 0, NGRAMS), hear(); gram_asked = -1;
-    for (int g = 0; g < NGRAMS; g++) EACH { for (int r = 0; r < ITS_K; r++) ngram_row(history, ITS_AT + (filling ? 0 : r), g, gram_base + whose[j_].row + r); hear(); }
-}
-static void odds_out(place from, place split, int k) {
-    static const struct { int k; uint32_t groups, r1, tg; } by[7] = {[2] = {K2_WORDS, 16160, 8, 1024}, [3] = {K3_WORDS, 16160, 8, 1024}, [4] = {K4_WORDS, 32320, 4, 512}, [5] = {K5_WORDS, 32320, 4, 512}, [6] = {K6_WORDS, 32320, 4, 512}};
-    const uint32_t q[22] = {WIDE, 0, STREAMS, 0, (uint32_t)k, 0, 4, 0, 20480, 0, 81920, 0, 4, 0, 96, 0, 4, 0, 20480};
-    K(MIX_DOWN); C(0, q, 88); B(1, from, 0); B(2, split, 0); B(3, next_x, 0); G(5 * (uint64_t)k, 1, 1, 256, 1, 1);
-    norm(next_x, WIDE, last_norm, normed, half, false, k, 1024); halves(normed, half, 1280, (uint32_t)k);
-    matrix(by[k].k, WIDE, WORDS, output, half, out_odds, k, by[k].r1, by[k].tg, by[k].groups, 32, 2);
-}
-static void finish_run(void) {
-    id<MTLCommandBuffer> last = run; post(); if (gram_next >= 0) ngram_ask(history, gram_asked = gram_next, 0, NGRAMS), gram_of = now_talk, gram_next = -1; while (last.status < MTLCommandBufferStatusCompleted) if (!hear()) rest();
-    learn(clock_ms());
-    if (last.status == MTLCommandBufferStatusError) die("the GPU: %s", last.error.localizedDescription.UTF8String);
-    for (gpu_ms = 0; ran_n; ) { ran_n--; gpu_ms += 1e3 * (ran[ran_n].GPUEndTime - ran[ran_n].GPUStartTime); ran[ran_n] = nil; }
-}
-static int power = 100;
-static void breathe(double since) { if (power < 100) usleep((useconds_t)(1e3 * (clock_ms() - since) * (100 - power) / power)); }
-static void rows_pass(void) {
-    talk *const was = now_talk; const int k = whose[whose_n - 1].row + whose[whose_n - 1].k; const double begun = clock_ms(); memory_look(-1);
-    if (__atomic_load_n(at_(flag), __ATOMIC_ACQUIRE) != flag_said) die("lost");
-    rows_in(k); now_talk = was; run_of = open_rows = k; heard_at = clock_ms(); slept = false; open_layer = 0; open_missing = 0; pass(k, box_ticket); odds_out(streams[0], split_ffn, k); if (d_on) EACH draft_learns(ITS_AT, ITS_K < 2 ? 2 : ITS_K, whose[j_].row); now_talk = was; finish_run(); breathe(begun);
-}
-static void one_pass(int at, int k) { filling = k == 1; whose_n = 0; rows_of(at, k < 2 ? 2 : k); rows_pass(); filling = 0; }
-
-enum { BAD = 1, ASKED = 2, GONE = 4, GOES_ROUND = 8 };
-static bool ends_line[WORDS]; static uint64_t circles_held, circles_left; static bool circles_on = true;
-static uint32_t of_sixteen(int at) { uint32_t h = 2166136261u; for (int i = at - 15; i <= at; i++) h = (h ^ (uint32_t)history[i]) * 16777619u; return h >> 14; }
-static double all_others(const float *z, int w) { static float e[WORDS]; const float t = -z[w]; float s = 0; int n = WORDS; vDSP_vsadd(z, 1, &t, e, 1, WORDS); vvexpf(e, e, &n); e[w] = 0; vDSP_sve(e, 1, &s, WORDS); return s; }
-static void circles_back(int from) {
-    for (int t = 0; t < 2; t++) while (gone_n[t] && gone_by[t][gone_n[t] - 1] >= from) { gone_n[t]--; if (!t) copy_kind[at_(gone_list[0])[gone_n[0]]] &= ~GONE; }
-}
-static void sent_away(int t, int place_, int by) { at_(gone_list[t])[gone_n[t]] = (uint32_t)place_; gone_by[t][gone_n[t]++] = by; }
-
-static double short_leave(int at, int start, double leave, bool save) {
-    int m = 0; while (m < 4 && !(small[m].start == start && small[m].last == history[at - 1])) m++;
-    if (m < 4) leave = fmax(leave, small[m].leave);
-    if (save) { if (m == 4) m = small_n++ & 3; small[m] = (typeof(small[0])){start, history[at - 1], leave}; }
-    return leave;
-}
-static void mark_lap(int last, int lag) {
-    for (int i = last; i > last - lag && i > 0 && !(copy_kind[i] & GOES_ROUND); i--) copy_kind[i] |= GOES_ROUND;
-}
-static void record_cost(int at, float cost) {
-    const int w = history[at], i_ = at & 63;
-
-    int *dst=now_talk->recent_pos[at&63], used=1;
-    dst[0]=at+1;
-    if(at) {
-        const int *prev=now_talk->recent_pos[(at-1)&63];
-        for(int j=0;j<5 && used<5 && prev[j];j++) if(history[prev[j]-1]!=w) dst[used++]=prev[j];
-    }
-    if(used<5) dst[used]=0;
-    word_was[i_] = word_last[w]; plain_word[i_] = saved_leave[at]>=0 && !(evidence[at] & 0x7fffffffu);
-    if (saved_leave[at]<0) own_since=at+1;
-    if (evidence[at] & 0x7fffffffu) short_leave(at, (int)(evidence[at] & 0x7fffffffu) - 1, saved_leave[at], true);
-    word_last[w] = at + 1; nats[at] = cost; nats_before[at + 1] = nats_before[at] + cost; copy_kind[at] = 0; source[at] = -1; chain[at] = at + 1; new_until[at + 1] = new_until[at] + 1; if (at < 15) return;
-    const uint32_t h = of_sixteen(at); const int q = last16[h] - 1, goes_on = at > 15 && source[at - 1] >= 0 && history[source[at - 1] + 1] == w ? source[at - 1] + 1 : -1; last_was[i_] = last16[h]; last16[h] = at + 1;
-    const int b = q >= 15 && q < at && !memcmp(history + q - 15, history + at - 15, 64) ? q : goes_on; if (b < 0) return; plain_word[i_] = false;
-    const bool on = b > 15 && history[b - 16] == history[at - 16]; const int lag = at - b, first = lag > 16 ? lag : 16; int from = at - 15; if (on && b == goes_on && chain[at - 1] < at) from = chain[at - 1]; else while (from > lag && history[from - 1] == history[from - 1 - lag]) from--;
-    chain[at] = from; source[at] = b; const int run = at + 1 - from;
-    for (int j = at - 15; j <= at; j++) { if (source[j] < 0 && j >= lag) source[j] = j - lag; new_until[j + 1] = new_until[j] + (source[j] < 0); }
-    if (own_since > at) return;
-    if ((copy_kind[b] | (on ? copy_kind[at - 1] : 0)) & ASKED) { copy_kind[at] = ASKED; return; }
-    if (run == 2 * first && nats_before[at + 1] - nats_before[from + lag] < .02) { circles_back(from); for (int j = from; j < at; j++) copy_kind[j] = 0; copy_kind[at] = ASKED; return; }
-    if (run != 2 * first && nats_before[at + 1] - nats_before[at - 15] <= .05 && !((copy_kind[b] | (on ? copy_kind[at - 1] : 0)) & BAD)) return;
-    copy_kind[at] = BAD; if (!circles_on || 4 * (new_until[at + 1] - new_until[b + 1]) > lag) return;
-    for (int q = b; q >= own_since && !(copy_kind[q] & GONE); q = source[q]) { copy_kind[q] |= GONE; sent_away(0, q, at); if (copy_kind[q ^ 1] & GONE) sent_away(1, q >> 1, at); }
-}
-static void word_noted(int at, const float *z) {
-    const int w = history[at]; float cost = 0; if (z && word_last[w] && (word_last[w] > own_since || at + 1 - word_last[w] < 2048)) { const double o = all_others(z, w); cost = o < 1e13 ? (float)log1p(o) : 30; }
-    evidence[at] = 0; saved_leave[at]=z ? 0 : -1;
-    if (pending_at == at && z) { evidence[at] = pending_start + 1; saved_leave[at] = pending_leave; }
-    pending_at = -1; record_cost(at, cost);
-}
-static void reset_listings(int n);
-static void prefix_only(int n) {
-    if(!n||n<own_from)reset_listings(n);
-    draft_cut(n); own_since=0;
-    pending_at = -1; memset(small, 0, sizeof small); small_n = 0;
-    memset(last16, 0, sizeof last16); memset(word_last, 0, sizeof word_last);
-    gone_n[0] = gone_n[1] = 0; lag_held = list_hold = 0; window_now = WINDOW;
-    if (own_from > n) own_from = n;
-    for (int i = 0; i < n; i++) {
-        record_cost(i, nats[i]);
-        if (evidence[i] >> 31) mark_lap(i, i - source[i]);
-    }
-}
-static void words_back(int from, int n) {
-    bool plain = from - n <= 48 && n > 16 && n >= own_from; for (int i = n; i < from && plain; i++) plain = plain_word[i & 63]; if (!plain) { prefix_only(n); return; }
-    for (int i = from - 1; i >= n; i--) word_last[history[i]] = word_was[i & 63], last16[of_sixteen(i)] = last_was[i & 63];
-    draft_cut(n); pending_at = -1; lag_held = 0; list_hold = 0; window_now = WINDOW;
-}
-static void lines_alike(int last) {
-    static int line[512]; int n = last + 1, b = n, k = 0; list_hold = 0; if (n < 192 || nats_before[n] - nats_before[n - 128] >= .1) return;
-    while (b > 1 && n - b <= 64 && !ends_line[history[b - 1]]) b--; if (n - b > 64) return;
-    for (int e = b; k < 512;) {
-        int a = e - 1; while (a > 1 && e - a <= 64 && !ends_line[history[a - 1]]) a--; if (a < 2 || e - a > 64) break; line[k++] = a; e = a; if (k < 2) continue;
-        const int z = line[k - 2], end = k > 2 ? line[k - 3] : b; int same = 0; for (int i = a; i < z; i++) for (int j = z; j < end; j++) if (history[i] == history[j]) { same++; break; }
-        if (history[a] != history[z] || 2 * same < (z - a > end - z ? z - a : end - z)) { k--; break; }
-    }
-    if (k < 6 || (n > b && history[b] != history[line[0]]) || (source[last] >= 0 && source[last] < line[k - 1])) return;
-    double mean = 0; int c = 0; for (int i = k > 9 ? k - 9 : 0; i + 1 < k; i++, c++) mean += fmin(.9, 1 - exp(-nats[line[i]])); mean /= c; if (mean < .02) return;
-    list_hold = fmin(.9, 1 - pow(1 - mean, k >= 48 ? 8 : k / 6)); list_go = history[line[0]];
-}
-static void look_for_circles(int last) {
-    lag_held = 0; window_now = WINDOW; list_hold = 0; if (!circles_on) return; lines_alike(last); const int b = source[last], lag = last - b, run = lag > 16 ? lag : 16; if (b < 0 || copy_kind[last] & ASKED) return;
-    if (copy_kind[b] & GOES_ROUND || (copy_kind[last] & BAD && last - chain[last] >= 2 * run && last + 1 > 2 * lag)) { lag_held = lag; evidence[last] |= 1u << 31; mark_lap(last, lag); }
-    if (lag >= WINDOW || last + 1 < run + lag || !(copy_kind[last] & BAD)) return;
-    if (memcmp(history + last + 1 - run, history + last + 1 - run - lag, 4 * (size_t)run)) { int bad = 0; for (int i = last > 63 ? last - 63 : 0; i <= last; i++) bad += copy_kind[i] & BAD; if (bad < 56) return; }
-    window_now = lag;
-}
-static bool one_of(const int *kind, int k, int w) { for (int j = 0; j < k; j++) if (kind[j] == w) return true; return false; }
-static void held_open(cut *c, const float *z, const int *kind, int k, double hold) {
-    double in = 0, out = 0; for (int i = 0; i < c->n; i++) if (one_of(kind, k, c->id[i])) in += c->p[i]; else out += c->p[i]; if (out >= hold * (in + out)) return;
-    if (out > 0) { for (int i = 0; i < c->n; i++) c->p[i] *= (float)(one_of(kind, k, c->id[i]) ? (1 - hold) / in : hold / out); circles_held++; return; }
-    double stay = 0, sum = 0; int n = 0; float best = -INFINITY; for (int i = 0; i < c->n; i++) if (one_of(kind, k, c->id[i])) c->id[n] = c->id[i], stay += c->p[n++] = c->p[i];
-    for (int i = 0; i < n; i++) c->p[i] *= (float)((1 - hold) / stay); for (int i = 0; i < WORDS; i++) if (z[i] > best && !one_of(kind, k, i)) best = z[i]; const int from = n;
-    for (int i = 0; i < WORDS && n < WORDS; i++) if (z[i] >= best - 1.609f && !one_of(kind, k, i)) c->id[n] = i, sum += c->p[n++] = expf(z[i] - best); for (int i = from; i < n; i++) c->p[i] *= (float)(hold / sum); c->n = n; circles_held++;
-}
-static void circle_held(int at, const float *z, cut *c) {
-    if (!(temperature > 0) || !circles_on) return; const int go = c->id[0]; double hold = 0; int kind[4], k = 0, i = at - 1;
-    if(at>own_from) {
-        const int *last=now_talk->recent_pos[(at-1)&63];
-        while(k<4 && last[k]>own_from) { kind[k]=history[last[k]-1]; k++; }
-        i=(k==4 && last[4]>own_from ? last[4] : own_from)-1;
-    }
-    if (at - i > 24 && one_of(kind, k, go)) {
-        double all = 1 + all_others(z, go), stay = 0; for (int j = 0; j < k; j++) stay += exp(z[kind[j]] - z[go]); double leave = fmax(0, all - stay) / all; pending_at = at; pending_start = i + 1; pending_leave = leave;
-        leave = short_leave(at, pending_start, leave, false); if (leave > 0) held_open(c, z, kind, k, leave); return;
-    }
-    if (lag_held && at > lag_held && history[at - lag_held] == go) { int n = 0; float u = 0; for (int q = at - lag_held; source[q] >= 0 && n < 255; q = source[q], n++) u = fmaxf(u, 1 - expf(-nats[q])); hold = 1 - pow(1 - fmin(.9, u), n < 8 ? n : 8); }
-    if (list_hold > hold && go == list_go && ends_line[history[at - 1]]) hold = list_hold; if (!(hold > 0)) return; const double o = all_others(z, go); held_open(c, z, &go, 1, fmin(.9, fmax(hold, o / (1 + o))));
-}
-static const float *shyly(const float *z, int at, int r) {
-    if (shy == 0) return z; memcpy(draw_scores, z, sizeof draw_scores); for (int i = 0; i < shown_n; i++) draw_scores[shown_all[i]] -= shy;
-    for (int i = 0; i <= r; i++) { const int w = history[at + i]; bool twice = shown[w]; for (int j = 0; j < i && !twice; j++) twice = history[at + j] == w; if (!twice) draw_scores[w] -= shy; } return draw_scores;
+/* ---- everything together */
+static void prepare_program(void)
+{
+    thread_time_constraint_policy_data_t punctual = {24000, 12000, 24000, true};
+    ds4_at_the_end(unblock_gpu);
+    /* macOS wakes it to the tenth of a millisecond */
+    thread_policy_set(pthread_mach_thread_np(pthread_self()), THREAD_TIME_CONSTRAINT_POLICY, (thread_policy_t)&punctual,
+        THREAD_TIME_CONSTRAINT_POLICY_COUNT);
+    ds4_spare = maintain_shelves_while_idle;
 }
 
-static float row_price = .65f, stands_from; static bool stands_coin, loose_now; static uint64_t rounds, guessed, stood; static double ms_draft, ms_draw, ms_check;
-static void word_into(int w, float *to) { const __fp16 *e = embedding + (uint64_t)w * WIDE; for (int i = 0; i < WIDE; i++) to[i] = (float)e[i]; for (int s = 1; s < STREAMS; s++) memcpy(to + s * WIDE, to, WIDE * 4); }
-static void row_into(int at, float *to) { const int i = pictures ? picture_of(at) : -1; if (i < 0 || !picture[i].rows) { word_into(history[at], to); return; } const float *e = picture[i].rows + (uint64_t)(at - picture[i].at) * WIDE; for (int s = 0; s < STREAMS; s++) memcpy(to + s * WIDE, e, WIDE * 4); }
-static int known[LONGEST];
-static int known_n;
-static int what_is_written(int at) {
-    for (; at >= 0; at--) { const int w = history[at]; if (w == THINK) return 1; if (w == THOUGHT || w == ASSISTANT || w == USER) return 2; if (w == DSML) return 0; } return 2;
+static const char *initialize_engine(const char *model, const char *kernels, int wanted_slots)
+{
+    const char *problem;
+    size_t size;
+    forbid_second_engine();
+    if ((problem = open_model_files(model)) || (problem = compile_kernels(kernels)) || (problem = read_usual_vocabulary()) ||
+        (problem = read_expert_numbers("taught/habit.f32", usual_demand)) || (problem = read_expert_numbers("name_price4.f32", absence_cost)))
+        return problem;
+    rank_experts();
+    describe_tokens();
+    memcpy(early_layer_speeds, early_speed_bits, sizeof early_layer_speeds);
+    memcpy(later_layer_speeds, later_speed_bits, sizeof later_layer_speeds);
+    allocate_work_memory();
+    if (!allocate_conversation(0))
+        return "no memory for a conversation";
+    if ((problem = open_expert_shelves(wanted_slots)) || (problem = prepare_phrases()) || (problem = prepare_routers()) ||
+        (problem = read_small_experts()))
+        return problem;
+    prepare_small_model();
+    open_prediction_maps("dense/sight_4.bin", 0);
+    open_prediction_maps("dense/sight_2.bin", 1);
+    first_layers_table = map_whole_file("dense/sight_first.bin", &size);
+    if (first_layers_table && size != VOCABULARY_SIZE * 72)
+        first_layers_table = NULL;
+    work_buffer = [gpu_device newBufferWithBytesNoCopy:work_address
+                                                length:(work_size + 16383) / 16384 * 16384
+                                               options:MTLResourceStorageModeShared
+                                           deallocator:nil];
+    if (!work_buffer)
+        return "no memory for the work of the GPU";
+    begin_gpu_task();
+    prepare_program();
+    return NULL;
 }
 
-static int thought_block = 5, call_block = GUESSES;
-static uint64_t given_back, asked_again;
-static float copy_broke[3] = {1, 1, 1}, copy_stood[3] = {15, 63, 420}, wide_ms = 600;
-static bool copies_on = true; static float wide_worth = .5f; static uint64_t copy_rounds, copy_words, wide_rounds, wide_words; static double wide_took;
-static void wide_rows(int at, int n); static place c_streams, c_splits;
+/* ======== REPETITION ========
 
-static char bare_line[8192], bare_text[1 << 18];
-static uint32_t of_eight(const int *end) { uint32_t h = 0; for (int i = -EIGHT; i < 0; i++) h = h * 65599u + (uint32_t)end[i] + 1u; h ^= h >> 16; h *= 0x9E3779B1u; return (h ^ h >> 16) & (HEADS_B - 1); }
-static void bare_closed(int size) {
-    static ds4_tokens z; z.len = 0; bare_text[size] = 0; ds4_tokenize_text(NULL, bare_text, &z); if (z.len + 2 > BARE) return; if (bare_n + z.len + 2 > BARE) bare_n = 0, memset(bare_last, 0, sizeof bare_last);
-    if (!bare_n) bare[bare_n++] = -1; for (int i = 0; i < z.len; i++) { if (i >= EIGHT) { const uint32_t h = of_eight(bare + bare_n); bare_before[bare_n] = bare_last[h]; bare_last[h] = bare_n; } bare[bare_n++] = z.v[i]; } bare[bare_n++] = -1;
+   A model that goes in circles reads its own tokens as fresh evidence: every copy in the context makes the next one more
+   probable, and the probability to stop fades from .6 to .03 a lap. Two rules work on that, and neither forbids anything.
+
+   (1) Equal laps count as one witness. Where the text goes round, that is, where at least three quarters of what stands
+       between a token and the place it repeats are repetitions too, the older places leave the long memory, and a row
+       inside such a lap sees this lap alone. Only what the model has written itself in this answer can leave, never what
+       it has read.
+   (2) A repetition never makes leaving it less probable than it was when it began. Every repeated token knows the place
+       it repeats. A text that has gone round k times is left with the probability 1 - (1 - u)^k, where u is the largest
+       doubt the model has had at that place. What somebody has asked for costs it no doubt from the second time on, and
+       is left alone. */
+
+static uint32_t hash_last_16_tokens(int position)
+{
+    uint32_t hash = 2166136261u;
+    for (int i = position - 15; i <= position; i++)
+        hash = (hash ^ (uint32_t)text_tokens[i]) * 16777619u;
+    return hash >> 14;
 }
-static void listings_noted(int from, int to) {
-    int long_ = 0, size = 0, lines = 0; long number = 0;
-    for (int i = from; i <= to; i++) {
-        size_t n = 1; char *z = i < to ? ds4_token_text(NULL, history[i], &n) : NULL;
-        for (size_t j = 0; j < n; j++) {
-            const char c = z ? z[j] : '\n'; if (c != '\n') { if (long_ < (int)sizeof bare_line) bare_line[long_++] = c; continue; }
-            int a = 0, b; while (a < long_ && bare_line[a] == ' ') a++; long is = 0; for (b = a; b < long_ && b < a + 7 && isdigit((uint8_t)bare_line[b]); b++) is = 10 * is + bare_line[b] - '0';
-            bool numbered = b > a; if (numbered && b < long_) { if (strchr(" \t|", bare_line[b])) b++; else if (b + 3 <= long_ && !memcmp(bare_line + b, "\xe2\x86\x92", 3)) b += 3; else numbered = false; }
-            if (lines && (!numbered || is != number + 1 || size + long_ + 2 > (int)sizeof bare_text)) { if (lines > 1) bare_closed(size); lines = size = 0; }
-            if (numbered) { memcpy(bare_text + size, bare_line + b, (size_t)(long_ - b)); size += long_ - b; bare_text[size++] = '\n'; lines++; number = is; } long_ = 0;
+
+/* How much all other tokens weigh when this one weighs 1. */
+static double compute_weight_of_other_tokens(const float *scores, int token)
+{
+    const float offset = -scores[token];
+    const int count = VOCABULARY_SIZE;
+    float sum = 0;
+    vDSP_vsadd(scores, 1, &offset, relative_weights, 1, VOCABULARY_SIZE);
+    vvexpf(relative_weights, relative_weights, &count);
+    relative_weights[token] = 0;
+    vDSP_sve(relative_weights, 1, &sum, VOCABULARY_SIZE);
+    return sum;
+}
+
+/* ---- places that have left the long memory: of layer 20 (0), and of the layers that make one place of two rows (1) */
+static void hide_memory(int list, int place, int because_of)
+{
+    cpu_address(hidden_positions[list])[hidden_position_count[list]] = (uint32_t)place;
+    hidden_because_of[list][hidden_position_count[list]++] = because_of;
+}
+
+/* The tokens from here on are taken back. */
+static void reveal_hidden_memories(int position)
+{
+    for (int list = 0; list < 2; list++)
+        while (hidden_position_count[list] && hidden_because_of[list][hidden_position_count[list] - 1] >= position) {
+            hidden_position_count[list]--;
+            if (list == 0)
+                token_flags[cpu_address(hidden_positions[0])[hidden_position_count[0]]] &= ~IS_HIDDEN;
         }
-        free(z);
-    }
-}
-static void reset_listings(int n) {
-    if(bare_n){memset(bare_last,0,sizeof bare_last);bare_n=0;if(n)listings_noted(0,n);}
-}
-static const int *bare_found(int at, int *can, int *like) {
-    const int *best = NULL; int look_ = 64; if (at < 2 * EIGHT || !bare_n) return NULL;
-    for (int e = bare_last[of_eight(history + at + 1)]; e >= EIGHT && look_--; e = bare_before[e]) { int k = 0; while (k < 64 && k < e && bare[e - 1 - k] == history[at - k]) k++; if (k < 10 || k <= *like) continue; int n = 0; while (n < DS4_VERIFY_CAP - 1 && e + n < bare_n && bare[e + n] >= 0) n++; if (n) best = bare + e, *can = n, *like = k; }
-    return best;
-}
-static float wide_part(int rows) { return .3f + .7f * (float)rows / 64; }
-static double copy_ends(int kind) { return copy_broke[kind] / (copy_broke[kind] + copy_stood[kind]) + 1e-4; }
-static int copy_many(int most, int kind) {
-    const double h = copy_ends(kind); double top = 0; int best = most; static const int say_[4] = {5, 15, 31, DS4_VERIFY_CAP - 1};
-    for (int i = 0; i < 4; i++) { int k = say_[i] < most ? say_[i] : most; if (k > 5 && k < 15) break; if ((k + 1) % ROWS == 1) k--; const double ms = k <= 5 ? 22 + 12.5 * (k + 1) : wide_ms * wide_part(k + 1), got = 1 + (1 - h) * (1 - pow(1 - h, k)) / h; if (got / ms > top) top = got / ms, best = k; if (say_[i] >= most) break; }
-    return best;
-}
-static void copy_learns(int kind, int sent, int stood_) { const double d = exp2(-(stood_ + 1) / 300.); copy_broke[kind] = (float)(copy_broke[kind] * d + (stood_ < sent)); copy_stood[kind] = (float)(copy_stood[kind] * d + stood_); copy_rounds++; copy_words += (uint64_t)stood_; }
-static int judged_again(int at, int r, const cut *p, int w);
-static int wide_round(int at, const int *from, int n, int kind) {
-    int32_t only;float unit=1;cut one={&only,&unit,1,1}; const int rows = n + 1; const double t0 = clock_ms(); int r = 0, next = -1; bool again = false; cut *p = &answer_space; for (int i = 0; i < n; i++) history[at + 1 + i] = from[i]; wide_rows(at, rows);
-    for (; next < 0; r++) {
-        const int g = r % ROWS; if (!g) { odds_out((place){c_streams.b, c_streams.at + (uint64_t)r * STATE * 4}, (place){c_splits.b, c_splits.at + (uint64_t)r * 96}, rows - r < ROWS ? rows - r : ROWS); finish_run(); }
-        const float *z = (const float *)at_(out_odds) + (uint64_t)g * WORDS, *y = shyly(z, at, r); y = cut_behind(y, history[at + r], p); circle_held(at + r + 1, y, p);
-        if (r == n) { float x = throw_dice(); next = p->id[p->n - 1]; for (int i = 0; i < p->n; i++) if ((x -= p->p[i]) <= 0) { next = p->id[i]; break; } break; }
-        const int w = history[at + r + 1]; float a = 0; for (int i = 0; i < p->n; i++) if (p->id[i] == w) a = p->p[i]; if (throw_dice() >= a) { one.id[0] = w; again = !wait_for_all && a < .05f; next = from_the_rest(p, &one); break; } word_noted(at + r + 1, z);
-    }
-    history[at + r + 1] = next; last_row = r % ROWS; open_rows = rows; odds_at = at + r - last_row; odds_n = last_row + 1;
-    for (int i = 0; d_on && i <= r; i += ROWS) { int j = i, k = r + 1 - i < ROWS ? r + 1 - i : ROWS; if (k < 2) { if (i) j--; k = 2; } draft_learns(at + j, k, j); } finish_run();
-    if (again) next = history[at + r + 1] = judged_again(at, r, p, next), last_row = 0, odds_at = at + r, odds_n = 1, open_rows = rows;
-    if (lag_held && at + r + 1 > lag_held && next != history[at + r + 1 - lag_held]) circles_left++;
-    copy_learns(kind, n, r); const double took = clock_ms() - t0; wide_ms += .2f * ((float)took / wide_part(rows) - wide_ms); wide_rounds++; wide_words += (uint64_t)r + 1; wide_took += took; rounds++; guessed += (uint64_t)n; stood += (uint64_t)r; ms_check += took; return r + 1;
-}
-static talk *at_work;
-static const float *odds_rows(void) { return now_talk == at_work ? (const float *)at_(out_odds) : now_talk->odds_kept[0]; }
-static int rows_again(int r, int room_left) {
-    const int first = r; int next;
-    for (;; r++) {
-        cut *p = &answer_space; const float *z = odds_rows() + (uint64_t)r * WORDS; if (r > first) word_noted(odds_at + r, z - WORDS), asked_again++;
-        z = cut_behind(shyly(z, odds_at + first, r - first), history[odds_at + r], p); circle_held(odds_at + r + 1, z, p); float x = throw_dice(); next = p->id[p->n - 1]; for (int i = 0; i < p->n; i++) if ((x -= p->p[i]) <= 0) { next = p->id[i]; break; }
-        if (r + 1 == odds_n || r + 1 - first == room_left || next != history[odds_at + r + 1]) break;
-    }
-    history[odds_at + r + 1] = next; last_row = r; odds_n = r + 1; return r + 1 - first;
 }
 
-static uint64_t words_redone; static int32_t first_id[WORDS]; static float first_p[WORDS]; static cut first_look = {first_id, first_p}; static int held_word, again_at;
-static void first_said(const cut *p, int w) { memcpy(first_id, p->id, 4 * (size_t)p->n); memcpy(first_p, p->p, 4 * (size_t)p->n); first_look.n = p->n; held_word = w; }
-static bool says_again(int a, int b) {
-    const char *x = word_at[a], *y = word_at[b]; uint32_t m = word_len[a], n = word_len[b]; if (is_blank[a] || !has_letter[b]) return false; const bool apart = !starts_bare[b];
-    if (m > 2 && !memcmp(x, "Ġ", 2)) x += 2, m -= 2; if (n > 2 && !memcmp(y, "Ġ", 2)) y += 2, n -= 2; return m == n ? !memcmp(x, y, n) : apart ? false : n > m ? !memcmp(y, x, m) : !memcmp(x + m - n, y, n);
-}
-static int judged_again(int at, int r, const cut *p, int w) {
-    first_said(p, w); memset(row_inside, 0, sizeof row_inside); row_inside[0] = 2; row_worth[0] = row_reach[0] = 1; row_worth[1] = 0; one_pass(at + r, 1); row_inside[0] = 0; words_redone++;
-    cut *c = &answer_space; const float *z = cut_behind(shyly((const float *)at_(out_odds), at, r), history[at + r], c); circle_held(at + r + 1, z, c);
-    float a = 0, b = 1; for (int i = 0; i < c->n; i++) if (c->id[i] == w) a = c->p[i]; for (int i = 0; i < first_look.n; i++) if (first_id[i] == w) b = first_p[i]; return a >= b || throw_dice() * b < a ? w : from_the_rest(c, &first_look);
-}
-typedef struct { int at, n, k, row, copy_n, kind, way; uint64_t dice; } set_out;
-static const int *copy_at(int at, int room_left, int *many, int *kind) {
-    const int *from = NULL; int can = 0, long_ = 0; *many = *kind = 0; if (!copies_on || known_n || at <= 16) return NULL;
-    if (source[at] >= 0) from = history + source[at] + 1, can = at - source[at], long_ = at + 1 - chain[at]; int like = long_ < 64 ? long_ - 1 : 64; const int *b = bare_found(at, &can, &like); if (b) from = b, long_ = like; if (!from) return NULL;
-    if (can > room_left - 1) can = room_left - 1; if (can >= DS4_VERIFY_CAP) can = DS4_VERIFY_CAP - 1; if (window_now < WINDOW || lag_held) can = can < 3 ? can : 3; for (int i = 0; i < can; i++) if (from[i] == EOS || from[i] == USER || from[i] == ASSISTANT) can = i;
-    *kind = long_ < 24 ? 0 : long_ < 48 ? 1 : 2; if (can >= 3) *many = copy_many(can, *kind); return from;
-}
-static set_out round_begins(int at, int room_left, int row, int most_rows, const int *from, int copy_n, int kind, bool alone, bool careful) {
-    int n = 0, after = -1; double t0 = clock_ms(), t1; float reach = 1, next_ = .6f; if (room_left > most_rows) room_left = most_rows; cut_n = 0;
-    const int most = window_now < WINDOW || !alone ? 3 : way_of_writing == 1 ? thought_block : call_block; float *const worth = row_worth + row, *const reach_ = row_reach + row, *const sure = row_sure + row; cut *const drawn = was_drawn_from + row; reach_[0] = 1;
-    if (copy_n) for (const float p = 1 - (float)copy_ends(kind); n < copy_n && n + 1 < room_left; n++) {
-        const int w = from[n]; drawn[n].n = 1; drawn[n].id[0] = w; drawn[n].p[0] = drawn[n].most = 1; sure[n] = p; reach *= p; reach_[n + 1] = 1; history[at + n + 1] = w;
-    } else
-    if (at && room_left > 1) {
-        word_into(history[at], (float *)at_(d_state)); run_of = 0; heard_at = clock_ms(); gram_next = at; draft_guesses(at, most); finish_run(); t1 = clock_ms(); ms_draft += t1 - t0; t0 = t1;
-        for (; n < most && n + 1 < room_left; n++) { const bool held = careful && !n; const int w = held ? held_word : guess(n, at + n, &drawn[n]); if (w < 0) break; const float p = held ? .5f : stands(n, drawn[n].most); if (n && reach * p < row_price) { after = w; next_ = p; break; } sure[n] = p; reach *= p; reach_[n + 1] = fmaxf(.1f, reach); history[at + n + 1] = w; }
-        t1 = clock_ms(); ms_draw += t1 - t0; t0 = t1;
+/* ---- laps of at most four different tokens: how probable leaving was at the same token of an earlier lap */
+static double remember_exit_probability(int position, int start, double probability, bool is_certain)
+{
+    const int before = text_tokens[position - 1];
+    int lap = 0;
+    while (lap < 4 && !(short_laps[lap].start == start && short_laps[lap].last == before))
+        lap++;
+    if (lap < 4)
+        probability = fmax(probability, short_laps[lap].leave);
+    if (is_certain) {   /* a token that is only drawn may still be cut off */
+        if (lap == 4)
+            lap = short_lap_count++ % 4;
+        short_laps[lap] = (typeof(short_laps[0])){start, before, probability};
     }
-    const int k = n || !alone ? n + 1 : 2; for (int r = 0; r < k; r++) worth[r] = 3.2f * sqrtf(fmaxf(.01f, 1 - (r < n ? sure[r] : next_))); sure[n] = 0; if (!n && alone) history[at + 1] = 0, worth[1] = 0, reach_[1] = 1;
-    for (int r = 0; r <= n; r++) { const int u = history[at + r], v = r < n ? history[at + r + 1] : after; row_inside[row + r] = inside_to > inside_from && ends_open[u] && (v < 0 ? starts_bare[u] : starts_letter[v]); }
-    if (careful) row_inside[row] = 2; guessed += (uint64_t)n; return (set_out){at, n, k, row, copy_n ? n : 0, kind, way_of_writing, dice};
-}
-static float lacks_[ROWS];
-static int round_ends(const set_out *b, const float *rows, bool alone, bool careful) {
-    const int at = b->at, n = b->n, copy_n = b->copy_n; const cut *const drawn = was_drawn_from + b->row; const double t0 = clock_ms(); way_of_writing = b->way;
-    int r = 0; int32_t next = -1; bool redone = false; static int32_t was[ROWS + 1]; again_at = -1; loose_now = stands_from > 0 && way_of_writing == 1 && (!stands_coin || rounds & 1);
-    odds_n = 0; if (known_n) { memcpy(was, history + at + 1, 4 * (size_t)n); memcpy(history + at + 1, known + at + 1, 4 * (size_t)(n + 1)); while (r < n && was[r] == known[at + 1 + r]) r++, stood++; for (int i = 0; !copy_n && i <= r && i < n; i++) stood_so(i, drawn[i].most, i < r); ms_draw += clock_ms() - t0; return r + 1; }
-    for (; r <= n; r++) {
-        const cut *p = &answer_space; const float *z = rows + (uint64_t)r * WORDS; if (r) word_noted(at + r, z - WORDS); z = cut_behind(shyly(z, at, r), history[at + r], &answer_space); circle_held(at + r + 1, z, &answer_space);
-        const bool held = careful && !r, straight = lag_held || list_hold > 0 || pending_at == at + r + 1 || (source[at + r] >= 0 && at + r + 1 - chain[at + r] >= 8); const float lacks = held || wait_for_all ? 0 : lacks_[b->row + r]; const cut *const q = held ? &first_look : &drawn[r]; bool strange = false; int w = held ? held_word : history[at + r + 1];
-        if (r == n && !held) { float x = throw_dice(); w = p->id[p->n - 1]; for (int i = 0; i < p->n; i++) if ((x -= p->p[i]) <= 0) { w = p->id[i]; break; } next = w; }
-        else {
-            if (bend_by > 1 && way_of_writing == 1 && !copy_n && !held && !straight) p = bent(p, q);
-            float a = 0, b_ = 1; for (int i = 0; i < p->n; i++) if (p->id[i] == w) a = p->p[i]; for (int i = 0; i < q->n; i++) if (q->id[i] == w) b_ = q->p[i]; const bool near_best = loose_now && !copy_n && !held && !straight && a >= stands_from * p->p[0] && a > 0; if (!copy_n && !held) stood_so(r, q->most, near_best ? 1 : fminf(1, a / b_));
-            if (near_best || a >= b_ || throw_dice() * b_ < a) { if (r == n) next = w; }
-            else strange = lacks > 1.2f && !copy_n && b_ >= .8f && a < .05f, next = w = from_the_rest(p, q);
-        }
-        if (strange || (lacks > .2f && says_again(history[at + r], w))) { if (alone) { first_said(p, w); again_at = r; break; } next = judged_again(at, r, p, w); redone = true; }
-        if (next >= 0) break; stood++;
-    }
-    if (again_at >= 0) { if (copy_n) copy_learns(b->kind, copy_n, r); ms_draw += clock_ms() - t0; return r; }
-    if (lag_held && at + r + 1 > lag_held && next != history[at + r + 1 - lag_held]) circles_left++;
-    history[at + r + 1] = next; last_row = r; odds_at = at; odds_n = r + 1; if (redone) { last_row = 0; odds_at = at + r; odds_n = 1; open_rows = r + 2 > b->k ? r + 2 : b->k; if (now_talk != at_work) memcpy(now_talk->odds_kept[0], at_(out_odds), WORDS * 4); } if (copy_n) copy_learns(b->kind, copy_n, r); ms_draw += clock_ms() - t0; return r + 1;
-}
-static int round_of_words(int at, int room_left) {
-  int done = 0, far_ = 0; for (bool careful = false; ; careful = true) {
-    if (!careful) first_ahead(history[at]); way_of_writing = what_is_written(at); look_for_circles(at); int copy_n, kind; const int *from = copy_at(at, room_left, &copy_n, &kind); if (careful) copy_n = copy_n && *from == held_word ? copy_n < 5 ? copy_n : 5 : 0;
-    if (copy_n > 5) { const int got = wide_round(at, from, copy_n, kind); open_rows += done; return done + got; }
-    const double draft_was = ms_draft, stood_was = stood_ms; const set_out b = round_begins(at, room_left, 0, ROWS, from, copy_n, kind, true, careful); const double t0 = clock_ms();
-    one_pass(at, b.n ? b.k : 1);
-    if (back_at) back_first += clock_ms() - back_at, back_at = 0; memset(row_inside, 0, sizeof row_inside); memcpy(lacks_, row_lacks, sizeof lacks_); const double t1 = clock_ms(); ms_check += t1 - t0; rounds++;
-    const int got = round_ends(&b, (const float *)at_(out_odds), true, careful); if (done + b.k > far_) far_ = done + b.k;
-    if (again_at < 0) { open_rows = done + open_rows > far_ ? done + open_rows : far_; return done + got; }
-    done += again_at; at += again_at; room_left -= again_at; words_redone++;
-  }
+    return probability;
 }
 
-enum { ROWS_T = 256, HALF_T = 128, SLICE = 64, STRETCH = 2048, PAIRS_T = 6 * ROWS_T, XT = 6144 * SLICE * 2, PT = 2304 * 8 * SLICE * 4, SPLIT_ = 96 };
+/* ---- every token of the text: what it repeats, and what it has cost */
 
-enum { T_ONE=0, T_TWO=NAMES, T_FOUR=3*NAMES, T_LIVE=T_FOUR+PAIRS_T+NAMES,
-       T_PACKETS=T_LIVE+PAIRS_T, T_CLASS=(T_PACKETS+10*((PAIRS_T+7*NAMES)/8)+63)&~63, T_WORDS=2*T_CLASS };
-static uint32_t pairs_[PAIRS_T], gates_[2][3], used_[2], packets_[2];
-static int t_begin[NAMES+1];
-static place c_chosen, t_turned, t_parts, t_pool[2], t_lists, t_next_ids, t_next_weights, t_next_odds;
-static place set_of[2][7];
-static const int *ng_text; static int ng_at[2], ng_n[2], ng_asked[2][NGRAMS], ng_have[2][NGRAMS], ng_now;
-static uint32_t late_flag;
-static uint32_t tile_flag;
-static place staging;
-static void tiles_lay(void) {
-    staging=room(sizeof mark[MARKS-1].span + sizeof mark[MARKS-1].pool);
-    const uint64_t t = ROWS_T, f = 4; c_streams = room((STRETCH + 8) * (uint64_t)STATE * f); c_splits = room(STRETCH * SPLIT_); c_chosen = room(STRETCH * CHOSEN * f);
-    t_turned = room(4 * XT); t_parts = room(4 * PT); t_out = room(12 << 20); t_pool[0] = room(t * 2048); t_pool[1] = room(t * 2048); t_pack = room(HALF_T * 8192); block_list = room(ROWS_T * 8192); t_none = room(CHOSEN * f); t_lists = room(T_WORDS * 4); t_next_ids = room(t * 24); t_next_weights = room(t * 24); t_next_odds = room(2 * t * NAMES * f);
-    for (uint32_t i = 0; i < CHOSEN; i++) at_(t_none)[i] = i;
-    const place a[7] = {normed, streams[1], picked, picked_weight, t_lists, t_next_ids, t_next_weights}, b[7] = {room(t * WIDE * f), room(t * STATE * f), room(t * 24), room(t * 24), room(T_WORDS * 4), room(t * 24), room(t * 24)}; memcpy(set_of[0], a, sizeof a); memcpy(set_of[1], b, sizeof b);
+/* The last five different tokens in front of the next one, the newest first; position + 1. */
+static void remember_recent_tokens(int position)
+{
+    int *recent = recent_positions[position % 64], count = 1;
+    const int *before = recent_positions[(position + 63) % 64];
+    recent[0] = position + 1;
+    for (int i = 0; position && i < 5 && count < 5 && before[i]; i++)
+        if (text_tokens[before[i] - 1] != text_tokens[position])
+            recent[count++] = before[i];
+    if (count < 5)
+        recent[count] = 0;
 }
-static void use_set(int z) { const place *s = set_of[z]; normed = s[0]; streams[1] = s[1]; picked = s[2]; picked_weight = s[3]; t_lists = s[4]; t_next_ids = s[5]; t_next_weights = s[6]; }
-static void tile_turn(place x, uint32_t in, int n) {
-    const uint32_t a[]={in,(uint32_t)n};
-    K(T_TURNED); B(2,x,0); B(7,t_turned,0); C(8,a,8); G(in/32,(n+63)/64,1,256,1,1);
-}
-static void tile_product(place w, uint32_t in, uint32_t out, uint32_t parts, place y, int n) {
-    const uint32_t a[]={in,out,(uint32_t)n,1,parts ?: 1}, panels=(n+63)/64;
-    const uint32_t tail = (uint32_t)n & 63u, full = panels - (tail && tail <= 48);
-    if (full) {
-        K(parts ? T_SPLIT : T_WHOLE); C(0,a,parts?20:16); B(1,w,0); B(3,parts?t_parts:y,0); B(7,t_turned,0);
-        T(9216); G(out/64,a[4],full,128,1,1);
-    }
-    if (full < panels) {
-        beside = full != 0;
-        K(tail<=16 ? (parts?FEW_S16:FEW_W16) : tail<=32 ? (parts?FEW_S32:FEW_W32) : (parts?FEW_S48:FEW_W48)); C(0,a,20); B(1,w,0);
-        B(3,parts?t_parts:y,(uint64_t)full*a[4]*64*out*4); B(7,t_turned,(uint64_t)full*64*in*2);
-        T(tail<=16?6144:tail<=32?7168:8192); G(out/64,a[4],1,128,1,1);
-    }
-    if (parts) {
-        K(T_SPLIT_SUM); C(0,a,20); B(3,y,0); B(4,t_parts,0); E(out*16,panels,1,256);
-    }
-}
-static void tile_mix(place from, place fn, place scale, place base, place before, uint64_t before_at, uint32_t stride, place split, uint64_t split_at, place weight, int n) {
-    const uint32_t N_ = (uint32_t)n, a[4] = {N_ < 8 ? 8 : N_, (N_ + 31) / 32, bits_of(NOTHING), 64}, p[12] = {STREAMS, 20, N_, 0, 24, 0, 96, 0, 96, 0, bits_of(HARDLY), 0}, q[22] = {WIDE, 0, STREAMS, 0, N_, 0, 4, 0, 20480, 0, 81920, 0, 4, 0, stride, 0, 4, 0, 20480};
-    K(T_MIX); B(0, fn, 0); B(1, from, 0); B(2, t_parts, 0); C(3, a, 16); G(16, a[1], 1, 128, 1, 1);
-    beside = true; K(MIX_DOWN); C(0, q, 88); B(1, from, 0); B(2, before, before_at); B(3, next_x, 0); G(5 * (uint64_t)n, 1, 1, 256, 1, 1);
-    K(T_MIX_SUM); B(0, t_parts, 0); B(1, mixes, 0); C(3, a, 16); G((N_ + 7) / 8, 1, 1, 256, 1, 1); beside = true; norm(next_x, WIDE, weight, normed, half, false, n, 1024);
-    K(SINKHORN); C(0, p, 48); B(1, mixes, 0); B(2, scale, 0); B(3, base, 0); B(4, split, split_at); G(1, 1, 1, N_, 1, 1); beside = true;
-}
-static void tile_spread(int n, place y, place from, place split, uint64_t split_at, place to) {
-    const uint32_t a[40] = {WIDE, 0, STREAMS, 0, (uint32_t)n, 0, 4, 0, 20480, 0, 4, 0, 20480, 0, 4, 0, 20480, 0, 81920, 0, 4, 0, 96, 0, 4, 0, 16, 0, 96, 0, 4, 0, 20480, 0, 81920, 0, 0, 0, 0, 0};
-    K(SPREAD); C(0, a, sizeof a); B(1, y, 0); B(2, from, 0); B(3, split, split_at + 16); B(4, split, split_at + 32); B(5, y, 0); B(6, to, 0); G(5 * (uint64_t)n, 1, 1, 256, 1, 1);
-}
-static void tile_remembers(int l, int o, int at, int n, bool one) {
-    const uint32_t f[16] = {WIDE, KEYVALUE, 32, 1, WIDE * 2, 0, 0, 0, WIDE * 4, 0, 0, 0, KEYVALUE * 4, 0, 0, 0};
-    for (int j = 0; j < (one ? 1 : 2); j++) for (int s = 0; s < n; s += 32) { beside = j + s; K(T_F16_2); C(0, f, 64); B(1, j ? pool_gate[l] : pool_kv[l], 0); B(2, normed, (uint64_t)s * WIDE * 4); B(3, one ? pooled : t_pool[j], (uint64_t)s * 2048); T(12288); G(32, 1, 1, 32, 4, 1); }
-    const int odd = one ? 0 : at & 1, m = one ? n : (at + n) / 2 - at / 2, first = one ? at : at - odd; const uint64_t to = (uint64_t)(one ? at : at / 2); if (m <= 0) goto keep;
-    if (!one) { const uint32_t p[3] = {KEYVALUE, (uint32_t)m, (uint32_t)odd}; const uint64_t before = POOL * (uint64_t)o + (uint64_t)(at - 1 & (RING - 1)) * 2048; K(POOL_TWO); C(0, p, 12); B(1, pooled, 0); B(2, t_pool[0], 0); B(3, t_pool[1], 0); B(4, pool_ring, before); B(5, pool_ring, POOL * OWNERS + before); E(KEYVALUE, (uint64_t)m, 1, 256); }
-    norm(pooled, KEYVALUE, pool_norm[l], pooled, half, false, m, 128);
-    matrix_args(say, KEYVALUE, INDEX, 1024, 2, (uint32_t)m, 1); K(MATRIX_F16_1); C(0, say, 112); B(1, index_k[l], 0); B(2, pooled, 0); B(3, index_key, 0); T(128); G(INDEX, (uint64_t)m, 1, 32, 1, 1);
-    norm(index_key, INDEX, index_norm[l], index_key, half, false, m, 32);
-    for (int j = 0; j < 2; j++) { uint32_t r[38] = {j ? KEYVALUE : INDEX, 1, (uint32_t)m, (uint32_t)first, 0, one ? 1 : 2}; memcpy(r + 6, speed_far, 128); beside = j != 0; K(T_ROPE); C(0, r, 152); B(1, j ? pooled : index_key, 0); G(1, (uint64_t)m, 1, 32, 1, 1); }
-    round_to(index_key, 0, INDEX, (uint32_t)m, 2); beside = true; round_to(pooled, 0, KEYVALUE, (uint32_t)m, 3);
-    for (int j = 0; j < 2; j++) { const uint32_t w = (uint32_t)m * (j ? KEYVALUE : INDEX); beside = j; K(COPY_HALF); C(0, &w, 4); B(1, j ? pooled : index_key, 0); B(2, j ? long_kv[o] : long_index[o], to * (j ? 1024 : 256)); G((w + 1023) / 1024, 1, 1, 256, 1, 1); }
-keep:
-    if(!one)for(int j=0;j<2;j++)append_ring(t_pool[j],0,pool_ring,POOL*(uint64_t)(j*OWNERS+o),at,n,j!=0);
 
+/* The place whose sixteen tokens are the last sixteen of the text; the nearest one, or the one that has been repeated so
+   far. Returns -1 when there is none. */
+static int find_repeated_place(int position)
+{
+    int *entry = &newest_end_of_16[hash_last_16_tokens(position)];
+    const int place = *entry - 1, next = position > 15 && quoted_from[position - 1] >= 0 ? quoted_from[position - 1] + 1 : -1;
+    previous_end_of_16[position % 64] = *entry;
+    *entry = position + 1;
+    if (place >= 15 && place < position && !memcmp(text_tokens + place - 15, text_tokens + position - 15, 64))
+        return place;
+    return next >= 0 && text_tokens[next] == text_tokens[position] ? next : -1;
 }
-static void tile_first(int l, int at, int off, int n, bool only_kv) {
-    const place from = {c_streams.b, c_streams.at + (uint64_t)off * STATE * 4}; const bool one = l == 20, owner = l == 2 || l == 8 || l == 14 || one, asks = owner || (l > 20 && l % 4 == 0); const int o = l < 2 ? -1 : l < 8 ? 0 : l < 14 ? 1 : l < 20 ? 2 : 3;
-    if ((l == 1 || l == 14) && !tile_sees) {
-        const int g = l == 14; const uint32_t a[5] = {WIDE, (uint32_t)n, bits_of(NOTHING), 0, 0}, kc[2] = {6144, SLICE}, c = SLICE; const int m = (n + SLICE - 1) / SLICE; ngram_opened(g, ng_now * STRETCH + off, n);
-        for (int s = 0; s < m; s++) { beside = s; K(T_TURNED); B(2, ngram_in, ((uint64_t)g * TILE + (uint64_t)s * SLICE) * 6144 * 4); B(7, t_turned, (uint64_t)s * XT); C(8, kc, 8); G(192, 1, 1, 256, 1, 1); }
-        for (int s = 0; s < m; s++) { beside = s; K(T_NGRAM); B(0, ngram8[g], 0); B(1, t_turned, (uint64_t)s * XT); B(2, query, (uint64_t)s * SLICE * 25600 * 4); C(3, &c, 4); B(4, ngram8[g], 157286400); T(9216); G(400, 1, 1, 128, 1, 1); }
-        K(NGRAM_ADD); C(0, a, 20); B(1, from, 0); B(2, query, 0); B(3, ngram_q_norm[l], 0); B(4, ngram_k_norm[l], 0); B(5, from, 0); T(16400); G((uint64_t)n, 4, 1, 1024, 1, 1);
+
+/* A repetition that nobody has asked for. If most of what lies between the two places is a repetition as well, the text goes
+   round, and the older places leave the long memory. */
+static void hide_repeated_places(int position, int place)
+{
+    const int distance = position - place, new_tokens = new_token_count[position + 1] - new_token_count[place + 1];
+    if (!repetition_rule_active || 4 * new_tokens > distance)
+        return;
+    for (int i = place; i >= uninterrupted_since && !(token_flags[i] & IS_HIDDEN); i = quoted_from[i]) {
+        token_flags[i] |= IS_HIDDEN;
+        hide_memory(0, i, position);
+        if (token_flags[i ^ 1] & IS_HIDDEN)
+            hide_memory(1, i / 2, position);
     }
-    if (only_kv) {
-        const place before={c_splits.b,c_splits.at+(uint64_t)off*SPLIT_};
-        mix_down(from,before,next_x,n,96);
-        norm(next_x,WIDE,attn_norm[l],normed,half,false,n,1024);
-        tile_remembers(l,o,at,n,one);
+}
+
+static void judge_repetition(int position, int place)
+{
+    const bool goes_on = place > 15 && text_tokens[place - 16] == text_tokens[position - 16];
+    const bool is_same_place = position > 15 && quoted_from[position - 1] >= 0 && quoted_from[position - 1] + 1 == place;
+    const int distance = position - place, lap = distance > 16 ? distance : 16;
+    const uint8_t flags = token_flags[place] | (goes_on ? token_flags[position - 1] : 0);
+    int start = position - 15;
+    is_easily_forgotten[position % 64] = false;
+    if (goes_on && is_same_place && quotation_start[position - 1] < position)
+        start = quotation_start[position - 1];
+    else
+        while (start > distance && text_tokens[start - 1] == text_tokens[start - 1 - distance])
+            start--;
+    quotation_start[position] = start;
+    quoted_from[position] = place;
+    for (int i = position - 15; i <= position; i++) {
+        if (quoted_from[i] < 0 && i >= distance)
+            quoted_from[i] = i - distance;
+        new_token_count[i + 1] = new_token_count[i] + (quoted_from[i] < 0);
+    }
+    if (uninterrupted_since > position)   /* it has read this, which costs nothing and does not mean that it was asked to */
+        return;
+    if (flags & IS_WANTED_REPETITION) {
+        token_flags[position] = IS_WANTED_REPETITION;
         return;
     }
-    tile_mix(from, attn_mix[l], attn_mix_scale[l], attn_mix_base[l], l ? c_splits : split_first, l ? (uint64_t)off * SPLIT_ : 0, l ? 96 : 16, split_attn, 0, attn_norm[l], n);
-    tile_turn(normed,WIDE,n); tile_product(keyval[l], WIDE, KEYVALUE, 16, kv, n); leans(l, L_KEYS, normed, kv, n); norm(kv, KEYVALUE, keyval_norm[l], kv, half, false, n, 128); turn(kv, 0, 2048, HEAD, 1, at, n, false, speeds(l)); round_to(kv, 0, KEYVALUE, (uint32_t)n, 1);
-    if (owner) tile_remembers(l, o, at, n, one);
-    tile_product(query_a[l], WIDE, QUERY, 8, query_low, n); leans(l, L_QUERY_A, normed, query_low, n); norm(query_low, QUERY, query_norm[l], query_low, half, false, n, 320);
-    tile_turn(query_low,QUERY,n); tile_product(query_b[l], QUERY, HEADS * HEAD, 0, query, n); leans(l, L_QUERY_B, query_low, query, n); turn(query, 0, HEADS * HEAD * 4, HEAD, HEADS, at, n, false, speeds(l));
-    const uint32_t stored = o < 0 ? 0 : (uint32_t)(o == 3 ? at + n : (at + n) >> 1), taken = stored < CHOSEN ? stored : CHOSEN;
-    if (asks && stored > CHOSEN) {
-        const uint32_t f[16] = {QUERY, INDEX_HEADS * INDEX, 32, 1, QUERY * 2, 0, 0, 0, QUERY * 4, 0, 0, 0, INDEX_HEADS * INDEX * 4, 0, 0, 0};
-        for (int s = 0; s < n; s += 32) { beside = s; K(T_F16_4); C(0, f, 64); B(1, index_q[l], 0); B(2, query_low, (uint64_t)s * QUERY * 4); B(3, index_query, (uint64_t)s * 16384); T(16384); G(128, 1, 1, 32, 4, 1); }
-        matrix_args(say, WIDE, INDEX_HEADS, WIDE * 2, 2, (uint32_t)n, 1); beside = true; K(MATRIX_F16_1); C(0, say, 112); B(1, index_radius[l], 0); B(2, normed, 0); B(3, index_radius_of, 0); T(128); G(32, (uint64_t)n, 1, 32, 8, 1);
-        turn(index_query, 0, 16384, INDEX, INDEX_HEADS, at, n, false, speeds(l)); round_to(index_query, 0, INDEX, INDEX_HEADS * (uint32_t)n, 2);
-        int many = (int)((32u << 20) / (4 * stored)); if (many > HALF_T) many = HALF_T;
-        for (int s = 0; s < n; s += many) {
-            const int m = n - s < many ? n - s : many; struct { uint32_t rows, heads_n, width, one; float scale; } v[HALF_T]; uint32_t own[HALF_T], w[2] = {(uint32_t)m, stored}, h[2] = {stored, 0}, t[10] = {stored, CHOSEN, (uint32_t)m, 0, stored, 0, CHOSEN, 0, 1, 0};
-            for (int r = 0; r < m; r++) { own[r] = (uint32_t)(o == 3 ? at + s + r + 1 : (at + s + r + 1) >> 1); v[r].rows = own[r]; v[r].heads_n = INDEX_HEADS; v[r].width = INDEX; v[r].one = 1; v[r].scale = .015625f; } h[1] = own[0];
-            K(T_PACK); B(1, index_query, (uint64_t)s * 16384); B(4, t_pack, 0); G(8 * (uint64_t)m, 1, 1, 128, 1, 1); const uint64_t list = (uint64_t)(off + s - list_base) * 8192;
-            if (l > 20 && narrow(o, stored)) { blocks_scored(v, (uint32_t)m, 0, (uint64_t)s * 128, long_index[o], 0, list); blocks_chosen((uint32_t)m, 0, c_chosen, (uint64_t)(off + s) * 2048); continue; }
-            if (h[1] < stored) { beside = true; K(T_HIDE); B(0, index_scores, 0); C(1, own, 4 * (size_t)m); C(2, h, 8); G((stored - h[1] + 31) / 32, (uint64_t)m, 1, 32, 1, 1); }
-            K(T_SCORES); C(0, v, 20 * (size_t)m); B(1, t_pack, 0); B(2, index_radius_of, (uint64_t)s * 128); B(3, long_index[o], 0); B(4, index_scores, 0); C(5, w, 8); T(4096); G((stored + 31) / 32, (uint64_t)m, 1, 32, 1, 1);
-            for (int step = 0; step < 2 && l == 20 && narrow(o, stored); step++) blocks_kept(step, stored, own, (uint32_t)m, 0, 0, list);
-            if (l == 20 && stored >= 65536 && narrow(o,stored)) {
-                block_rows(stored,(uint32_t)m,0,0,list);
-                blocks_chosen((uint32_t)m,0,c_chosen,(uint64_t)(off+s)*2048);
-            } else if(stored>=65536 && group_scores(stored,CHOSEN)) {
-                for(int phase=0;phase<4;phase++)by_eight(phase,stored,(uint32_t)m,0,0,c_chosen,(uint64_t)(off+s)*2048);
+    const int length = position + 1 - start;
+    const double cost = total_cost_before[position + 1] - total_cost_before[length == 2 * lap ? start + distance : position - 15];
+    if (length == 2 * lap && cost < .02) {
+        reveal_hidden_memories(start);
+        for (int i = start; i < position; i++)
+            token_flags[i] = 0;
+        token_flags[position] = IS_WANTED_REPETITION;
+        return;
+    }
+    if (length != 2 * lap && cost <= .05 && !(flags & IS_UNWANTED_REPETITION))
+        return;
+    token_flags[position] = IS_UNWANTED_REPETITION;
+    hide_repeated_places(position, place);
+}
+
+/* exit_probability and token_evidence of this position are set. */
+static void memorize_token(int position, float cost)
+{
+    const int token = text_tokens[position], lap_start = (int)(token_evidence[position] & 0x7fffffffu) - 1;
+    remember_recent_tokens(position);
+    previous_token_position[position % 64] = newest_position_of_token[token];
+    newest_position_of_token[token] = position + 1;
+    is_easily_forgotten[position % 64] = exit_probability[position] >= 0 && lap_start < 0;
+    if (exit_probability[position] < 0)
+        uninterrupted_since = position + 1;
+    if (lap_start >= 0)
+        remember_exit_probability(position, lap_start, exit_probability[position], true);
+    token_cost[position] = cost;
+    total_cost_before[position + 1] = total_cost_before[position] + cost;
+    token_flags[position] = 0;
+    quoted_from[position] = -1;
+    quotation_start[position] = position + 1;
+    new_token_count[position + 1] = new_token_count[position] + 1;
+    const int place = position < 15 ? -1 : find_repeated_place(position);
+    if (place >= 0)
+        judge_repetition(position, place);
+}
+
+/* The token at this position stands: it was drawn from these scores, or it was read (NULL). */
+static void memorize_generated_token(int position, const float *scores)
+{
+    const int token = text_tokens[position], newest = newest_position_of_token[token];
+    const bool is_drawn = scores != NULL, is_exit = is_drawn && pending_exit_position == position;
+    float cost = 0;
+    if (is_drawn && newest && (newest > uninterrupted_since || position + 1 - newest < 2048)) {
+        const double others = compute_weight_of_other_tokens(scores, token);
+        cost = others < 1e13 ? (float)log1p(others) : 30;
+    }
+    token_evidence[position] = is_exit ? (uint32_t)pending_exit_start + 1 : 0;
+    exit_probability[position] = is_exit ? pending_exit_probability : is_drawn ? 0 : -1;
+    pending_exit_position = -1;
+    memorize_token(position, cost);
+}
+
+/* ---- tokens are taken back */
+static void declare_lap_repeated(int last, int length)
+{
+    for (int i = last; i > last - length && i > 0 && !(token_flags[i] & IS_REPEATED_LAP); i--)
+        token_flags[i] |= IS_REPEATED_LAP;
+}
+
+static void see_everything_again(void)
+{
+    lap_length = 0;
+    list_exit_probability = 0;
+    visible_row_count = RECENT_ROWS;
+}
+
+static void rebuild_token_memory(int length)
+{
+    if (!length || length < own_text_start)
+        rebuild_listings(length);
+    remove_small_model_tokens(length);
+    see_everything_again();
+    pending_exit_position = -1;
+    uninterrupted_since = short_lap_count = 0;
+    hidden_position_count[0] = hidden_position_count[1] = 0;
+    memset(short_laps, 0, sizeof short_laps);
+    memset(newest_end_of_16, 0, sizeof newest_end_of_16);
+    memset(newest_position_of_token, 0, sizeof newest_position_of_token);
+    if (own_text_start > length)
+        own_text_start = length;
+    for (int i = 0; i < length; i++) {
+        memorize_token(i, token_cost[i]);
+        if (token_evidence[i] >> 31)
+            declare_lap_repeated(i, i - quoted_from[i]);
+    }
+}
+
+/* Of a text that ended at 'end' only 'length' tokens stay. A few of the last ones go without a look at all others. */
+static void forget_tokens(int end, int length)
+{
+    bool is_easy = end - length <= 48 && length > 16 && length >= own_text_start;
+    for (int i = length; i < end; i++)
+        is_easy = is_easy && is_easily_forgotten[i % 64];
+    if (!is_easy) {
+        rebuild_token_memory(length);
+        return;
+    }
+    for (int i = end - 1; i >= length; i--) {
+        newest_position_of_token[text_tokens[i]] = previous_token_position[i % 64];
+        newest_end_of_16[hash_last_16_tokens(i)] = previous_end_of_16[i % 64];
+    }
+    remove_small_model_tokens(length);
+    see_everything_again();
+    pending_exit_position = -1;
+}
+
+/* ---- before every round: does the text go round? */
+
+/* Where the line ends, or begins, that contains the token before 'end'. Returns -1 when it is longer than 64 tokens. */
+static int find_start_of_line(int end)
+{
+    int start = end;
+    while (start > 1 && end - start <= 64 && !token_ends_line[text_tokens[start - 1]])
+        start--;
+    return end - start > 64 ? -1 : start;
+}
+
+static bool is_similar_line(int a, int b, int end)   /* the lines a..b and b..end */
+{
+    const int length_a = b - a, length_b = end - b;
+    int common = 0;
+    for (int i = a; i < b; i++)
+        for (int j = b; j < end; j++)
+            if (text_tokens[i] == text_tokens[j]) {
+                common++;
+                break;
+            }
+    return text_tokens[a] == text_tokens[b] && 2 * common >= (length_a > length_b ? length_a : length_b);
+}
+
+/* A list whose lines differ in little and cost nothing any more. Its end keeps the probability it had at its first lines. */
+static void detect_endless_list(int last)
+{
+    const int length = last + 1, line = find_start_of_line(length);
+    int lines = 0;
+    if (length < 192 || line < 0 || total_cost_before[length] - total_cost_before[length - 128] >= .1)
+        return;
+    for (int end = line; lines < 512;) {
+        const int start = end > 1 ? find_start_of_line(end - 1) : -1;
+        if (start < 2 || end - start > 64)
+            break;
+        if (lines && !is_similar_line(start, end, lines > 1 ? line_starts[lines - 2] : line))
+            break;
+        line_starts[lines++] = end = start;
+    }
+    if (lines < 6 || (length > line && text_tokens[line] != text_tokens[line_starts[0]]) ||
+        (quoted_from[last] >= 0 && quoted_from[last] < line_starts[lines - 1]))
+        return;
+    const int first = lines > 9 ? lines - 9 : 0, count = lines - 1 - first;
+    double doubt = 0;
+    for (int i = first; i < lines - 1; i++)
+        doubt += fmin(.9, 1 - exp(-token_cost[line_starts[i]]));
+    doubt /= count;
+    if (doubt < .02)
+        return;
+    list_exit_probability = fmin(.9, 1 - pow(1 - doubt, lines >= 48 ? 8 : lines / 6));
+    list_first_token = text_tokens[line_starts[0]];
+}
+
+static void detect_repetition(int last)
+{
+    see_everything_again();
+    if (!repetition_rule_active)
+        return;
+    detect_endless_list(last);
+    const int place = quoted_from[last], distance = last - place, lap = distance > 16 ? distance : 16;
+    const uint8_t flags = token_flags[last];
+    if (place < 0 || flags & IS_WANTED_REPETITION)
+        return;
+    if (token_flags[place] & IS_REPEATED_LAP ||
+        (flags & IS_UNWANTED_REPETITION && last - quotation_start[last] >= 2 * lap && last + 1 > 2 * distance)) {
+        lap_length = distance;
+        token_evidence[last] |= 1u << 31;
+        declare_lap_repeated(last, distance);
+    }
+    if (distance >= RECENT_ROWS || last + 1 < lap + distance || !(flags & IS_UNWANTED_REPETITION))
+        return;
+    const int *tokens = text_tokens + last + 1 - lap;
+    if (memcmp(tokens, tokens - distance, 4 * (size_t)lap)) {   /* almost the same lap is enough */
+        int repeated = 0;
+        for (int i = last > 63 ? last - 63 : 0; i <= last; i++)
+            repeated += token_flags[i] & IS_UNWANTED_REPETITION;
+        if (repeated < 56)
+            return;
+    }
+    visible_row_count = distance;
+}
+
+/* ---- the choice of a token that would only go round once more */
+static bool is_one_of(const int *tokens, int count, int token)
+{
+    for (int i = 0; i < count; i++)
+        if (tokens[i] == token)
+            return true;
+    return false;
+}
+
+/* Going round means one of these tokens. All others together get at least this probability; it is only ever raised. */
+static void ensure_exit_probability(TokenChoice *choice, const float *scores, const int *tokens, int count, double least)
+{
+    double inside_sum = 0, outside_sum = 0;
+    for (int i = 0; i < choice->n; i++)
+        *(is_one_of(tokens, count, choice->id[i]) ? &inside_sum : &outside_sum) += choice->p[i];
+    if (outside_sum >= least * (inside_sum + outside_sum))
+        return;
+    ensured_exit_count++;
+    if (outside_sum > 0) {
+        for (int i = 0; i < choice->n; i++)
+            choice->p[i] *= (float)(is_one_of(tokens, count, choice->id[i]) ? (1 - least) / inside_sum : least / outside_sum);
+        return;
+    }
+    /* Nothing else has a chance: the best others share it. */
+    float best = -INFINITY;
+    int first = 0;
+    for (int i = 0; i < choice->n; i++)
+        if (is_one_of(tokens, count, choice->id[i])) {
+            choice->id[first] = choice->id[i];
+            choice->p[first++] = choice->p[i] * (float)((1 - least) / inside_sum);
+        }
+    choice->n = first;
+    for (int token = 0; token < VOCABULARY_SIZE; token++)
+        if (scores[token] > best && !is_one_of(tokens, count, token))
+            best = scores[token];
+    for (int token = 0; token < VOCABULARY_SIZE && choice->n < VOCABULARY_SIZE; token++)
+        if (scores[token] >= best - 1.609f && !is_one_of(tokens, count, token)) {
+            choice->id[choice->n] = token;
+            outside_sum += choice->p[choice->n++] = expf(scores[token] - best);
+        }
+    for (int i = first; i < choice->n; i++)
+        choice->p[i] *= (float)(least / outside_sum);
+}
+
+/* The last at most four different tokens, and where the lap that knows only them began. */
+static int find_short_lap(int position, int tokens[4], int *start)
+{
+    int count = 0;
+    *start = position;
+    if (position <= own_text_start)
+        return 0;
+    const int *recent = recent_positions[(position - 1) % 64];
+    for (; count < 4 && recent[count] > own_text_start; count++)
+        tokens[count] = text_tokens[recent[count] - 1];
+    *start = count == 4 && recent[4] > own_text_start ? recent[4] : own_text_start;
+    return count;
+}
+
+static void avoid_repetition(int position, const float *scores, TokenChoice *choice)
+{
+    const int likeliest = choice->id[0];
+    int tokens[4], lap_start;
+    double exit = 0;
+    if (temperature <= 0 || !repetition_rule_active)
+        return;
+    const int count = find_short_lap(position, tokens, &lap_start);
+    if (position - lap_start > 23 && is_one_of(tokens, count, likeliest)) {
+        const double all = 1 + compute_weight_of_other_tokens(scores, likeliest);
+        double staying = 0;
+        for (int i = 0; i < count; i++)
+            staying += exp(scores[tokens[i]] - scores[likeliest]);
+        pending_exit_position = position;
+        pending_exit_start = lap_start;
+        pending_exit_probability = fmax(0, all - staying) / all;
+        exit = remember_exit_probability(position, lap_start, pending_exit_probability, false);
+        if (exit > 0)
+            ensure_exit_probability(choice, scores, tokens, count, exit);
+        return;
+    }
+    if (lap_length && position > lap_length && text_tokens[position - lap_length] == likeliest) {
+        int laps = 0;
+        float doubt = 0;
+        for (int place = position - lap_length; quoted_from[place] >= 0 && laps < 255; place = quoted_from[place], laps++)
+            doubt = fmaxf(doubt, 1 - expf(-token_cost[place]));
+        exit = 1 - pow(1 - fmin(.9, doubt), laps < 8 ? laps : 8);
+    }
+    if (list_exit_probability > exit && likeliest == list_first_token && token_ends_line[text_tokens[position - 1]])
+        exit = list_exit_probability;
+    if (exit <= 0)
+        return;
+    const double others = compute_weight_of_other_tokens(scores, likeliest);
+    ensure_exit_probability(choice, scores, &likeliest, 1, fmin(.9, fmax(exit, others / (1 + others))));
+}
+
+/* The servers' presence_penalty: every token that has been said costs so much, also those of this round. */
+static const float *discourage_said_tokens(const float *scores, int position, int count)
+{
+    if (repetition_penalty == 0)
+        return scores;
+    memcpy(adjusted_scores, scores, sizeof adjusted_scores);
+    for (int i = 0; i < said_token_count; i++)
+        adjusted_scores[said_tokens[i]] -= repetition_penalty;
+    for (int i = 0; i < count; i++) {
+        const int token = text_tokens[position + i];
+        if (!is_said[token] && !is_one_of(text_tokens + position, i, token))
+            adjusted_scores[token] -= repetition_penalty;
+    }
+    return adjusted_scores;
+}
+
+/* ======== ROWS IN, SCORES OUT ======== */
+
+/* The four streams of the last evaluated rows become the scores of all tokens. */
+static void append_score_operations(GpuLocation streams, GpuLocation shares, uint32_t rows)
+{
+    combine_streams(streams, shares, 24, rows);
+    normalize_rows(NORMALIZE_WITH_HALVES, combined_row, ROW_WIDTH, final_norm, normalized_row, half_precision_row, rows);
+    multiply_rows(VOCABULARY_MATRIX_2, ROW_WIDTH, VOCABULARY_SIZE, vocabulary_matrix, half_precision_row, token_scores, rows, 2, 2);
+}
+
+static const float *scores_of_row(int row)
+{
+    return (const float *)cpu_address(token_scores) + (size_t)row * VOCABULARY_SIZE;
+}
+
+/* Everything that has been written for the GPU is sent, and the engine does what comes up until it is done. */
+static void finish_evaluation(void)
+{
+    const id<MTLCommandBuffer> last = gpu_task;
+    send_gpu_task();
+    if (next_phrase_position >= 0) {
+        announce_phrases(next_phrase_position);
+        announced_phrase_position = next_phrase_position;
+        announced_phrase_owner = active_conversation;
+        next_phrase_position = -1;
+    }
+    while (last.status < MTLCommandBufferStatusCompleted)
+        if (!collect_events())
+            wait_for_next_event();
+    learn_event_timing(current_milliseconds());
+    if (last.status == MTLCommandBufferStatusError)
+        abort_with_message("the GPU: %s", last.error.localizedDescription.UTF8String);
+    for (gpu_milliseconds = 0; sent_gpu_task_count; sent_gpu_tasks[sent_gpu_task_count] = nil) {
+        const id<MTLCommandBuffer> task = sent_gpu_tasks[--sent_gpu_task_count];
+        gpu_milliseconds += 1e3 * (task.GPUEndTime - task.GPUStartTime);
+    }
+}
+
+/* /power: the GPU rests for a share of the time. */
+static void reduce_gpu_power(double since)
+{
+    if (gpu_power_percent < 100)
+        usleep((useconds_t)(1e3 * (current_milliseconds() - since) * (100 - gpu_power_percent) / gpu_power_percent));
+}
+
+/* The rows of evaluated_parts. */
+static void evaluate_prepared_rows(void)
+{
+    Conversation *const previous = active_conversation;
+    const uint32_t rows = (uint32_t)evaluated_row_count;
+    const double begun = current_milliseconds();
+    adapt_to_available_memory(-1);
+    FOR_EACH_PART
+        ensure_long_memory((int)(PART_POSITION + PART_ROWS));
+    for (int row = 0; row < rows; row++) {
+        enter_row(row);
+        const int position = evaluated_rows[row].position;
+        insert_token_vector((float *)cpu_address(stream_rows[0]) + (size_t)row * STREAMS_WIDTH, text_tokens[position]);
+        cpu_address(position_of_row)[row] = (uint32_t)position;
+    }
+    active_conversation = previous;
+    delay_class = current_row_count = (int)rows;
+    last_event_time = current_milliseconds();
+    has_slept = false;
+    current_layer = missing_expert_count = 0;
+    append_all_layers(rows, ticket_number);
+    append_score_operations(stream_rows[0], expert_split, rows);
+    FOR_EACH_PART
+        show_rows_to_small_model(PART_POSITION, PART_ROWS < 2 ? 2 : PART_ROWS, (int)PART_FIRST_ROW);
+    active_conversation = previous;
+    finish_evaluation();
+    reduce_gpu_power(begun);
+}
+
+/* There are no kernels for a single row, so an empty one goes along. */
+static void evaluate_rows(int position, int rows)
+{
+    second_row_is_padding = rows == 1;
+    evaluated_part_count = evaluated_row_count = 0;
+    add_rows_of_conversation(position, rows < 2 ? 2 : rows);
+    evaluate_prepared_rows();
+    second_row_is_padding = false;
+}
+
+/* ======== QUOTATIONS ======== the last tokens have stood here before, so what followed them may follow again */
+
+/* ---- listings: lines that a tool has numbered stand here once more without their numbers, for that is how they are
+   written again. They are found by the last eight tokens. */
+static uint32_t hash_last_8_tokens(const int *end)
+{
+    uint32_t hash = 0;
+    for (int i = -LISTING_KEY_LENGTH; i < 0; i++)
+        hash = hash * 65599u + (uint32_t)end[i] + 1u;
+    hash = (hash ^ hash >> 16) * 0x9E3779B1u;
+    return (hash ^ hash >> 16) % LISTING_TABLE_SIZE;
+}
+
+/* listing_text becomes tokens, with a -1 in front and behind. When there is no room the older ones are forgotten. */
+static void store_listing(int size)
+{
+    listing_text[size] = 0;
+    new_listing_tokens.len = 0;
+    append_text_as_tokens(listing_text, (uint64_t)size, &new_listing_tokens);
+    if (new_listing_tokens.len + 2 > LISTING_ROOM)
+        return;
+    if (listing_length + new_listing_tokens.len + 2 > LISTING_ROOM) {
+        listing_length = 0;
+        memset(listing_newest, 0, sizeof listing_newest);
+    }
+    if (!listing_length)
+        listing_tokens[listing_length++] = -1;
+    for (int i = 0; i < new_listing_tokens.len; i++) {
+        if (i >= LISTING_KEY_LENGTH) {
+            int *newest = &listing_newest[hash_last_8_tokens(listing_tokens + listing_length)];
+            listing_predecessor[listing_length] = *newest;
+            *newest = listing_length;
+        }
+        listing_tokens[listing_length++] = new_listing_tokens.v[i];
+    }
+    listing_tokens[listing_length++] = -1;
+}
+
+/* '  12 text', '12|text' and '12→text' have a number. Returns what stands behind it, or NULL. */
+static const char *skip_line_number(const char *line, const char *end, long *number)
+{
+    while (line < end && *line == ' ')
+        line++;
+    const char *digits = line;
+    for (*number = 0; line < end && line < digits + 7 && isdigit((uint8_t)*line); line++)
+        *number = 10 * *number + *line - '0';
+    if (line == digits)
+        return NULL;
+    if (line == end)
+        return line;
+    if (*line == ' ' || *line == '\t' || *line == '|')
+        return line + 1;
+    return end - line >= 3 && !memcmp(line, "→", 3) ? line + 3 : NULL;
+}
+
+/* Two lines and more whose numbers go up by one, in the tokens that have just been read. */
+static void collect_listings(int first, int end)
+{
+    int length = 0, lines = 0, size = 0;
+    long number, next_number = 0;
+    for (int i = first; i <= end; i++) {
+        const size_t count = i < end ? write_token_bytes(text_tokens[i], token_letters) : 1;
+        for (size_t k = 0; k < count; k++) {
+            if (i < end && token_letters[k] != '\n') {   /* a line ends with the text */
+                if (length < (int)sizeof listing_line)
+                    listing_line[length++] = token_letters[k];
+                continue;
+            }
+            const char *line_end = listing_line + length, *rest = skip_line_number(listing_line, line_end, &number);
+            if (lines && (!rest || number != next_number || size + length + 2 > (int)sizeof listing_text)) {
+                if (lines > 1)
+                    store_listing(size);
+                lines = size = 0;
+            }
+            if (rest) {
+                memcpy(listing_text + size, rest, (size_t)(line_end - rest));
+                size += line_end - rest;
+                listing_text[size++] = '\n';
+                next_number = number + 1;
+                lines++;
+            }
+            length = 0;
+        }
+    }
+    if (lines > 1)
+        store_listing(size);
+}
+
+static void rebuild_listings(int length)
+{
+    if (listing_length)
+        memset(listing_newest, 0, sizeof listing_newest);
+    listing_length = 0;
+    collect_listings(0, length);
+}
+
+/* The longest match of the last tokens, if it is longer than *matching and at least ten; of equal ones the latest. */
+static const int *find_quotation_in_listings(int position, int *available, int *matching)
+{
+    const int *best = NULL;
+    if (position < 2 * LISTING_KEY_LENGTH || !listing_length)
+        return NULL;
+    int place = listing_newest[hash_last_8_tokens(text_tokens + position + 1)];
+    for (int looks = 0; looks < 64 && place >= LISTING_KEY_LENGTH; looks++, place = listing_predecessor[place]) {
+        int same = 0, behind = 0;
+        while (same < 64 && same < place && listing_tokens[place - 1 - same] == text_tokens[position - same])
+            same++;
+        while (behind < DS4_VERIFY_CAP - 1 && place + behind < listing_length && listing_tokens[place + behind] >= 0)
+            behind++;
+        if (same < 10 || same <= *matching || !behind)
+            continue;
+        best = listing_tokens + place;
+        *available = behind;
+        *matching = same;
+    }
+    return best;
+}
+
+/* ---- how long a quotation is worth following: its kind is 0, 1 or 2 by how long it has gone on */
+static double quotation_end_probability(int kind)
+{
+    return quotation_end_count[kind] / (quotation_end_count[kind] + quotation_token_count[kind]) + 1e-4;
+}
+
+static void learn_from_quotation(int kind, int predicted, int accepted)
+{
+    const double fading = exp2(-(accepted + 1) / 300.);
+    quotation_end_count[kind] = (float)(quotation_end_count[kind] * fading + (accepted < predicted));
+    quotation_token_count[kind] = (float)(quotation_token_count[kind] * fading + accepted);
+    quotation_count++;
+    quoted_token_count += (uint64_t)accepted;
+}
+
+static float relative_cost_of_rows(int rows)
+{
+    return .3f + .7f * (float)rows / 64;
+}
+
+/* The length that brings the most tokens a millisecond: up to five are rows of a round, more go the way of a text. */
+static int choose_quotation_length(int available, int kind)
+{
+    const double end = quotation_end_probability(kind);
+    double best_speed = 0;
+    int best = available;
+    for (int i = 0; i < 4; i++) {
+        int length = quotation_lengths[i] < available ? quotation_lengths[i] : available;
+        if (length > 5 && length < 15)
+            break;
+        if ((length + 1) % ROWS_PER_EVALUATION == 1)   /* the scores of a single row cost as much as those of two */
+            length--;
+        const double ms = length <= 5 ? 22 + 12.5 * (length + 1) : many_rows_ms * relative_cost_of_rows(length + 1);
+        const double tokens = 1 + (1 - end) * (1 - pow(1 - end, length)) / end;
+        if (tokens / ms > best_speed) {
+            best_speed = tokens / ms;
+            best = length;
+        }
+        if (quotation_lengths[i] >= available)
+            break;
+    }
+    return best;
+}
+
+/* Where the last tokens have stood before. *length: how many of those behind them are worth a row. */
+static const int *find_quotation(int position, int room, int *length, int *kind)
+{
+    const int *source = NULL;
+    int available = 0, matching = 0;
+    *length = *kind = 0;
+    if (position <= 16)
+        return NULL;
+    if (quoted_from[position] >= 0) {
+        source = text_tokens + quoted_from[position] + 1;
+        available = position - quoted_from[position];
+        matching = position + 1 - quotation_start[position];
+    }
+    int longer = matching < 64 ? matching - 1 : 64;
+    const int *listing = find_quotation_in_listings(position, &available, &longer);
+    if (listing) {
+        source = listing;
+        matching = longer;
+    }
+    if (!source)
+        return NULL;
+    if (available > room - 1)
+        available = room - 1;
+    if (available > DS4_VERIFY_CAP - 1)
+        available = DS4_VERIFY_CAP - 1;
+    if ((visible_row_count < RECENT_ROWS || lap_length) && available > 3)   /* a long one would be new laps */
+        available = 3;
+    for (int i = 0; i < available; i++)
+        if (source[i] == EOS || source[i] == USER || source[i] == ASSISTANT)
+            available = i;
+    *kind = matching < 24 ? 0 : matching < 48 ? 1 : 2;
+    if (available >= 3)
+        *length = choose_quotation_length(available, *kind);
+    return source;
+}
+
+/* ======== A ROUND ======== the small model predicts, one evaluation verifies, the first refused token is replaced */
+
+static float probability_in_choice(const TokenChoice *choice, int token, float otherwise)
+{
+    for (int i = 0; i < choice->n; i++)
+        if (choice->id[i] == token)
+            return choice->p[i];
+    return otherwise;
+}
+
+/* What is being written, by the last mark in the text. */
+static int identify_text_kind(int position)
+{
+    for (; position >= 0; position--) {
+        const int token = text_tokens[position];
+        if (token == THINK)
+            return IS_THOUGHT;
+        if (token == DSML)
+            return IS_TOOL_CALL;
+        if (token == THOUGHT || token == ASSISTANT || token == USER)
+            break;
+    }
+    return IS_ANSWER;
+}
+
+static const float *current_token_scores(void)
+{
+    return active_conversation == scores_owner ? scores_of_row(0) : preserved_scores[0];
+}
+
+/* The probabilities of the token behind this one, as they stand after all rules. 'count' tokens from 'first' on belong to
+   the same round. */
+static const TokenChoice *choose_among(const float *scores, int position, int first, int count)
+{
+    scores = select_tokens_without_echo(discourage_said_tokens(scores, first, count), text_tokens[position], &large_model_choice);
+    avoid_repetition(position + 1, scores, &large_model_choice);
+    return &large_model_choice;
+}
+
+/* ---- reconsidering. A row that lacks experts hardly sees the token it has just read and says it once more, or finds next to
+   nothing in a token the small model was sure of. Such a row is evaluated again and waits for the experts that carry a
+   seventh of it. Its first decision is a prediction for the second one, so every token comes as often as the second says.
+   Where one conversation writes alone, the row becomes the first of the next round. */
+static void remember_first_decision(const TokenChoice *choice, int token)
+{
+    memcpy(first_decision_tokens, choice->id, 4 * (size_t)choice->n);
+    memcpy(first_decision_probabilities, choice->p, 4 * (size_t)choice->n);
+    first_decision.n = choice->n;
+    doubtful_token = token;
+}
+
+/* The same token once more, or in the same word the whole of it, or its end. */
+static bool repeats_previous_token(int before, int token)
+{
+    const char *a = token_text[before], *b = token_text[token];
+    uint32_t length_a = token_length[before], length_b = token_length[token];
+    if (token_is_blank[before] || !token_has_letter[token])
+        return false;
+    if (length_a > 2 && !memcmp(a, "Ġ", 2)) {   /* a space, as the tokenizer writes it */
+        a += 2;
+        length_a -= 2;
+    }
+    if (length_b > 2 && !memcmp(b, "Ġ", 2)) {
+        b += 2;
+        length_b -= 2;
+    }
+    if (length_a == length_b)
+        return !memcmp(a, b, length_a);
+    if (!token_starts_without_space[token])
+        return false;
+    return length_b > length_a ? !memcmp(b, a, length_a) : !memcmp(a + length_a - length_b, b, length_b);
+}
+
+static int reconsider_token(int position, int first, const TokenChoice *choice, int token)
+{
+    remember_first_decision(choice, token);
+    memset(row_is_inside_word, 0, sizeof row_is_inside_word);
+    row_is_inside_word[0] = RECONSIDERED;
+    row_importance[0] = row_reach_probability[0] = 1;
+    row_importance[1] = 0;
+    evaluate_rows(position, 1);
+    row_is_inside_word[0] = 0;
+    reconsidered_token_count++;
+    choice = choose_among(scores_of_row(0), position, first, position - first + 1);
+    const float probability = probability_in_choice(choice, token, 0), before = probability_in_choice(&first_decision, token, 1);
+    return random_fraction() * before < probability
+        ? token : choose_from_remaining_probability(choice, &first_decision);
+}
+
+/* The scores of these tokens count from now on; the last one is not evaluated yet. */
+static void finish_round(int position, int first_scored_row, int row, int next)
+{
+    text_tokens[position + row + 1] = next;
+    scored_position = position + first_scored_row;
+    last_scored_row = row - first_scored_row;
+    scored_row_count = last_scored_row + 1;
+    if (lap_length && position + row + 1 > lap_length && next != text_tokens[position + row + 1 - lap_length])
+        taken_exit_count++;
+}
+
+/* A quotation of more than five tokens goes through the model like a text. Returns how many tokens stand. */
+static int verify_long_quotation(int position, const int *source, int length, int kind)
+{
+    const int rows = length + 1;
+    const double begun = current_milliseconds();
+    const TokenChoice *choice = NULL;
+    int row = 0, next = -1;
+    bool is_doubtful = false;
+    memcpy(text_tokens + position + 1, source, 4 * (size_t)length);
+    evaluate_many_rows(position, rows);
+    for (;; row++) {
+        const int block_row = row % ROWS_PER_EVALUATION, left = rows - row;
+        if (block_row == 0) {
+            append_score_operations(inside(chapter_rows, (uint64_t)row * STREAMS_WIDTH * 4), inside(chapter_splits, (uint64_t)row * SPLIT_BYTES),
+                left < ROWS_PER_EVALUATION ? (uint32_t)left : ROWS_PER_EVALUATION);
+            finish_evaluation();
+        }
+        choice = choose_among(scores_of_row(block_row), position + row, position, row + 1);
+        if (row == length) {
+            next = choose_token(choice);
+            break;
+        }
+        const int token = text_tokens[position + row + 1];
+        const float probability = probability_in_choice(choice, token, 0);
+        if (random_fraction() >= probability) {
+            const TokenChoice quoted = {(int32_t[]){token}, (float[]){1}, 1, 1};
+            is_doubtful = !every_expert_required && probability < .05f;
+            next = choose_from_remaining_probability(choice, &quoted);
+            break;
+        }
+        memorize_generated_token(position + row + 1, scores_of_row(block_row));
+    }
+    for (int first = 0; first <= row; first += ROWS_PER_EVALUATION) {
+        const int count = row + 1 - first < ROWS_PER_EVALUATION ? row + 1 - first : ROWS_PER_EVALUATION;
+        const int begin = count < 2 && first ? first - 1 : first;
+        show_rows_to_small_model(position + begin, count < 2 ? 2 : count, begin);
+    }
+    finish_evaluation();
+    if (is_doubtful)
+        next = reconsider_token(position + row, position, choice, next);
+    finish_round(position, is_doubtful ? row : row / ROWS_PER_EVALUATION * ROWS_PER_EVALUATION, row, next);
+    current_row_count = rows;
+    learn_from_quotation(kind, length, row);
+    const double ms = current_milliseconds() - begun;
+    many_rows_ms += .2f * ((float)ms / relative_cost_of_rows(rows) - many_rows_ms);
+    large_model_ms += ms;
+    long_quotation_count++;
+    long_quoted_token_count += (uint64_t)row + 1;
+    generation_round_count++;
+    prediction_count += (uint64_t)length;
+    accepted_prediction_count += (uint64_t)row;
+    return row + 1;
+}
+
+/* A caller has taken tokens back that the last evaluation has read, to choose in another way from here on: the same rows are
+   asked once more. Returns how many tokens stand. */
+static int reuse_evaluated_rows(int first_row, int room)
+{
+    const int first = scored_position + first_row;
+    for (int row = first_row;; row++) {
+        const int position = scored_position + row, count = row + 1 - first_row;
+        const float *scores = current_token_scores() + (size_t)row * VOCABULARY_SIZE;
+        if (row > first_row) {
+            memorize_generated_token(position, scores - VOCABULARY_SIZE);
+            reused_token_count++;
+        }
+        const int next = choose_token(choose_among(scores, position, first, count));
+        if (row + 1 < scored_row_count && count < room && next == text_tokens[position + 1])
+            continue;
+        text_tokens[position + 1] = next;
+        last_scored_row = row;
+        scored_row_count = row + 1;
+        return count;
+    }
+}
+
+/* What may stand behind the certain token becomes rows of the evaluation: a short quotation, or what the small model says. */
+static PreparedRound prepare_predictions(int position, int room, int first_row, const int *quotation, int quoted, int quotation_kind,
+    bool is_alone, bool is_reconsidered)
+{
+    const int most = visible_row_count < RECENT_ROWS || !is_alone ? 3 : current_text_kind == IS_THOUGHT ? thought_prediction_limit : call_prediction_limit;
+    TokenChoice *const choices = small_model_choices + first_row;
+    int count = 0, refused = -1;   /* the first prediction that is not worth a row */
+    float reach = 1, acceptance[ROWS_PER_EVALUATION + 1] = {0}, next_acceptance = .6f;
+    row_reach_probability[first_row] = 1;
+    if (quoted) {
+        for (; count < quoted && count + 1 < room; count++) {
+            choices[count].n = 1;
+            choices[count].id[0] = text_tokens[position + count + 1] = quotation[count];
+            choices[count].p[0] = choices[count].most = 1;
+            acceptance[count] = 1 - (float)quotation_end_probability(quotation_kind);
+            row_reach_probability[first_row + count + 1] = 1;
+        }
+    } else if (position && room > 1) {
+        const double begun = current_milliseconds();
+        delay_class = 0;
+        last_event_time = begun;
+        next_phrase_position = position;
+        append_small_model_operations(position, (uint32_t)most);
+        finish_evaluation();
+        const double evaluated = current_milliseconds();
+        for (; count < most && count + 1 < room; count++) {
+            const bool is_first_decision = is_reconsidered && count == 0;
+            const int token = is_first_decision ? doubtful_token : predict_token(count, position + count, &choices[count]);
+            if (token < 0)
+                break;
+            const float probability = is_first_decision ? .5f : estimate_acceptance(count, choices[count].most);
+            if (count && reach * probability < lowest_useful_probability) {
+                refused = token;
+                next_acceptance = probability;
+                break;
+            }
+            acceptance[count] = probability;
+            reach *= probability;
+            row_reach_probability[first_row + count + 1] = fmaxf(.1f, reach);
+            text_tokens[position + count + 1] = token;
+        }
+        small_model_ms += evaluated - begun;
+        choosing_ms += current_milliseconds() - evaluated;
+    }
+    /* What a row may ask of the drive grows with the doubt about the token behind it: what is left out costs a sure token .009
+       nats and a doubtful one up to .24. */
+    acceptance[count] = next_acceptance;
+    for (int row = 0; row <= count; row++) {
+        const int token = text_tokens[position + row], next = row < count ? text_tokens[position + row + 1] : refused;
+        row_importance[first_row + row] = 3.2f * sqrtf(fmaxf(.01f, 1 - acceptance[row]));
+        row_acceptance_probability[first_row + row] = row < count ? acceptance[row] : 0;
+        row_is_inside_word[first_row + row] = token_ends_inside_word[token] &&
+            (next < 0 ? token_starts_without_space[token] : token_starts_with_letter[next]);
+    }
+    if (count == 0 && is_alone) {   /* an empty row goes along */
+        text_tokens[position + 1] = 0;
+        row_importance[first_row + 1] = 0;
+        row_reach_probability[first_row + 1] = 1;
+    }
+    if (is_reconsidered)
+        row_is_inside_word[first_row] = RECONSIDERED;
+    prediction_count += (uint64_t)count;
+    return (PreparedRound){position, count, count || !is_alone ? count + 1 : 2, first_row, quoted ? count : 0, quotation_kind, current_text_kind, random_state};
+}
+
+/* Which predictions stand. The token behind them is the next certain one. Returns how many tokens stand; doubtful_row tells
+   which row has to be evaluated again first. */
+static int verify_predictions(const PreparedRound *round, const float *rows, bool is_alone, bool is_reconsidered)
+{
+    const int position = round->at, count = round->n;
+    const bool is_quotation = round->copy_n > 0;
+    const TokenChoice *const predictions = small_model_choices + round->row;
+    const double begun = current_milliseconds();
+    int row = 0, next = -1, first_scored_row = 0;
+    current_text_kind = round->way;
+    doubtful_row = -1;
+    scored_row_count = 0;
+    for (;; row++) {
+        const int here = position + row;
+        const float *scores = rows + (size_t)row * VOCABULARY_SIZE;
+        if (row)
+            memorize_generated_token(here, scores - VOCABULARY_SIZE);
+        const TokenChoice *choice = choose_among(scores, here, position, row + 1);
+        const bool is_first_decision = is_reconsidered && row == 0, has_prediction = row < count || is_first_decision;
+        const bool repeats = lap_length || list_exit_probability > 0 || pending_exit_position == here + 1 ||
+                             (quoted_from[here] >= 0 && here + 1 - quotation_start[here] >= 8);
+        const float missing = is_first_decision || every_expert_required ? 0 : missing_cost_copy[round->row + row];
+        const TokenChoice *prediction = is_first_decision ? &first_decision : &predictions[row];
+        bool is_surprising = false;
+        int token = is_first_decision ? doubtful_token : text_tokens[here + 1];
+        if (!has_prediction) {
+            token = next = choose_token(choice);
+        } else {
+            if (current_text_kind == IS_THOUGHT && !is_quotation && !is_first_decision && !repeats)
+                choice = adjust_towards_small_model(choice, prediction);
+            const float wanted = probability_in_choice(choice, token, 0), predicted = probability_in_choice(prediction, token, 1);
+            if (!is_quotation && !is_first_decision)
+                remember_acceptance(row, prediction->most, fminf(1, wanted / predicted));
+            if (random_fraction() * predicted < wanted) {
+                if (row == count)
+                    next = token;
             } else {
-                K(TOP); C(0, t, 40); B(1, index_scores, 0); B(2, c_chosen, (uint64_t)(off + s) * 2048); T(16448); G((uint64_t)m, 1, 1, 1024, 1, 1);
+                is_surprising = missing > 1.2f && !is_quotation && predicted >= .8f && wanted < .05f;
+                token = next = choose_from_remaining_probability(choice, prediction);
             }
         }
-    }
-    for (int s = 0; s < n; s += HALF_T) {
-        const int m = n - s < HALF_T ? n - s : HALF_T, base = at + s, back = base > WINDOW - 1 ? base - (WINDOW - 1) : 0, first = l >= 20 && back < oldest ? oldest : back;
-        append_ring(kv,s,window_kv[l],0,base,m,false);
-        for (int z = 0; z < m; z += SLICE) {
-            const int k = m - z < SLICE ? m - z : SLICE; const uint64_t R_ = (uint64_t)(s + z); const uint32_t see = o < 0 ? 0 : (uint32_t)(o == 3 ? base + z + k : (base + z + k) >> 1);
-            const uint32_t a[28] = {(uint32_t)k, HEADS, (uint32_t)(base + z + k - first), RING, (uint32_t)first & (RING - 1), see, stored > CHOSEN ? CHOSEN : see, (uint32_t)(base + z), WINDOW, o < 0 || o == 3 ? 1 : 2, 1, 1, HEADS * HEAD * 4, 0, 2048, 0, 2048, 0, 1024, 0, stored > CHOSEN ? 2048 : 0, 0, HEADS * HEAD * 4, 0, 2048, 0, bits_of(.04419417382415922f), 0};
-            beside = z; K(T_BACK); C(0, a, 112); B(1, query, R_ * HEADS * HEAD * 4); B(2, window_kv[l], 0); B(3, o < 0 ? window_kv[l] : long_kv[o], 0); B(4, stored > CHOSEN ? c_chosen : t_none, stored > CHOSEN ? (R_ + (uint64_t)off) * 2048 : 0); B(5, heads, R_ * HEADS * HEAD * 4); B(6, window_kv[l], 0); B(7, sinks[l], 0); T(30464); G(2, SLICE, 1, 32, 16, 1);
+        if (is_surprising || (missing > .2f && repeats_previous_token(text_tokens[here], token))) {
+            if (is_alone) {
+                remember_first_decision(choice, token);
+                doubtful_row = row;
+                break;
+            }
+            next = reconsider_token(here, position, choice, token);
+            first_scored_row = row;
+            current_row_count = row + 2 > round->k ? row + 2 : round->k;
+            if (active_conversation != scores_owner)
+                memcpy(preserved_scores[0], scores_of_row(0), sizeof preserved_scores[0]);
         }
+        if (next >= 0)
+            break;
+        accepted_prediction_count++;
     }
-    turn(heads, 0, HEADS * HEAD * 4, HEAD, HEADS, at, n, true, speeds(l));
-    for (int s = 0; s < n; s += HALF_T) {
-        const uint32_t x[4] = {4096, (uint32_t)(n-s), 32768, 4096}; const uint64_t in = (uint64_t)s * HEADS * HEAD * 4, two = n - s > SLICE ? 2 : 1; const int words_ = n - s < HALF_T ? n - s : HALF_T;
+    if (is_quotation)
+        learn_from_quotation(round->kind, count, row);
+    choosing_ms += current_milliseconds() - begun;
+    if (doubtful_row >= 0)
+        return row;
+    finish_round(position, first_scored_row, row, next);
+    return row + 1;
+}
 
-        const uint64_t offset = curved(l) ? (uint64_t)s * 8192 * 2 : 0;
-        K(T_OUT_X); B(2, heads, in); B(7, t_out, 0); C(8, x, 16); G(128, two, 8, 256, 1, 1);
-        if (words_ <= 64) {
-            const int a[5]={4096,1024,words_,1,1}, b[5]={8192,5120,words_,1,4}, mem=5120+1024*((words_+15)/16);
-            K(words_<=16?OUT16A:words_<=32?OUT32A:words_<=48?OUT48A:OUT64A); C(0,a,20); B(1,out_a[l],0); B(7,t_out,0); B(3,half_low,offset); T(mem); G(16,1,8,128,1,1);
-            K(words_<=16?OUT16B:words_<=32?OUT32B:words_<=48?OUT48B:OUT64B); C(0,b,20); B(1,out_b[l],0); B(7,half_low,offset); B(3,t_out,0); T(mem); G(80,4,1,128,1,1);
+/* The token at this position is certain and not evaluated yet. Returns how many tokens stand behind the round. */
+static int generate_some_tokens(int position, int room)
+{
+    int done = 0, evaluated = 0, length, kind;
+    for (bool is_reconsidered = false;; is_reconsidered = true) {
+        if (!is_reconsidered)
+            predict_experts_from_token(text_tokens[position]);
+        current_text_kind = identify_text_kind(position);
+        detect_repetition(position);
+        const int *source = find_quotation(position, room, &length, &kind);
+        if (is_reconsidered)
+            length = !length || *source != doubtful_token ? 0 : length < 5 ? length : 5;
+        if (length > 5) {
+            const int accepted = verify_long_quotation(position, source, length, kind);
+            current_row_count += done;
+            return done + accepted;
+        }
+        const int row_limit = room < ROWS_PER_EVALUATION ? room : ROWS_PER_EVALUATION;
+        const PreparedRound round = prepare_predictions(position, row_limit, 0, source, length, kind, true, is_reconsidered);
+        const double begun = current_milliseconds();
+        evaluate_rows(position, round.n ? round.k : 1);
+        note_first_activity();
+        memset(row_is_inside_word, 0, sizeof row_is_inside_word);
+        memcpy(missing_cost_copy, missing_cost_of_row, sizeof missing_cost_copy);
+        const double ms = current_milliseconds() - begun;
+        large_model_ms += ms;
+        generation_round_count++;
+        const int accepted = verify_predictions(&round, scores_of_row(0), true, is_reconsidered);
+        evaluated = done + round.k > evaluated ? done + round.k : evaluated;
+        if (doubtful_row < 0) {
+            current_row_count = done + current_row_count > evaluated ? done + current_row_count : evaluated;
+            return done + accepted;
+        }
+        done += accepted;
+        position += accepted;
+        room -= accepted;
+        reconsidered_token_count++;
+    }
+}
+
+/* ======== PAGES ======== a long text goes through the model layer by layer, 256 rows at a time */
+
+/* The matrix kernels for pages read the rows column by column, in panels of 64. */
+static void pack_page_rows(GpuLocation x, GpuLocation packed, uint32_t width, uint32_t rows)
+{
+    begin_operation(PACK_COLUMNS);
+    ATTACH_NUMBERS(0, width, rows);
+    ATTACH(1, x, packed);
+    execute_groups(width / 32, (rows + 63) / 64, 1, 256, 1);
+}
+
+/* The panels of a page: the full ones at once, the last one with a kernel for as many rows as it has. */
+enum { PANEL_16, PANEL_32, PANEL_48, PANEL_64 };   /* the kernels of a kind stand in this order */
+static void multiply_panels(int kernels, uint32_t inputs, uint32_t outputs, uint32_t slices, GpuLocation matrix, GpuLocation x, GpuLocation y, uint32_t rows)
+{
+    const uint32_t full = (rows + 15) / 64;   /* more than 48 rows are full enough */
+    for (uint32_t first = 0; first < rows;) {
+        const uint32_t panels = first < 64 * full ? full : 1, size = first < 64 * full ? PANEL_64 : (rows - first - 1) / 16;
+        begin_operation(kernels + (int)size);
+        ATTACH_NUMBERS(0, inputs, outputs, rows, 0, slices);
+        ATTACH(1, matrix, inside(x, (uint64_t)first * inputs * 2), inside(y, (uint64_t)first * slices * outputs * 4));
+        attach_scratch(6144 + 1024 * size);
+        execute_groups(outputs / 64, slices, panels, 128, 1);
+        first += 64 * panels;
+    }
+}
+
+/* A sum whose parts have been computed for so many slices of the inputs. */
+static void add_slices(uint32_t outputs, uint32_t slices, GpuLocation parts, GpuLocation y, uint32_t rows, bool is_rounded)
+{
+    begin_operation(ADD_PARTS);
+    ATTACH_NUMBERS(0, 0, outputs, rows, is_rounded, slices);
+    ATTACH(1, parts, y);
+    execute_threads(outputs * 16, (rows + 63) / 64, 256);
+}
+
+/* A dense matrix over packed_rows, which are the rows x, and its corrections. Matrices with many inputs are cut into slices. */
+static void multiply_page(int layer, int which, GpuLocation matrix, uint32_t slices, GpuLocation x, GpuLocation y, uint32_t rows)
+{
+    const uint32_t inputs = correction_shapes[which][0], outputs = correction_shapes[which][1];
+    begin_overlap();
+    multiply_panels(slices > 1 ? SPLIT_MATRIX_16 : WHOLE_MATRIX_16, inputs, outputs, slices, matrix, packed_rows, slices > 1 ? partial_products : y, rows);
+    compute_correction_amounts(layer, which, x, rows);
+    end_overlap();
+    if (slices > 1)
+        add_slices(outputs, slices, partial_products, y, rows, true);
+    apply_corrections(layer, which, y, rows);
+}
+
+/* Matrices that are not compressed, for 32 rows and 32 outputs in a group. */
+static void multiply_plain_page(int kernel, GpuLocation matrix, uint32_t inputs, GpuLocation x, uint32_t outputs, GpuLocation y, uint32_t rows)
+{
+    begin_operation(kernel);
+    ATTACH_NUMBERS(0, inputs, outputs);
+    ATTACH(1, matrix, x, y);
+    attach_scratch(16384);
+    execute_groups(outputs / 32, (rows + 31) / 32, 1, 32, 4);
+}
+
+/* How the four streams are combined for this half of the layer, and the rows that come of it, normalized. The next operation
+   may overlap the last one of these. */
+static void combine_page_streams(GpuLocation streams, GpuLocation mixer, GpuLocation scale, GpuLocation base, GpuLocation shares,
+    uint32_t shares_per_row, GpuLocation new_shares, GpuLocation norm, uint32_t rows)
+{
+    const uint32_t computed_rows = rows < 8 ? 8 : rows, blocks = (rows + 31) / 32;
+    begin_overlap();
+    begin_operation(PAGE_MIXER);
+    ATTACH_NUMBERS(0, computed_rows, blocks);
+    ATTACH(1, mixer, streams, partial_products);
+    execute_groups(16, blocks, 1, 128, 1);
+    combine_streams(streams, shares, shares_per_row, rows);
+    begin_overlap();
+    begin_operation(PAGE_MIXER_SUM);
+    ATTACH_NUMBERS(0, computed_rows, blocks);
+    ATTACH(1, partial_products, mixer_output);
+    execute_groups((rows + 7) / 8, 1, 1, 256, 1);
+    normalize_rows(NORMALIZE, combined_row, ROW_WIDTH, norm, normalized_row, NOWHERE, rows);
+    begin_overlap();
+    compute_stream_shares(scale, base, new_shares, rows);
+}
+
+static void append_page_phrases(int layer, int first_row, GpuLocation streams, uint32_t rows)
+{
+    const uint64_t table = layer == 14, width = PHRASE_COLUMNS * PHRASE_WIDTH;
+    const GpuLocation vectors = inside(phrase_vectors, table * PAGE_ROWS * width * 4);
+    decode_phrases((int)table, phrase_side * CHAPTER_ROWS + first_row, (int)rows);
+    pack_page_rows(vectors, packed_rows, (uint32_t)width, rows);
+    begin_overlap();
+    for (uint64_t first = 0; first < rows; first += QUARTER_PAGE_ROWS) {
+        begin_operation(PAGE_PHRASE_MATRIX);
+        ATTACH_NUMBERS(0, QUARTER_PAGE_ROWS);
+        ATTACH(1, compressed_phrase_projection[table], inside(compressed_phrase_projection[table], PHRASE_MATRIX_BYTES),
+            inside(packed_rows, first * width * 2), inside(query_rows, first * 5 * ROW_WIDTH * 4));
+        attach_scratch(9216);
+        execute_groups(400, 1, 1, 128, 1);
+    }
+    end_overlap();
+    add_phrases_to_streams(layer, streams, rows);
+}
+
+/* Layer 20 writes every row into its long memory; the others make one place of two rows, and keep what the next page needs. */
+static void append_page_to_long_memory(int layer, int memory, int position, int rows)
+{
+    const bool is_paired = layer != 20;
+    const int odd = is_paired ? position % 2 : 0, places = is_paired ? (position + rows) / 2 - position / 2 : rows;
+    const uint64_t first_place = (uint64_t)(is_paired ? position / 2 : position), all = (uint64_t)places;
+    const GpuLocation ring = inside(pair_ring, PAIR_RING_BYTES * (uint64_t)memory);
+    begin_overlap();
+    for (int gate = 0; gate <= is_paired; gate++)
+        multiply_plain_page(PAGE_F16_MATRIX, gate ? memory_gate_matrix[layer] : memory_value_matrix[layer], ROW_WIDTH, normalized_row,
+            KEY_VALUE_WIDTH, is_paired ? pair_inputs[gate] : memory_rows, (uint32_t)rows);
+    end_overlap();
+    if (is_paired && places) {
+        const GpuLocation before = inside(ring, (uint64_t)((position + RING_ROWS - 1) % RING_ROWS) * 2048);
+        begin_operation(MERGE_PAIRS);
+        ATTACH_NUMBERS(0, (uint32_t)odd);
+        ATTACH(1, memory_rows, pair_inputs[0], pair_inputs[1], before, inside(before, PAIR_RING_BYTES * LONG_MEMORIES));
+        execute_threads(KEY_VALUE_WIDTH, all, 256);
+    }
+    if (places) {
+        const uint32_t step = is_paired + 1;
+        normalize_rows(NORMALIZE, memory_rows, KEY_VALUE_WIDTH, memory_norm[layer], memory_rows, NOWHERE, (uint32_t)places);
+        multiply_plain_page(PAGE_F16_MATRIX, search_key_matrix[layer], KEY_VALUE_WIDTH, memory_rows, SEARCH_WIDTH, search_keys, (uint32_t)places);
+        normalize_rows(NORMALIZE, search_keys, SEARCH_WIDTH, search_key_norm[layer], search_keys, NOWHERE, (uint32_t)places);
+        begin_overlap();
+        turn_by_position(memory_rows, KEY_VALUE_WIDTH, 1, position - odd, step, (uint32_t)places, false, later_layer_speeds);
+        turn_by_position(search_keys, SEARCH_WIDTH, 1, position - odd, step, (uint32_t)places, false, later_layer_speeds);
+        begin_overlap();
+        reduce_precision(memory_rows, KEY_VALUE_WIDTH, (uint32_t)places, 3);
+        reduce_precision(search_keys, SEARCH_WIDTH, (uint32_t)places, 2);
+        begin_overlap();
+        convert_to_halves(memory_rows, inside(long_memory_values[memory], first_place * 1024), all * KEY_VALUE_WIDTH);
+        convert_to_halves(search_keys, inside(long_memory_keys[memory], first_place * 256), all * SEARCH_WIDTH);
+    }
+    begin_overlap();
+    for (int gate = 0; is_paired && gate < 2; gate++)
+        copy_into_ring(pair_inputs[gate], inside(ring, PAIR_RING_BYTES * LONG_MEMORIES * (uint64_t)gate), position, rows);
+    end_overlap();
+}
+
+/* Which 512 places of the long memory every row looks at, for as many rows at a time as search_scores has room for. */
+static void append_page_memory_selection(int layer, int memory, int position, int first_row, int rows, uint32_t stored)
+{
+    const bool is_long = is_long_conversation(memory, stored);
+    const int room = (int)((32u << 20) / (4 * stored)), most = room < HALF_PAGE_ROWS ? room : HALF_PAGE_ROWS;
+    begin_overlap();
+    multiply_plain_page(PAGE_F16_MATRIX, search_query_matrix[layer], SHORT_QUERY_WIDTH, short_query, SEARCH_HEADS * SEARCH_WIDTH, search_queries, (uint32_t)rows);
+    multiply_plain_page(PAGE_F16_MATRIX, search_radius_matrix[layer], ROW_WIDTH, normalized_row, SEARCH_HEADS, search_radii, (uint32_t)rows);
+    end_overlap();
+    turn_by_position(search_queries, SEARCH_WIDTH, SEARCH_HEADS, position, 1, (uint32_t)rows, false, rotation_speeds(layer));
+    reduce_precision(search_queries, SEARCH_WIDTH, SEARCH_HEADS * (uint32_t)rows, 2);
+    for (int first = 0; first < rows; first += most) {
+        const uint32_t count = (uint32_t)(rows - first < most ? rows - first : most);
+        const GpuLocation radii = inside(search_radii, (uint64_t)first * 128), best = inside(chapter_memories, (uint64_t)(first_row + first) * 2048);
+        const GpuLocation blocks = inside(best_blocks, (uint64_t)(first_row + first - best_blocks_first_row) * 8192);
+        uint32_t visible[HALF_PAGE_ROWS];
+        for (int row = 0; row < count; row++)   /* a row sees nothing that comes behind it */
+            visible[row] = (uint32_t)(position + first + row + 1) / (memory == 3 ? 1 : 2);
+        begin_overlap();
+        convert_to_halves(inside(search_queries, (uint64_t)first * SEARCH_HEADS * SEARCH_WIDTH * 4), packed_queries, SEARCH_HEADS * SEARCH_WIDTH * count);
+        if (layer > 20 && is_long) {
+            end_overlap();
+            compute_scores_inside_blocks(visible, count, packed_queries, radii, long_memory_keys[memory], page_output, blocks);
+            select_best_inside_blocks(count, page_output, best);
+            continue;
+        }
+        if (visible[0] < stored) {
+            begin_operation(HIDE_LATER_PLACES);
+            ATTACH_NUMBERS(0, stored, visible[0]);
+            ATTACH(1, search_scores);
+            attach_numbers(2, visible, 4 * (size_t)count);
+            execute_threads(stored - visible[0], count, 32);
+        }
+        end_overlap();
+        compute_memory_scores(visible, stored, count, packed_queries, radii, long_memory_keys[memory], search_scores);
+        if (layer == 20 && is_long) {
+            select_best_blocks(0, stored, visible, count, search_scores, inside(page_output, 5 << 20), blocks);
+            select_best_blocks(1, stored, visible, count, search_scores, inside(page_output, 5 << 20), blocks);
+            copy_scores_of_blocks(stored, count, search_scores, blocks, page_output);
+            select_best_inside_blocks(count, page_output, best);
+        } else if (has_many_scores(stored, SELECTED_MEMORIES)) {
+            for (int step = 0; step < 4; step++)
+                select_best_in_groups(step, stored, count, search_scores, page_output, best);
         } else {
-            K(T_OUT_A); C(8, &words_, 4); B(1, out_a[l], 0); B(2, t_out, 0); B(3, half_low, offset); T(13312); G(16, 1, 8, 256, 1, 1);
-            K(T_OUT_B); C(8, &words_, 4); B(1, out_b[l], 0); B(2, half_low, offset); B(3, t_out, 0); T(13312); G(80, 1, 4, 256, 1, 1);
+            select_best(search_scores, stored, stored, best, SELECTED_MEMORIES, SELECTED_MEMORIES, count, 1);
         }
-        K(T_OUT_SUM); B(2, t_out, 0); B(3, block, (uint64_t)s * WIDE * 4); G(5 * (uint64_t)words_, 1, 1, 256, 1, 1);
-    }
-    leans(l, L_OUT, heads, block, n); if (taught) { K(SIZED); B(0, block, 0); B(1, sizes[l], 0); E(WIDE / 4, (uint64_t)n, 1, 256); } steer_out(l, n, 1); own_way(l, n, own_attn);
-    tile_spread(n, block, from, split_attn, 0, streams[1]);
-}
-static void tile_second(int l, int at, int off, int n, bool ahead) {
-    tile_mix(streams[1], ffn_mix[l], ffn_mix_scale[l], ffn_mix_base[l], split_attn, 0, 96, c_splits, (uint64_t)off * SPLIT_, ffn_norm[l], n);
-    const uint32_t f[4] = {0, tile_sees ? 0 : never[l], 0, (uint32_t)n}, g[4] = {0, tile_sees || l + 1 >= LAYERS ? 0 : never[l + 1], 0, (uint32_t)n}; const float scale = 1.5f; matrix_args(say, WIDE, NAMES, WIDE * 2, 2, (uint32_t)n, 2);
-    K(T_ROUTE); C(0, say, 112); B(1, router[l], 0); B(2, normed, 0); B(3, scores, 0); T(16384); G(12, (uint64_t)(n + 31) / 32, 1, 32, 4, 1);
-    K(ROUTER); C(0, &scale, 4); C(1, f, 16); B(2, scores, 0); B(3, tile_sees ? router_bias_vl[l] : router_bias[l], 0); B(4, odds, 0); B(5, picked, 0); B(6, picked_weight, 0); B(7, not_first, at ? 4 : 0); B(8, odds, 0); G((uint64_t)n, 1, 1, 384, 1, 1);
-    if (ahead) {
-        matrix_args(say, WIDE, NAMES, WIDE * 2, 2, (uint32_t)n, 2); beside = true; K(T_ROUTE); C(0, say, 112); B(1, router[l + 1], 0); B(2, normed, 0); B(3, t_next_odds, 0); T(16384); G(12, (uint64_t)(n + 31) / 32, 1, 32, 4, 1);
-        K(ROUTER); C(0, &scale, 4); C(1, g, 16); B(2, t_next_odds, 0); B(3, tile_sees ? router_bias_vl[l + 1] : router_bias[l + 1], 0); B(4, t_next_odds, ROWS_T * NAMES * 4); B(5, t_next_ids, 0); B(6, t_next_weights, 0); B(7, not_first, at ? 4 : 0); B(8, t_next_odds, ROWS_T * NAMES * 4); G((uint64_t)n, 1, 1, 384, 1, 1);
     }
 }
-static void tile_experts(int l, int off, int n) {
-    const uint32_t N_ = (uint32_t)n, cap = 1u << 30, wait[2][2] = {{tile_flag, cap}, {tile_flag + 1, cap}}, m = INNER * N_, g_[16] = {m, 0, 4 * m, 0, m, 0, 4 * m, 0, m, 0, 4 * m, 0, 0, 0, bits_of(1), bits_of(10)}, p[4] = {N_, WIDE, 4, 3}, q[4] = {6 * N_, 9216, 262, 55296};
-    const uint32_t g[34] = {6, N_, 24, 0, WIDE, INNER, NAMES, 0, 76, 0, 1520, 0, GATE_UP, 0, WIDE, 1, N_, 1, 4, 0, 20480, 0, 20480, 0, INNER, 6, 9216, 0, 4, 0, 1}, h[12] = {INNER, 6 * N_, 9216, 0, 9216, 0, 9216, 0, 4, 0, 0, bits_of(10)}, d[34] = {6, N_, 24, 0, INNER, WIDE, NAMES, 0, 84, 0, 756, 0, DOWN, 0, INNER, 6, N_, 1, 4, 0, 9216, 0, 55296, 0, WIDE, 6, 20480, 0, 4, 0, 1};
-    const uint64_t T_ = (uint64_t)l * NAMES * 8; const place second_ = {heads.b, heads.at + 14155776}, middle_scales = {tails_b.b, tails_b.at + (8 << 20)};
-    tile_turn(normed,WIDE,n); tile_product(shared_gate[l], WIDE, INNER, 8, query, n); tile_product(shared_up[l], WIDE, INNER, 8, (place){query.b, query.at + ROWS_T * INNER * 4}, n); leans(l, L_GATE, normed, query, n); beside = true; leans(l, L_UP, normed, (place){query.b, query.at + ROWS_T * INNER * 4}, n); beside = false;
-    K(GATE); C(0, g_, 64); B(1, query, 0); B(2, query, ROWS_T * INNER * 4); B(3, query, 2 * ROWS_T * INNER * 4); B(4, t_parts, 0); G(9 * (uint64_t)n, 1, 1, 256, 1, 1);
-    beside = true; K(PLANES); B(0, normed, 0); B(1, planes_a, 0); B(2, planes_b, 0); C(3, p, 16); E(WIDE * (uint64_t)n, 1, 1, 256);
-    tile_turn((place){query.b, query.at + 2 * ROWS_T * INNER * 4},INNER,n); tile_product(shared_down[l], INNER, WIDE, 0, low, n); leans(l, L_DOWN, (place){query.b, query.at + 2 * ROWS_T * INNER * 4}, low, n);
-    for (int late=0;late<2;late++) if(used_[late]){
-        const uint64_t first=(uint64_t)late*T_CLASS;
-        if(late && late_flag){beside=true;K(WAIT);B(0,flag,0);B(1,flag_marks,0);C(2,wait[1],8);E(32,1,1,32);}
-        bool has_up=false;
-        for(int j=0;j<3;j++) if(gates_[late][j]){
-            beside=has_up;has_up=true; K(T_UP_1 + j); C(0, g, 136); C(1, h, 48); B(2, gate_table, T_); B(3, up_table, T_); B(4, normed, 0); B(5, heads, 0); B(6, second_, 0); B(7, middle, 0); B(8, picked, 0); B(9, picked_weight, 0); B(10, t_lists, 4ull * (late*T_CLASS + (j==0 ? T_ONE : j==1 ? T_TWO : T_FOUR))); B(12, planes_a, 0); B(13, planes_b, 0); B(15, middle, 0); B(16, middle, 7077888);
-            T(1280u<<j); G(INNER/32,1,gates_[late][j],32,5,1);
-        }
-        K(T_PLANES); B(0,middle,0); B(1,tails_b,0); B(2,middle_scales,0); C(3,q,16); B(4,t_lists,4*(first+T_LIVE)); G(INNER/128,used_[late],1,128,1,1);
-        K(T_DOWN); C(0,d,136); B(1,down_table,T_); B(2,t_lists,4*(first+T_PACKETS)); B(3,tails_b,0); B(4,middle_scales,0); B(5,tails,0); G(WIDE/128,packets_[late],1,32,4,1);
-    }
-    K(SUM_READY); B(0, picked, 0); B(1, down_table, T_); B(2, tails, 0); B(3, low, 0); B(4, block, 0); B(5, sizes[l], 0); E(WIDE / 4, (uint64_t)n, 1, 256); own_way(l, n, own_ffn);
-    tile_spread(n, block, streams[1], c_splits, (uint64_t)off * SPLIT_, (place){c_streams.b, c_streams.at + (uint64_t)off * STATE * 4});
-}
-static int near_rows = 32; static float near_part = .2f;
-static int said_from, said_rows = 128; static float said_part = .05f;
-bool ds4_aside;
-static int his_words(const int *w, int end) {
-    int i = end - 1; while (i >= 0 && w[i] != USER) i--; if (i < 0) return end;
-    const char *p = "<tool_result>"; for (int j = i + 1; j < end; j++) for (uint32_t k = 0; k < word_len[w[j]]; k++) { if (word_at[w[j]][k] != *p) return i > end - said_rows ? i : end - said_rows; if (!*++p) return end; }
-    return i > end - said_rows ? i : end - said_rows;
-}
-static bool quick_rule; static float read_more = 4;
-static const float read_worth[LAYERS] = {9.72e-4f, 6.89e-4f, 7.64e-4f, 1.48e-3f, 1.46e-3f, 1.33e-3f, 1.61e-3f, 1.69e-3f, 1.18e-3f, 1.14e-3f, 1.11e-3f, 1.08e-3f, 1.17e-3f, 1e-3f, 5.8e-4f, 2.03e-4f, 5.57e-4f, 5.02e-4f, 3.95e-4f, 5.72e-4f, 5.27e-4f, 1.96e-4f, 2.53e-4f, 6.93e-5f, 6.84e-5f, 7.08e-5f, 5.16e-5f, 2.46e-5f, 1.95e-5f,
-    1.72e-5f, 1.29e-5f, 1.94e-5f, 1.57e-5f, 1.26e-5f, 1.54e-5f, 1.18e-5f, 6.81e-6f, 1.27e-6f, 5.75e-7f, 0};
-static bool read_all;
-bool ds4_whole; static int exact_to, exact_first = 1024;
 
-static bool is_blank[WORDS];
-static float part[PAIRS_T], bid[NAMES], mass[ROWS_T]; static uint8_t hot[NAMES];
-static int fetched[STRETCH / 256 + 1];
-static int bids(int l, int n, const int *w, int at, int end, int32_t *id, float *v, int32_t *fresh, int most) {
-    const float cost = (l < 20 ? 3 : 1) * 4e-6f / fmaxf(read_worth[l], 1e-12f), bar = l < 20 ? 20 * cost : 2; int many = 0; if (l >= 20 || quick_rule) for (int r = 0; r < n; r++) without_light(id + 6 * r, v + 6 * r);
+/* Half a page enters the ring of recent rows, then its two slices look back. */
+static void append_page_heads(int layer, int memory, int position, int first_row, int rows, uint32_t stored)
+{
+    const uint32_t head_bytes = HEADS * HEAD_WIDTH * 4, is_selected = stored > SELECTED_MEMORIES;
+    for (int half = 0; half < rows; half += HALF_PAGE_ROWS) {
+        const int count = rows - half < HALF_PAGE_ROWS ? rows - half : HALF_PAGE_ROWS, begin = position + half;
+        const int reach = begin >= RECENT_ROWS ? begin - RECENT_ROWS + 1 : 0, oldest = layer >= 20 && reach < oldest_upper_row ? oldest_upper_row : reach;
+        begin_overlap();
+        copy_into_ring(inside(key_value_rows, (uint64_t)half * 2048), recent_keys_values[layer], begin, count);
+        begin_overlap();
+        for (int slice = 0; slice < count; slice += QUARTER_PAGE_ROWS) {
+            const int some = count - slice < QUARTER_PAGE_ROWS ? count - slice : QUARTER_PAGE_ROWS, end = begin + slice + some;
+            const uint64_t row = (uint64_t)(half + slice);
+            const uint32_t visible = (uint32_t)(memory == 3 ? end : end / 2);
+            begin_operation(PAGE_ATTEND);
+            ATTACH_NUMBERS(0, (uint32_t)oldest, (uint32_t)(begin + slice), RECENT_ROWS, memory < 0 ? 0 : is_selected ? SELECTED_MEMORIES : visible,
+                memory < 0 || memory == 3 ? 1 : 2, is_selected);
+            ATTACH(1, inside(query_rows, row * head_bytes), recent_keys_values[layer], memory < 0 ? recent_keys_values[layer] : long_memory_values[memory],
+                is_selected ? inside(chapter_memories, (row + (uint64_t)first_row) * 2048) : first_512_numbers, inside(head_outputs, row * head_bytes),
+                attention_sinks[layer]);
+            attach_scratch(30464);
+            execute_groups(2, (uint64_t)some, 1, 32, 16);
+        }
+    }
+    end_overlap();
+    turn_by_position(head_outputs, HEAD_WIDTH, HEADS, position, 1, (uint32_t)rows, true, rotation_speeds(layer));
+}
 
-    memset(bid, 0, sizeof bid); for (int e = 0; e < NAMES; e++) hot[e] = place_of[l * NAMES + e] >= 0;
-    for (int r = 0; r < n; r++) {
-        float all = 0; for (int j = 6 * r; j < 6 * r + 6; j++) all += v[j] * v[j]; mass[r] = all; const int word = w[at + r]; const bool his = at + r >= said_from, near = his || end - (at + r) <= near_rows || word >= 128000; const float value = !near && is_blank[word] ? .25f : 1;
-        for (int j = 6 * r; j < 6 * r + 6; j++) { const float p = v[j] > 0 && all > 0 ? value * v[j] * v[j] / all : 0; if (p > 0 && ((l < 20 && near && p > near_part) || (his && p > said_part))) hot[id[j]] = 2; part[j] = near || (l < 20 && !quick_rule) ? p : l < 20 ? p - 12 * cost : p < 12 * cost ? 0 : p; if (part[j] > 0 && id[j] >= 0) bid[id[j]] += part[j]; }
+/* The two output matrices, 128 rows at a time. */
+static void append_page_output(int layer, uint32_t rows)
+{
+    const uint32_t heads_width = HEADS * HEAD_WIDTH, middle_width = OUTPUT_GROUPS * OUTPUT_MIDDLE_WIDTH;
+    for (uint32_t first = 0; first < rows; first += HALF_PAGE_ROWS) {
+        const uint32_t left = rows - first, count = left < HALF_PAGE_ROWS ? left : HALF_PAGE_ROWS, size = count > 64 ? PANEL_64 : (count - 1) / 16;
+        const GpuLocation middle = inside(attention_middle, has_curved_steering(layer) ? (uint64_t)first * middle_width * 2 : 0);   /* it is read again */
+        pack_page_rows(inside(head_outputs, (uint64_t)first * heads_width * 4), page_output, heads_width, count);
+        begin_operation(PAGE_HEAD_GROUPS_16 + (int)size);
+        ATTACH_NUMBERS(0, heads_width / OUTPUT_GROUPS, OUTPUT_MIDDLE_WIDTH, count, 1, 1);
+        ATTACH(1, attention_output_a[layer], page_output, middle);
+        attach_scratch(6144 + 1024 * size);
+        execute_groups(OUTPUT_MIDDLE_WIDTH / 64, (count + 63) / 64, OUTPUT_GROUPS, 128, 1);
+        multiply_panels(SPLIT_MATRIX_16, middle_width, ROW_WIDTH, 4, attention_output_b[layer], middle, page_output, count);
+        add_slices(ROW_WIDTH, 4, page_output, inside(layer_output, (uint64_t)first * ROW_WIDTH * 4), count, false);
     }
-    for (int left = most; left > 0; left--) { int best = -1; for (int e = 0; e < NAMES; e++) if (!hot[e] && bid[e] > bar && (best < 0 || bid[e] > bid[best])) best = e; if (best < 0) break; hot[best] = 1; fresh[many++] = best; }
-    return many;
+    compute_correction_amounts(layer, L_OUT, head_outputs, rows);
+    apply_corrections(layer, L_OUT, layer_output, rows);
+    steer_answers(layer, rows, true);
+    subtract_direction(user_directions, layer, rows, user_attention_strength);
 }
-static void read_rule(int l, int n, const int *w, int at, int end, int tile) {
-    int32_t *id = (int32_t *)at_(picked), fresh[NAMES]; float *v = (float *)at_(picked_weight); asked_by(l, n, id, v, 1.f / (float)n); bids(l, n, w, at, end, id, v, fresh, l < 20 ? (int)((float)(n + 42) / 43 * read_more) - (l ? fetched[tile] : 0) : NAMES);
-    for (int r = 0; r < n; r++) {
-        float paid = 0; for (int j = 6 * r; j < 6 * r + 6; j++) if (id[j] < 0) v[j] = 0; else if (part[j] > 0 && hot[id[j]]) paid += v[j] * v[j]; else { left_out += v[j] > 0; v[j] = 0; id[j] = -1; }
-        const float gain = paid > 0 ? sqrtf(mass[r] / paid) : 0; for (int j = 6 * r; j < 6 * r + 6; j++) v[j] *= gain;
+
+/* The first half of a layer for the rows from first_row of the chapter on. Rows that only enter the long memory of layer 20 need
+   no answer. */
+static void append_page_attention(int layer, int position, int first_row, int count, bool only_long_memory)
+{
+    const uint32_t rows = (uint32_t)count, memory_rows_stored = (uint32_t)(position + count);
+    const int memory = memory_of_layer(layer);
+    const uint32_t stored = memory < 0 ? 0 : memory == 3 ? memory_rows_stored : memory_rows_stored / 2;
+    const GpuLocation streams = inside(chapter_rows, (uint64_t)first_row * STREAMS_WIDTH * 4);
+    const GpuLocation shares = layer ? inside(chapter_splits, (uint64_t)first_row * SPLIT_BYTES) : first_split;
+    if ((layer == 1 || layer == 14) && !page_is_picture)
+        append_page_phrases(layer, first_row, streams, rows);
+    if (only_long_memory) {
+        combine_streams(streams, shares, 24, rows);
+        normalize_rows(NORMALIZE, combined_row, ROW_WIDTH, attention_norm[layer], normalized_row, NOWHERE, rows);
+        append_page_to_long_memory(layer, memory, position, count);
+        return;
     }
+    combine_page_streams(streams, attention_mixer[layer], attention_mixer_scale[layer], attention_mixer_base[layer], shares, layer ? 24 : 4,
+        attention_split, attention_norm[layer], rows);
+    pack_page_rows(normalized_row, packed_rows, ROW_WIDTH, rows);
+    multiply_page(layer, L_KEYS, key_value_matrix[layer], 16, normalized_row, key_value_rows, rows);
+    normalize_rows(NORMALIZE, key_value_rows, KEY_VALUE_WIDTH, key_value_norm[layer], key_value_rows, NOWHERE, rows);
+    turn_by_position(key_value_rows, HEAD_WIDTH, 1, position, 1, rows, false, rotation_speeds(layer));
+    reduce_precision(key_value_rows, KEY_VALUE_WIDTH, rows, 1);
+    if (writes_long_memory(layer))
+        append_page_to_long_memory(layer, memory, position, count);
+    multiply_page(layer, L_QUERY_A, query_matrix_a[layer], 8, normalized_row, short_query, rows);
+    normalize_rows(NORMALIZE, short_query, SHORT_QUERY_WIDTH, query_norm[layer], short_query, NOWHERE, rows);
+    pack_page_rows(short_query, packed_rows, SHORT_QUERY_WIDTH, rows);
+    multiply_page(layer, L_QUERY_B, query_matrix_b[layer], 1, short_query, query_rows, rows);
+    turn_by_position(query_rows, HEAD_WIDTH, HEADS, position, 1, rows, false, rotation_speeds(layer));
+    if (selects_memories(layer) && stored > SELECTED_MEMORIES)   /* fewer places are all looked at */
+        append_page_memory_selection(layer, memory, position, first_row, count, stored);
+    append_page_heads(layer, memory, position, first_row, count, stored);
+    append_page_output(layer, rows);
+    distribute_to_streams(rows, streams, attention_split, stream_rows[1]);
 }
-static void read_ahead(int l, int n, const int *w, int at, int end, int tile) {
-    int32_t fresh[NAMES]; const int m = bids(l, n, w, at, end, (int32_t *)at_(t_next_ids), (float *)at_(t_next_weights), fresh, lines_of[SOON] > 24 ? 0 : (int)((float)(n + 42) / 43 * read_more)); fetched[tile] = m; for (int i = 0; i < m; i++) { const int32_t x = l * NAMES + fresh[i]; open_line(x, SOON); used_at[place_of[x] & ~ON_ITS_WAY] = clock_of_layers + 3; }
+
+/* The second half up to the router, and what the next layer's router would say of the same rows. */
+static void append_page_router(int layer, int position, int first_row, int count, bool with_next_layer)
+{
+    const uint32_t rows = (uint32_t)count;
+    const GpuLocation is_later_token = inside(not_first_token, position == 0 ? 0 : 4);
+    combine_page_streams(stream_rows[1], expert_mixer[layer], expert_mixer_scale[layer], expert_mixer_base[layer], attention_split, 24,
+        inside(chapter_splits, (uint64_t)first_row * SPLIT_BYTES), expert_norm[layer], rows);
+    multiply_plain_page(PAGE_ROUTER_MATRIX, router_matrix[layer], ROW_WIDTH, normalized_row, EXPERTS_PER_LAYER, router_scores, rows);
+    if (with_next_layer)
+        multiply_plain_page(PAGE_ROUTER_MATRIX, router_matrix[layer + 1], ROW_WIDTH, normalized_row, EXPERTS_PER_LAYER, next_layer_scores, rows);
+    begin_overlap();
+    append_router(layer, rows, 0, page_is_picture, router_scores, router_probabilities, chosen_experts, chosen_weights, is_later_token);
+    if (with_next_layer)
+        append_router(layer + 1, rows, 0, page_is_picture, next_layer_scores, inside(next_layer_scores, PAGE_ROWS * EXPERTS_PER_LAYER * 4),
+            next_layer_experts, next_layer_weights, is_later_token);
+    end_overlap();
 }
-static void tile_serve(int l, int n) {
-    const int32_t *id = (const int32_t *)at_(picked);
-    uint32_t *base=at_(t_lists);
-    memset(gates_,0,sizeof gates_); memset(used_,0,sizeof used_); memset(packets_,0,sizeof packets_);
-    clock_of_layers++; busy_since=clock_of_layers-1; open_layer=l; open_missing=0;
-    memset(t_begin,0,sizeof t_begin); memset(waits_for,0,sizeof waits_for);
-    for(int i=0;i<6*n;i++) if(id[i]>=0) t_begin[id[i]]++;
-    int count=0;
-    for(int e=0;e<NAMES;e++) {
-        if(t_begin[e]) { const int x=l*NAMES+e; asked++; if(here(x)) used_at[place_of[x]&~ON_ITS_WAY]=clock_of_layers; }
-        t_begin[e]=(count+=t_begin[e]);
+
+/* The uses of one list: those of experts that lie in memory (0), or of those that are on their way (1). */
+static void append_page_uses(int layer, uint32_t rows, int late)
+{
+    const uint32_t planes = rows >= 64 ? 4 : 6;   /* of what lies between the matrices */
+    const uint64_t addresses = (uint64_t)layer * EXPERTS_PER_LAYER * 8;
+    const GpuLocation lists = inside(page_lists, 4ull * PAGE_LIST_LENGTH * (uint64_t)late), scales = inside(expert_outputs_b, 8 << 20);
+    begin_overlap();
+    for (int group = 0; group < 3; group++) {   /* experts that one, two or four rows ask */
+        if (!page_group_count[late][group])
+            continue;
+        begin_operation(PAGE_GATES_1 + group);
+        ATTACH(0, inside(gate_addresses, addresses), inside(up_addresses, addresses), chosen_experts, chosen_weights, bit_planes_a, bit_planes_b,
+            inside(lists, 4 * list_of_group[group]), expert_middle);
+        attach_scratch(1280u << group);
+        execute_groups(EXPERT_WIDTH / 32, 1, page_group_count[late][group], 32, 5);
     }
-    t_begin[NAMES]=count;
-    for(int i=6*n;i-->0;) if(id[i]>=0) pairs_[--t_begin[id[i]]]=(uint32_t)i;
-    for(int e=0;e<NAMES;e++) if(t_begin[e+1]>t_begin[e]){
-        const int32_t x = l * NAMES + e; while (lines_of[URGENT] > 40) { hear_drive(); bring(); }
-        if (place_of[x] < 0) open_line(x, URGENT); else if (place_of[x] & ON_ITS_WAY) for (int j = 0; j < FLYING; j++) if (flying[j].expert == x && flying[j].kind) { lines_of[flying[j].kind]--; lines_of[URGENT]++; flying[j].kind = URGENT; break; }
-        const int late = (place_of[x] & ON_ITS_WAY) != 0; if (late) { waits_for[e] = true; open_missing++; } else asked_here++;
-        uint32_t *list=base+late*T_CLASS, *k=gates_[late];
-        const uint32_t *v=pairs_+t_begin[e];int m=t_begin[e+1]-t_begin[e];
-        memcpy(list+T_LIVE+used_[late],v,4u*m); used_[late]+=m;
-        for(int i=0;i<m;i+=8) {
-            const int width=m-i<8 ? m-i : 8;
-            uint32_t *job=list+T_PACKETS+10*packets_[late]++;
-            job[0]=e; job[1]=width; memcpy(job+2,v+i,4u*width);
+    end_overlap();
+    begin_operation(CUT_MIDDLE_INTO_PLANES);
+    ATTACH_NUMBERS(0, planes);
+    ATTACH(1, expert_middle, expert_outputs_b, scales, inside(lists, 4 * LIST_OF_USES));
+    execute_threads(EXPERT_WIDTH, page_use_count[late], 128);
+    begin_operation(PAGE_EXPERTS_DOWN);
+    ATTACH_NUMBERS(0, planes);
+    ATTACH(1, inside(down_addresses, addresses), inside(lists, 4 * LIST_OF_PACKETS), expert_outputs_b, scales, expert_outputs);
+    execute_groups(ROW_WIDTH / 128, page_packet_count[late], 1, 32, 4);
+}
+
+static void append_page_experts(int layer, int first_row, int count)
+{
+    const uint32_t rows = (uint32_t)count;
+    const GpuLocation gate = query_rows, up = inside(gate, PAGE_ROWS * EXPERT_WIDTH * 4), product = inside(up, PAGE_ROWS * EXPERT_WIDTH * 4);
+    pack_page_rows(normalized_row, packed_rows, ROW_WIDTH, rows);
+    multiply_page(layer, L_GATE, shared_expert_gate[layer], 8, normalized_row, gate, rows);
+    multiply_page(layer, L_UP, shared_expert_up[layer], 8, normalized_row, up, rows);
+    begin_overlap();
+    apply_shared_gate(layer, rows, gate, up, product, partial_products, false);
+    cut_rows_into_bit_planes(rows, 4, true);
+    end_overlap();
+    pack_page_rows(product, packed_rows, EXPERT_WIDTH, rows);
+    multiply_page(layer, L_DOWN, shared_expert_down[layer], 1, product, shared_middle, rows);
+    for (int late = 0; late < 2; late++) {
+        if (!page_use_count[late])
+            continue;
+        if (late && page_late_signal)
+            append_wait_for_flag(page_signal + 1);
+        append_page_uses(layer, rows, late);
+    }
+    begin_operation(ADD_PAGE_EXPERTS);
+    ATTACH(0, chosen_experts, inside(down_addresses, (uint64_t)layer * EXPERTS_PER_LAYER * 8), expert_outputs, shared_middle, layer_output);
+    execute_threads(ROW_WIDTH / 4, rows, 256);
+    subtract_direction(user_directions, layer, rows, user_expert_strength);
+    distribute_to_streams(rows, stream_rows[1], inside(chapter_splits, (uint64_t)first_row * SPLIT_BYTES),
+        inside(chapter_rows, (uint64_t)first_row * STREAMS_WIDTH * 4));
+}
+
+/* ======== WHICH EXPERTS A PAGE GETS ======== */
+
+/* Where the last message of the user begins, or the end of the text when a tool speaks there. The mark of a
+   tool is compared letter by letter, for it may end inside a token. */
+static int find_start_of_user_message(int end)
+{
+    const char *mark = "<tool_result>";
+    int start = end - 1;
+    while (start >= 0 && text_tokens[start] != USER)
+        start--;
+    if (start < 0)
+        return end;
+    for (int position = start + 1; position < end; position++) {
+        const int token = text_tokens[position];
+        for (uint32_t i = 0; i < token_length[token]; i++) {
+            if (token_text[token][i] != *mark)
+                return start > end - USER_MESSAGE_ROWS ? start : end - USER_MESSAGE_ROWS;
+            if (!*++mark)
+                return end;
         }
-        while(m>2) {
-            uint32_t *four=list+T_FOUR+4*k[2]++;
-            four[0]=v[0]; four[1]=v[1]; four[2]=v[2]; four[3]=m==3?UINT32_MAX:v[3];
-            if(m==3){ m=0; break; }
-            v+=4; m-=4;
-        }
-        if(m==2) memcpy(list+T_TWO+2*k[1]++,v,8);
-        if(m==1) list[T_ONE+k[0]++]=*v;
     }
-    __atomic_thread_fence(__ATOMIC_SEQ_CST); say_flag(tile_flag); late_flag = tile_flag + 1;
+    return start > end - USER_MESSAGE_ROWS ? start : end - USER_MESSAGE_ROWS;
 }
-static bool tend(void) {
-    bring(); const bool news = hear_drive(); if (!late_flag || open_missing) return news; __atomic_thread_fence(__ATOMIC_SEQ_CST); say_flag(late_flag); late_flag = 0; return true;
+
+/* Four nats are worth a second, a use costs 36 microseconds and a new expert sixty. Returns how many new
+   experts are worth bringing for these rows; new_experts holds their names. */
+static int decide_which_experts_to_bring(int layer, int rows, int position, int *names, float *weights, int most)
+{
+    const bool is_lower = layer < LOWER_LAYERS;
+    const float cost_of_use = (is_lower ? 3 : 1) * 4e-6f / fmaxf(layer_importance[layer], 1e-12f);
+    const float cost_of_expert = is_lower ? 20 * cost_of_use : 2;
+    int count = 0;
+    if (!is_lower || is_quick_ingestion)
+        for (int row = 0; row < rows; row++)
+            discard_minor_experts(names + 6 * row, weights + 6 * row);
+    memset(expert_importance, 0, sizeof expert_importance);
+    for (int name = 0; name < EXPERTS_PER_LAYER; name++)
+        expert_availability[name] = has_shelf_slot(layer * EXPERTS_PER_LAYER + name) ? PRESENT : ABSENT;
+    for (int row = 0; row < rows; row++) {
+        const int token = text_tokens[position + row];
+        const bool is_from_user = position + row >= user_message_start;
+        const bool is_essential = is_from_user || ingested_text_end - (position + row) <= FINAL_ROWS ||
+                                  token >= FIRST_CONTROL_TOKEN;
+        const float row_value = token_is_blank[token] && !is_essential ? .25f : 1;
+        float total = 0;
+        for (int use = 6 * row; use < 6 * row + 6; use++)
+            total += weights[use] * weights[use];
+        row_weight_total[row] = total;
+        for (int use = 6 * row; use < 6 * row + 6; use++) {
+            float importance = weights[use] > 0 && total > 0 ? row_value * weights[use] * weights[use] / total : 0;
+            if ((is_lower && is_essential && importance > final_row_share) ||
+                (is_from_user && importance > user_message_share))
+                expert_availability[names[use]] = REQUIRED;
+            if (!is_essential && is_lower && is_quick_ingestion)
+                importance -= 12 * cost_of_use;
+            if (!is_essential && !is_lower && importance < 12 * cost_of_use)
+                importance = 0;
+            use_importance[use] = importance;
+            if (importance > 0 && names[use] >= 0)
+                expert_importance[names[use]] += importance;
+        }
+    }
+    for (int name = 0; name < EXPERTS_PER_LAYER; name++)
+        if (expert_availability[name] != ABSENT)
+            expert_importance[name] = 0;
+    while (count < most) {
+        float importance;
+        vDSP_Length name;
+        vDSP_maxvi(expert_importance, 1, &importance, &name, EXPERTS_PER_LAYER);
+        if (importance <= cost_of_expert)
+            break;
+        expert_importance[name] = 0;
+        expert_availability[name] = PRESENT;
+        new_experts[count++] = (int)name;
+    }
+    return count;
 }
-static bool ngram_next(void) {
-    for (int j = 0; j < 2; j++) for (int g = 0, s = ng_now ^ j; g < NGRAMS; g++) if (ng_have[s][g] < ng_n[s]) {
-        if (ng_asked[s][g] < ng_n[s] && ng_asked[s][g] < ng_have[s][g] + 256) ngram_ask(ng_text, ng_at[s] + ng_asked[s][g]++, g, g + 1); else ngram_row(ng_text, ng_at[s] + ng_have[s][g], g, s * STRETCH + ng_have[s][g]), ng_have[s][g]++;
+
+static int affordable_new_experts(int rows)
+{
+    return (int)((float)(rows + 42) / 43 * generosity);
+}
+
+/* Decides which of its six experts every row of the page keeps, and scales the row up by what it loses. */
+static void choose_experts_for_page(int layer, int rows, int position, int page)
+{
+    int *names = (int *)cpu_address(chosen_experts), most = EXPERTS_PER_LAYER;
+    float *weights = (float *)cpu_address(chosen_weights);
+    if (layer < LOWER_LAYERS)
+        most = affordable_new_experts(rows) - (layer ? experts_brought_early[page] : 0);
+    remember_demand(layer, rows, names, weights, 1.f / (float)rows);
+    decide_which_experts_to_bring(layer, rows, position, names, weights, most);
+    for (int row = 0; row < rows; row++) {
+        float kept = 0;
+        for (int use = 6 * row; use < 6 * row + 6; use++) {
+            if (names[use] >= 0 && use_importance[use] > 0 && expert_availability[names[use]] != ABSENT) {
+                kept += weights[use] * weights[use];
+                continue;
+            }
+            skipped_expert_count += names[use] >= 0 && weights[use] > 0;
+            names[use] = -1;
+            weights[use] = 0;
+        }
+        const float gain = kept > 0 ? sqrtf(row_weight_total[row] / kept) : 0;
+        for (int use = 6 * row; use < 6 * row + 6; use++)
+            weights[use] *= gain;
+    }
+}
+
+/* The router of the next layer has already seen these rows, one layer early: what it would bring comes now. */
+static void bring_experts_for_next_layer(int layer, int rows, int position, int page)
+{
+    const int count = decide_which_experts_to_bring(layer, rows, position, (int *)cpu_address(next_layer_experts),
+        (float *)cpu_address(next_layer_weights), delivery_count[EARLY] > 24 ? 0 : affordable_new_experts(rows));
+    experts_brought_early[page] = count;
+    for (int i = 0; i < count; i++) {
+        const int expert = layer * EXPERTS_PER_LAYER + new_experts[i];
+        bring_expert(expert, EARLY, LAYERS);
+        slot_last_needed[slot_of_expert[expert] & ~ON_ITS_WAY] = layer_clock + 3;   /* two pages are under way */
+    }
+}
+
+/* The rows that use the same expert stand together: in groups of four, two and one for the first step, in
+   packets of eight for the second. */
+static void append_uses_to_page_lists(int name, int is_missing, const uint32_t *uses, int count)
+{
+    uint32_t *list = cpu_address(page_lists) + is_missing * PAGE_LIST_LENGTH, *groups = page_group_count[is_missing];
+    memcpy(list + LIST_OF_USES + page_use_count[is_missing], uses, 4u * (size_t)count);
+    page_use_count[is_missing] += (uint32_t)count;
+    for (int i = 0; i < count; i += 8) {
+        const uint32_t width = count - i < 8 ? (uint32_t)(count - i) : 8;
+        uint32_t *packet = list + LIST_OF_PACKETS + 10 * page_packet_count[is_missing]++;
+        packet[0] = (uint32_t)name;
+        packet[1] = width;
+        memcpy(packet + 2, uses + i, 4 * width);
+    }
+    for (; count > 2; uses += 4, count -= 4) {
+        uint32_t *four = list + LIST_OF_FOURS + 4 * groups[2]++;
+        memcpy(four, uses, 12);
+        four[3] = count == 3 ? UINT32_MAX : uses[3];
+    }
+    if (count == 2)
+        memcpy(list + LIST_OF_TWOS + 2 * groups[1]++, uses, 8);
+    if (count == 1)
+        list[LIST_OF_ONES + groups[0]++] = *uses;
+}
+
+/* The experts of a page are chosen: those in memory begin at once, the others are brought. */
+static void bring_experts_for_page(int layer, int rows)
+{
+    const int *names = (const int *)cpu_address(chosen_experts), layer_start = layer * EXPERTS_PER_LAYER;
+    int count = 0;
+    memset(page_group_count, 0, sizeof page_group_count);
+    memset(page_use_count, 0, sizeof page_use_count);
+    memset(page_packet_count, 0, sizeof page_packet_count);
+    memset(first_use_of_expert, 0, sizeof first_use_of_expert);
+    memset(is_awaited, 0, sizeof is_awaited);
+    oldest_busy_clock = layer_clock++;
+    current_layer = layer;
+    missing_expert_count = 0;
+
+    /* sort the uses by expert: count them, add the numbers up, hand the uses out from behind */
+    for (int use = 0; use < 6 * rows; use++)
+        if (names[use] >= 0)
+            first_use_of_expert[names[use]]++;
+    for (int name = 0; name < EXPERTS_PER_LAYER; name++) {
+        const int expert = layer_start + name;
+        if (first_use_of_expert[name] && has_shelf_slot(expert))
+            slot_last_needed[slot_of_expert[expert] & ~ON_ITS_WAY] = layer_clock;
+        experts_wanted += first_use_of_expert[name] > 0;
+        first_use_of_expert[name] = count += first_use_of_expert[name];
+    }
+    first_use_of_expert[EXPERTS_PER_LAYER] = count;
+    for (int use = 6 * rows; use-- > 0;)
+        if (names[use] >= 0)
+            page_uses[--first_use_of_expert[names[use]]] = (uint32_t)use;
+
+    for (int name = 0; name < EXPERTS_PER_LAYER; name++) {
+        const int expert = layer_start + name, first = first_use_of_expert[name];
+        if (first_use_of_expert[name + 1] == first)
+            continue;
+        while (delivery_count[URGENT] > 40) {
+            begin_waiting_deliveries(false);
+            wait_for_drive();
+            collect_deliveries();
+        }
+        if (!has_shelf_slot(expert))
+            bring_expert(expert, URGENT, LAYERS);
+        else if (slot_of_expert[expert] & ON_ITS_WAY)
+            hasten_delivery(expert, LAYERS);
+        const bool is_missing = !lies_in_memory(expert);
+        is_awaited[name] = is_missing;
+        missing_expert_count += is_missing;
+        experts_found += !is_missing;
+        append_uses_to_page_lists(name, is_missing, page_uses + first, first_use_of_expert[name + 1] - first);
+    }
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    tell_gpu(page_signal);
+    page_late_signal = page_signal + 1;
+}
+
+/* ======== CHAPTERS ======== up to 2,048 rows go through a layer, page by page, before the next layer begins */
+
+/* Once the last expert that a page stands for has arrived, the GPU may go on. */
+static bool collect_deliveries_for_page(void)
+{
+    begin_waiting_deliveries(false);
+    const bool has_news = collect_deliveries();
+    if (!page_late_signal || missing_expert_count)
+        return has_news;
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    tell_gpu(page_late_signal);
+    page_late_signal = 0;
+    return true;
+}
+
+/* ---- the phrases of this chapter and the next one are announced and read in small pieces while the GPU works */
+static void plan_phrases(int side, int position, int rows)
+{
+    phrase_plans[side] = (typeof(phrase_plans[0])){position, rows};
+}
+
+/* Returns false when nothing is left to do. */
+static bool prepare_next_phrase(void)
+{
+    for (int i = 0; i < 2 * PHRASE_TABLES; i++) {
+        const int side = phrase_side ^ i / PHRASE_TABLES, table = i % PHRASE_TABLES;
+        typeof(phrase_plans[0]) *plan = &phrase_plans[side];
+        const int announced = plan->announced[table], ready = plan->ready[table];
+        if (ready == plan->count)
+            continue;
+        if (announced < plan->count && announced < ready + 256) {
+            announce_phrase(plan->start + announced, table);
+            plan->announced[table]++;
+        } else {
+            read_phrase(plan->start + ready, table, side * CHAPTER_ROWS + ready);
+            plan->ready[table]++;
+        }
         return true;
     }
     return false;
 }
-static int stretch_ = STRETCH;
-static int stretch_of(int left) { return left <= stretch_ ? left : left - HALF_T < stretch_ ? left - HALF_T : stretch_; }
-static void stretch_words(int s, int at, int n) { ng_at[s] = at; ng_n[s] = n; memset(ng_asked[s], 0, sizeof ng_asked[s]); memset(ng_have[s], 0, sizeof ng_have[s]); }
-static void tile_wait(id<MTLCommandBuffer> what) { while ((what && what.status < MTLCommandBufferStatusCompleted) || late_flag) { if (ds4_idle_soon) ds4_idle_soon(); if (tend() || ngram_next()) continue;
-        static double since; static id<MTLCommandBuffer> one; if (one != what) one = what, since = clock_ms(); if (clock_ms() - since > 60000) die("the GPU does not answer");
-        mach_wait_until(mach_absolute_time() + 1500); }
-    if (what.status == MTLCommandBufferStatusError) die("the GPU: %s", what.error.localizedDescription.UTF8String); if (back_at) back_first += clock_ms() - back_at, back_at = 0; }
-static double ms_first, ms_second, ms_part[5], ms_ngrams; static uint64_t tiles_read;
-static struct { int l, off, k; bool whole, sees, ahead; } todo[LAYERS * (10 + 2 * PICTURES)];
 
-static void restore_windows(int at) {
-    _Static_assert(TILE==RING && !(TILE&1), "complete paired rings");
-    _Static_assert(2*20<=MARK_KV,"one existing slot holds the lower windows");
-    for(int l=0;l<20;l++) {
-        uint32_t *live=at_(window_kv[l]);
-        const uint16_t *src=&mark[MARKS-1].kv[(at==now_talk->last_tile?20:0)+l][0][0];
-        for (int i=0;i<WINDOW;i++) {
-            uint32_t *p=live+((at-WINDOW+i)&(RING-1))*KEYVALUE;
-            for (int j=0;j<KEYVALUE;j++) p[j]=(uint32_t)src[i*KEYVALUE+j]<<16;
+static void prepare_phrases_for_layer(int layer, int rows)
+{
+    if (layer == 1 || layer == 14)
+        while (phrase_plans[phrase_side].ready[layer == 14] < rows) {
+            collect_deliveries_for_page();
+            prepare_next_phrase();
         }
-    }
-
-    if (at&1) for(int i=0;i<6;i++){
-        uint8_t *x=(uint8_t*)at_(pool_ring)+(i/2+(i%2)*OWNERS)*(uint64_t)POOL+((at-1)&(RING-1))*2048ull;
-        memcpy(x,mark[MARKS-1].pool[i],2048);
-    }
-    the_session.seen=first_cut=at; oldest=odds_n=0;
 }
-static int piece_ = 1024;
-static int line_length(void); static bool others_write(void);
-static int first_stretch(int at, int n, bool resumed, int *offset) {
-    const int phase = !resumed ? 0 : at == now_talk->last_tile ? now_talk->last_offset : at == now_talk->interior ? at : 0;
-    *offset = phase % stretch_; return stretch_of(*offset + n) - *offset;
-}
-static int read_text(const int *w, int at, int n, int end, bool resumed, bool may_pause) {
-    bool stopped = false; double tile_begun = 0;
-    const int requested_end=at+n;
-    stretch_ = may_pause && others_write() ? piece_ : STRETCH; int planned = 0;
-    if (!at) now_talk->interior=now_talk->last_tile=0;
-    if (at<now_talk->last_tile) now_talk->last_tile=0;
 
-    const int edge=!pictures && n>=2*TILE ? at+(n-TILE)/TILE*TILE : 0;
-    for (int done=0, many; done<n && !stopped; done+=many, at+=many) {
-        int offset=0; many=done ? planned : first_stretch(at,n,resumed,&offset);
-        const int hold=!at && edge>=stretch_ ? stretch_ :
-            at>=edge ? 0 : edge<=at+many ? edge : at+many;
-        const bool due = may_pause && !pictures && line_length();
-        const bool last = at + many == requested_end; ng_text = w; ng_now ^= 1; if (!done) stretch_words(ng_now, at, many); stretch_ = may_pause && others_write() ? piece_ : STRETCH; planned = due ? 0 : stretch_of(n - done - many); stretch_words(ng_now ^ 1, at + many, planned); for (int r = 0; r < many; r++) { row_into(at + r, (float *)at_(c_streams) + (uint64_t)r * STATE); if (r < 64) ngram_next(); }
-        memory_look(-1); in_tiles = true; const int seen = many > HALF_T ? many - HALF_T : 0; list_base = seen; oldest = (done || resumed || many > HALF_T) ? at + seen : 0; int todo_n = 0; tile_done[0] = tile_done[1] = nil;
-        for (int l = 0, k; l < (last ? LAYERS : 21); l++) for (int off = l > 20 ? seen : 0; off < many; off += k) { k = many - off < ROWS_T ? many - off : ROWS_T; if (l == 20 && off < seen && off + k > seen) k = seen - off; if (pictures) k = until_border(at + off, k); todo[todo_n++] = (typeof(todo[0])){l, off, k, l < 20 || (last && off >= seen), pictures && picture_of(at + off) >= 0, !read_all && at + off + k > exact_to && l + 1 < 20}; }
-        for (int i = 0, sent = 0; i < todo_n && !stopped; i++) {
-            for (; sent < todo_n && sent <= i + 1 && (sent <= i || todo[sent].l == todo[i].l || todo[sent].off + todo[sent].k <= todo[i].off); sent++) {
-                const int l = todo[sent].l, off = todo[sent].off, k = todo[sent].k; use_set(sent & 1); tile_sees = todo[sent].sees;
-                const double b_ = clock_ms(); if (l == 1 || l == 14) while (ng_have[ng_now][l == 14] < off + k) { tend(); ngram_next(); }
-                ms_ngrams += clock_ms() - b_; if (d_on && l >= 37) draft_take(c_streams, l, off, off - seen, k);
-                tile_first(l, at + off, off, k, !todo[sent].whole); if (todo[sent].whole) tile_second(l, at + off, off, k, todo[sent].ahead);
-                if(hold && l<20 && at+off+k==hold) {
-                    const uint64_t bytes=sizeof mark[MARKS-1].span[l];
-                    const int start=(hold-WINDOW)&(RING-1), head=RING-start<WINDOW?RING-start:WINDOW;
-                    copy(window_kv[l],start*KEYVALUE*4,staging,l*bytes,head*KEYVALUE);
-                    if(head<WINDOW)copy(window_kv[l],0,staging,l*bytes+head*KEYVALUE*4,(WINDOW-head)*KEYVALUE);
-                    if((hold&1)&&(l==2||l==8||l==14))for(int z=0;z<2;z++) {
-                        const int o=(l-2)/6;
-                        copy(pool_ring,(uint64_t)(o+z*OWNERS)*POOL+((hold-1)&(RING-1))*2048ull,staging,
-                             sizeof mark[MARKS-1].span+(2*o+z)*2048ull,KEYVALUE);
-                    }
-                }
-                tile_names[sent & 1] = run; post();
+/* ---- waiting */
+static void wait_for_gpu_task(id<MTLCommandBuffer> task)
+{
+    while ((task && task.status < MTLCommandBufferStatusCompleted) || page_late_signal) {
+        if (ds4_idle_soon)
+            ds4_idle_soon();
+        if (!collect_deliveries_for_page() && !prepare_next_phrase())
+            mach_wait_until(mach_absolute_time() + 1500);   /* 60 microseconds; whoever never sleeps loses his place */
+    }
+    if (task.status == MTLCommandBufferStatusError)
+        abort_with_message("the GPU: %s", task.error.localizedDescription.UTF8String);
+    note_first_activity();
+}
+
+static void finish_gpu_tasks(void)
+{
+    const id<MTLCommandBuffer> last = gpu_task;
+    send_gpu_task();
+    wait_for_gpu_task(last);
+    forget_finished_gpu_tasks();
+}
+
+/* The two pages under way have their own buffers. */
+static void select_page_buffers(int side)
+{
+    for (int i = 0; i < 7; i++)
+        *page_buffer_in_use[i] = page_buffers[side][i];
+}
+
+static void insert_row_vector(float *streams, int position)
+{
+    const int picture = picture_containing(position);
+    if (picture < 0 || !pictures_in_text[picture].rows) {
+        insert_token_vector(streams, text_tokens[position]);
+        return;
+    }
+    const float *row = pictures_in_text[picture].rows + (size_t)(position - pictures_in_text[picture].at) * ROW_WIDTH;
+    for (int stream = 0; stream < STREAMS; stream++)
+        memcpy(streams + stream * ROW_WIDTH, row, ROW_WIDTH * 4);
+}
+
+/* A page is text or picture, never both. */
+static int shorten_at_picture_border(int position, int rows)
+{
+    for (int i = 0; i < picture_count; i++) {
+        const int begin = pictures_in_text[i].at, end = begin + pictures_in_text[i].n, border = position < begin ? begin : end;
+        if (position < border && position + rows > border)
+            rows = border - position;
+    }
+    return rows;
+}
+
+/* ---- the last bookmark holds the recent rows of the lower layers at the end of the first chapter (half 0) and at the last page's
+   end that lies well before the end of the text (half 1). Whoever goes back a little begins there. */
+static void copy_page_into_bookmark(int layer, int position)
+{
+    enum { ROW = KEY_VALUE_WIDTH * 4 };
+    const int start = (position - RECENT_ROWS) % RING_ROWS, head = RING_ROWS - start < RECENT_ROWS ? RING_ROWS - start : RECENT_ROWS;
+    const GpuLocation rows = inside(bookmark_staging, (uint64_t)layer * RECENT_ROWS * ROW), ring = recent_keys_values[layer];
+    begin_overlap();
+    replicate_gpu_memory(inside(ring, (uint64_t)start * ROW), rows, (uint32_t)head * KEY_VALUE_WIDTH);
+    if (head < RECENT_ROWS)
+        replicate_gpu_memory(ring, inside(rows, (uint64_t)head * ROW), (uint32_t)(RECENT_ROWS - head) * KEY_VALUE_WIDTH);
+    if (position % 2 && writes_long_memory(layer))   /* one half of a pair waits for the other one */
+        for (int gate = 0; gate < 2; gate++) {
+            const uint64_t memory = (uint64_t)memory_of_layer(layer), pool = sizeof bookmarks[0].span + (2 * memory + (uint64_t)gate) * ROW;
+            replicate_gpu_memory(inside(pair_ring, (memory + (uint64_t)gate * LONG_MEMORIES) * PAIR_RING_BYTES + (uint64_t)(position - 1) % RING_ROWS * ROW),
+                inside(bookmark_staging, pool), KEY_VALUE_WIDTH);
+        }
+    end_overlap();
+}
+
+static void store_page_bookmark(int half, int position, int offset)
+{
+    typeof(bookmarks[0]) *bookmark = &bookmarks[BOOKMARK_TOTAL - 1];
+    const uint32_t *rows = cpu_address(bookmark_staging);
+    uint16_t *halves = bookmark->key_value_rows[half * LOWER_LAYERS][0];
+    for (int i = 0; i < LOWER_LAYERS * RECENT_ROWS * KEY_VALUE_WIDTH; i++)   /* they have no more than sixteen bits */
+        halves[i] = (uint16_t)(rows[i] >> 16);
+    if (position % 2)
+        memcpy(bookmark->pool, (uint8_t *)rows + sizeof bookmark->span, sizeof bookmark->pool);
+    bookmark->at = 0;
+    if (half) {
+        last_page_end = position;
+        last_page_offset = offset;
+    } else {
+        inner_bookmark_position = position;
+    }
+}
+
+static void restore_page_bookmark(int position)
+{
+    typeof(bookmarks[0]) *bookmark = &bookmarks[BOOKMARK_TOTAL - 1];
+    for (int layer = 0; layer < LOWER_LAYERS; layer++)
+        for (int row = 0; row < RECENT_ROWS; row++) {
+            const uint16_t *from = bookmark->key_value_rows[(position == last_page_end ? LOWER_LAYERS : 0) + layer][row];
+            uint32_t *to = cpu_address(recent_keys_values[layer]) + (position - RECENT_ROWS + row) % RING_ROWS * KEY_VALUE_WIDTH;
+            for (int i = 0; i < KEY_VALUE_WIDTH; i++)
+                to[i] = (uint32_t)from[i] << 16;
+        }
+    for (int i = 0; position % 2 && i < 6; i++)
+        memcpy((uint8_t *)cpu_address(pair_ring) + (i / 2 + i % 2 * LONG_MEMORIES) * (size_t)PAIR_RING_BYTES + (size_t)(position - 1) % RING_ROWS * 2048,
+            bookmark->pool[i], 2048);
+    session_state.seen = oldest_rewind_position = position;
+    oldest_upper_row = scored_row_count = 0;
+}
+
+/* ---- the plan of a chapter */
+
+/* The last 128 rows of a text are never split. */
+static int compute_chapter_length(int left)
+{
+    if (left <= chapter_limit)
+        return left;
+    return left - HALF_PAGE_ROWS < chapter_limit ? left - HALF_PAGE_ROWS : chapter_limit;
+}
+
+/* Behind a bookmark a chapter goes on as if it had never been interrupted. *offset: so many of its rows are there. */
+static int compute_first_chapter(int position, int rows, bool is_resumed, int *offset)
+{
+    *offset = 0;
+    if (is_resumed && position == last_page_end)
+        *offset = last_page_offset % chapter_limit;
+    else if (is_resumed && position == inner_bookmark_position)
+        *offset = position % chapter_limit;
+    return compute_chapter_length(*offset + rows) - *offset;
+}
+
+/* As in the model's own code only the last 128 rows of a text go through the upper layers, and see one another there and the long
+   memory of layer 20, which takes every row. Returns the number of pages. */
+static int plan_pages(int position, int rows, bool is_last)
+{
+    const int first_upper_row = rows > HALF_PAGE_ROWS ? rows - HALF_PAGE_ROWS : 0;
+    int count = 0, size;
+    for (int layer = 0; layer < (is_last ? LAYERS : LOWER_LAYERS + 1); layer++)
+        for (int row = layer > LOWER_LAYERS ? first_upper_row : 0; row < rows; row += size) {
+            size = rows - row < PAGE_ROWS ? rows - row : PAGE_ROWS;
+            if (layer == LOWER_LAYERS && row < first_upper_row && row + size > first_upper_row)
+                size = first_upper_row - row;
+            size = shorten_at_picture_border(position + row, size);
+            page_plan[count].layer = layer;
+            page_plan[count].first_row = row;
+            page_plan[count].row_count = size;
+            page_plan[count].is_complete = layer < LOWER_LAYERS || (is_last && row >= first_upper_row);
+            page_plan[count].is_picture = picture_containing(position + row) >= 0;
+            page_plan[count].has_choice = !ingest_with_every_expert && position + row + size > exact_ingestion_end;
+            page_plan[count].looks_ahead = page_plan[count].has_choice && layer + 1 < LOWER_LAYERS;
+            count++;
+        }
+    return count;
+}
+
+/* ---- the two parts of a page. The first one of the next page is sent ahead, so that the GPU has work while the processor chooses
+   the experts of this one. */
+static void send_first_part(int number, int position, int first_upper_row, int bookmark_position)
+{
+    const typeof(page_plan[0]) *page = &page_plan[number];
+    const int layer = page->layer, row = page->first_row, rows = page->row_count;
+    select_page_buffers(number % 2);
+    page_is_picture = page->is_picture;
+    prepare_phrases_for_layer(layer, row + rows);
+    if (layer >= 37)
+        give_rows_to_small_model(inside(chapter_rows, (uint64_t)row * STREAMS_WIDTH * 4), layer, row - first_upper_row, (uint32_t)rows);
+    append_page_attention(layer, position + row, row, rows, !page->is_complete);
+    if (page->is_complete)
+        append_page_router(layer, position + row, row, rows, page->looks_ahead);
+    if (layer < LOWER_LAYERS && position + row + rows == bookmark_position)
+        copy_page_into_bookmark(layer, bookmark_position);
+    page_router_task[number % 2] = gpu_task;
+    send_gpu_task();
+}
+
+/* The same page may follow behind the one before it; another one of the next layer needs what that has written. */
+static bool may_be_sent_ahead(int number, int current)
+{
+    const typeof(page_plan[0]) *page = &page_plan[number], *before = &page_plan[current];
+    return number == current || (number == current + 1 && (page->layer == before->layer || page->first_row + page->row_count <= before->first_row));
+}
+
+static void send_second_part(int number, int position)
+{
+    const typeof(page_plan[0]) *page = &page_plan[number];
+    const int layer = page->layer, row = page->first_row, rows = page->row_count;
+    wait_for_gpu_task(page_router_task[number % 2]);
+    select_page_buffers(number % 2);
+    page_signal = gpu_flag_value + 1;
+    if (page->has_choice)
+        choose_experts_for_page(layer, rows, position + row, row / PAGE_ROWS);
+    bring_experts_for_page(layer, rows);
+    collect_deliveries_for_page();
+    if (layer + 1 < LAYERS)   /* nobody reads what the last layer would add */
+        append_page_experts(layer, row, rows);
+    page_expert_task[number % 2] = gpu_task;
+    send_gpu_task();
+    if (page->looks_ahead)
+        bring_experts_for_next_layer(layer + 1, rows, position + row, row / PAGE_ROWS);
+    adapt_to_available_memory(number % 2);
+}
+
+static void begin_ingesting(int position, int rows)
+{
+    phrase_side ^= 1;
+    if (phrase_plans[phrase_side].start != position || phrase_plans[phrase_side].count != rows)
+        plan_phrases(phrase_side, position, rows);
+    for (int row = 0; row < rows; row++) {
+        insert_row_vector((float *)cpu_address(chapter_rows) + (size_t)row * STREAMS_WIDTH, position + row);
+        if (row < 64)
+            prepare_next_phrase();
+    }
+    adapt_to_available_memory(-1);
+    is_ingesting_pages = true;
+}
+
+static void finish_ingesting(void)
+{
+    is_ingesting_pages = false;
+    memset(phrase_plans, 0, sizeof phrase_plans);
+    current_layer = LAYERS;
+    ticket_number = gpu_flag_value / 2 + 1;
+}
+
+/* Reads the tokens from this position on, of a text that ends at text_end. Returns the position behind the last one that was read, or
+   -1 when it was stopped. It may pause behind a chapter when other conversations wait. */
+static int ingest_chapters(int position, int rows, int text_end, bool is_resumed, bool may_pause)
+{
+    const int end = position + rows, bookmark_end = picture_count || rows < 2 * PAGE_ROWS ? 0 : position + (rows - PAGE_ROWS) / PAGE_ROWS * PAGE_ROWS;
+    double page_begun = 0;
+    bool is_paused = false, is_stopped = false;
+    ensure_long_memory(end + 2);
+    if (!position)
+        inner_bookmark_position = last_page_end = 0;
+    if (position < last_page_end)
+        last_page_end = 0;
+    for (bool is_first = true; position < end && !is_paused; is_first = false) {
+        int offset = 0;
+        chapter_limit = may_pause && others_are_generating() ? shared_chapter_limit : CHAPTER_ROWS;
+        const int length = is_first ? compute_first_chapter(position, rows, is_resumed, &offset) : compute_chapter_length(end - position);
+        const int next = position + length, first_upper_row = length > HALF_PAGE_ROWS ? length - HALF_PAGE_ROWS : 0;
+        const bool is_last = next == end;
+        const int bookmark_position = !position && bookmark_end >= chapter_limit ? chapter_limit : position >= bookmark_end ? 0 : bookmark_end < next ? bookmark_end : next;
+        plan_phrases(phrase_side, next, is_last ? 0 : compute_chapter_length(end - next));   /* where the last chapter's were */
+        begin_ingesting(position, length);
+        best_blocks_first_row = first_upper_row;
+        oldest_upper_row = is_first && !is_resumed && !first_upper_row ? 0 : position + first_upper_row;
+        page_expert_task[0] = page_expert_task[1] = nil;
+        const int page_count = plan_pages(position, length, is_last);
+        for (int page = 0, sent = 0; page < page_count && !is_stopped; page++) {
+            for (; sent < page_count && may_be_sent_ahead(sent, page); sent++)
+                send_first_part(sent, position, first_upper_row, bookmark_position);
+            if (!page_plan[page].first_row) {
+                if (display_listener)
+                    display_listener(display_listener_context, "prefill_display", position + length * page / page_count, text_end);
+                is_stopped = is_stop_wanted && is_stop_wanted(stop_wanted_context);
             }
-            const int l = todo[i].l, off = todo[i].off, k = todo[i].k;
-            if (!off) { if (tell_shown) tell_shown(tell_shown_to, "prefill_display", at + many * i / todo_n, end); stopped = stop_asked && stop_asked(stop_from); }
-            if (!todo[i].whole || stopped) continue; if (tile_begun > 0) breathe(tile_begun); tile_begun = clock_ms(); tile_wait(tile_names[i & 1]); use_set(i & 1); ms_first += 1e3 * (tile_names[i & 1].GPUEndTime - tile_names[i & 1].GPUStartTime); if (tile_done[i & 1]) ms_second += 1e3 * (tile_done[i & 1].GPUEndTime - tile_done[i & 1].GPUStartTime); tiles_read++;
-            double c_ = clock_ms(), c2; tile_flag = flag_said + 1; if (!read_all && at + off + k > exact_to) read_rule(l, k, w, at + off, end, off / ROWS_T); c2 = clock_ms(); ms_part[0] += c2 - c_; c_ = c2; tile_serve(l, k); c2 = clock_ms(); ms_part[1] += c2 - c_; c_ = c2; tend(); c2 = clock_ms(); ms_part[2] += c2 - c_; c_ = c2; if (l + 1 < LAYERS) tile_experts(l, off, k);   tile_done[i & 1] = run; post(); c2 = clock_ms(); ms_part[3] += c2 - c_; c_ = c2;
-            if (todo[i].ahead) read_ahead(l + 1, k, w, at + off, end, off / ROWS_T); c2 = clock_ms(); ms_part[4] += c2 - c_; memory_look(i & 1);
+            if (!page_plan[page].is_complete || is_stopped)
+                continue;
+            if (page_begun > 0)
+                reduce_gpu_power(page_begun);
+            page_begun = current_milliseconds();
+            send_second_part(page, position);
         }
-        id<MTLCommandBuffer> end_ = run; post(); tile_wait(end_); use_set(0); orders_gone(); if (stopped) break;
-        if (hold) {
-
-            const int bank=at?20:0;
-            for (int l=0;l<20;l++) {
-                uint16_t *dst=&mark[MARKS-1].kv[bank+l][0][0];
-                const uint32_t *src=at_(staging)+l*WINDOW*KEYVALUE;
-                for (int j=0;j<WINDOW*KEYVALUE;j++)dst[j]=(uint16_t)(src[j]>>16);
-            }
-            mark[MARKS-1].at=0;
-            if (hold&1) memcpy(mark[MARKS-1].pool,(uint8_t*)at_(staging)+sizeof mark[MARKS-1].span,sizeof mark[MARKS-1].pool);
-            if (at) { now_talk->last_tile=hold; now_talk->last_offset=offset+hold-at; }
-            else now_talk->interior=hold;
+        finish_gpu_tasks();
+        select_page_buffers(0);
+        if (is_stopped)
+            break;
+        if (bookmark_position)
+            store_page_bookmark(position > 0, bookmark_position, offset + bookmark_position - position);
+        for (int row = first_upper_row; is_last && row < length; row += ROWS_PER_EVALUATION) {
+            const int first = length - row < 2 ? length - 2 : row, count = length - first < ROWS_PER_EVALUATION ? length - first : ROWS_PER_EVALUATION;
+            show_rows_to_small_model(position + first, count, first - first_upper_row);
+            send_gpu_task();
         }
-        if (last && d_on) for (int r = seen; r < many; r += 6) {
-            if (many - r < 2) r = many - 2; const int k = many - r < 6 ? many - r : 6; draft_learns(at + r, k, r - seen); post();
-        }
-        end_ = run; post(); tile_wait(end_); orders_gone();
-        if (!last && (due || (may_pause && !pictures && line_length()))) n = done + many;
+        finish_gpu_tasks();
+        position = next;
+        is_paused = !is_last && may_pause && !picture_count && number_of_waiting_conversations();
     }
-    in_tiles = false; ng_n[0] = ng_n[1] = 0; open_layer = LAYERS; box_ticket = flag_said / 2 + 1; return stopped ? -1 : at;
-}
-static double wide_gpu[5];
-static void wide_rows(int at, int n) {
-    ng_text = history; ng_now ^= 1; stretch_words(ng_now, at, n); ng_n[ng_now ^ 1] = 0; for (int r = 0; r < n; r++) { row_into(at + r, (float *)at_(c_streams) + (uint64_t)r * STATE); ngram_next(); }
-    memory_look(-1); in_tiles = true; list_base = 0; tile_sees = false; use_set(0); const double begun = clock_ms(); for (int r = 0; r < ROWS; r++) row_worth[r] = 1, row_reach[r] = wide_worth;
-    static id<MTLCommandBuffer> before; before = nil;
-    for (int l = 0; l < LAYERS; l++) {
-        if (l == 1 || l == 14) while (ng_have[ng_now][l == 14] < n) { tend(); ngram_next(); }
-        if (d_on && l >= 37) draft_take(c_streams, l, 0, 0, n);
-        tile_first(l, at, 0, n, false); tile_second(l, at, 0, n, false); id<MTLCommandBuffer> names = run; post(); tile_wait(names); wide_gpu[0] += 1e3 * (names.GPUEndTime - names.GPUStartTime); if (before) wide_gpu[1] += 1e3 * (before.GPUEndTime - before.GPUStartTime), wide_gpu[2] += 1e3 * (names.GPUStartTime - before.GPUEndTime); wide_gpu[4]++; const double z_ = clock_ms();
-        tile_flag = flag_said + 1; asked_by(l, n, (const int32_t *)at_(picked), (const float *)at_(picked_weight), fminf(1, 8.f / (float)n)); for (int r = 0; r < n && !wait_for_all; r += ROWS) leave_out(l, r, n - r < ROWS ? n - r : ROWS);
-        tile_serve(l, n); tend(); tile_experts(l, 0, n); before = run; post(); wide_gpu[3] += clock_ms() - z_;
-    }
-    id<MTLCommandBuffer> end_ = run; post(); tile_wait(end_); orders_gone(); in_tiles = false; ng_n[0] = ng_n[1] = 0; open_layer = LAYERS; box_ticket = flag_said / 2 + 1; breathe(begun);
+    finish_ingesting();
+    return is_stopped ? -1 : position;
 }
 
-static struct { uint8_t *at; uint64_t bytes, data, many; const uint8_t *list; id<MTLBuffer> b, work; bool open; } eye;
-static uint64_t eye_weight(const char *form, int layer) {
-    char name[80]; const uint64_t c = (uint64_t)snprintf(name, sizeof name, form, layer); uint64_t n; head_at = eye.list; head_end = eye.at + eye.bytes;
-    for (uint64_t k = 0; k < eye.many; k++) { const char *s = head_text(&n); for (uint32_t d = (uint32_t)head_n(4); d; d--) head_n(8); head_n(4); const uint64_t off = head_n(8); if (n == c && !memcmp(s, name, n)) return eye.data + off; }
-    die("the image encoder has no %s", name); return 0;
-}
-static const char *eye_opens(const char *path) {
-    struct stat st; uint64_t n, facts; const int fd = open(path, O_RDONLY); eye.at = fd < 0 || fstat(fd, &st) || st.st_size < 500000000 ? MAP_FAILED : mmap(NULL, eye.bytes = (uint64_t)st.st_size, PROT_READ, MAP_SHARED, fd, 0); if (fd >= 0) close(fd);
-    if (eye.at == MAP_FAILED) { eye.at = NULL; return "the image encoder cannot be read, or it is not complete"; }
-    head_at = eye.at; head_end = eye.at + eye.bytes; if (head_n(4) != 0x46554747 || head_n(4) != 3) { munmap(eye.at, eye.bytes); eye.at = NULL; return "the image encoder is no model file"; }
-    eye.many = head_n(8); for (facts = head_n(8); facts; facts--) head_text(&n), head_skip((uint32_t)head_n(4)); eye.list = head_at;
-    for (uint64_t k = 0; k < eye.many; k++) { head_text(&n); for (uint32_t d = (uint32_t)head_n(4); d; d--) head_n(8); head_n(4); head_n(8); } eye.data = ((uint64_t)(head_at - eye.at) + 31) / 32 * 32; return NULL;
-}
-static place eye_file(uint64_t at) { return (place){eye.b, at}; }
-static void eye_matrix(uint64_t w, uint32_t in, uint32_t out, place x, place y, uint32_t rows) {
-    const struct { int32_t in, one; uint64_t row, all, all2; int32_t one2; uint64_t x0, x1, x2, x3; int32_t out, rows; int16_t r2, r3; } a = {(int32_t)in, 1, in * 2, (uint64_t)in * 2 * out, (uint64_t)in * 2 * out, 1, 4, in * 4, (uint64_t)in * rows * 4, (uint64_t)in * rows * 4, (int32_t)out, (int32_t)rows, 1, 1};
-    K(V_MATRIX); C(0, &a, sizeof a); B(1, eye_file(w), 0); B(2, x, 0); B(3, y, 0); T(8192); G((rows + 31) / 32, (out + 63) / 64, 1, 128, 1, 1);
-}
-static void eye_step(int kernel_, place a, place b, place c, uint32_t wide, uint32_t rows) { const uint32_t v[3] = {wide, rows, 0}; K(kernel_); C(0, v, 12); B(1, a, 0); if (b.b) B(2, b, 0); if (c.b) B(3, c, 0); E(wide, rows, 1, 256); }
-static void eye_norm(uint64_t w, place x, place y, uint32_t rows) { const struct { uint32_t wide, rows; float least; } a = {1024, rows, 1e-6f}; K(V_NORM); C(0, &a, 12); B(1, x, 0); B(2, eye_file(w), 0); B(3, y, 0); T(32); G(rows, 1, 1, 256, 1, 1); }
-static bool look_at(const ds4_image *image, ds4_vision_embedding *out, char *err, size_t n) {
-    if (!eye.open) { say_error(err, n, "vision encoder is not loaded"); return false; } memset(out, 0, sizeof *out); ds4_deepseek4_image_patches p = {0}; if (!ds4_image_preprocess_deepseek41(&p, image, err, n)) return false;
-    const uint32_t high = p.grid_height, wide = p.grid_width, rows = high * wide, made = ((high + 2) / 3) * ((wide + 2) / 3), row[2] = {rows, wide}, grid[3] = {high, wide, made}; uint64_t used = 0; const place none = {nil, 0};
-    static const uint32_t size[13] = {588, 1024, 1024, 3072, 1024, 1024, 1024, 1024, 5632, 2816, 9216, WIDE, WIDE}; place m[13]; for (int i = 0; i < 13; i++) m[i].at = used, used += ((uint64_t)(i < 10 ? rows : made) * size[i] * 4 + 255) / 256 * 256;
-    eye.work = [gpu newBufferWithLength:used options:MTLResourceStorageModeShared]; eye.b = [gpu newBufferWithBytesNoCopy:eye.at length:(eye.bytes + 16383) / 16384 * 16384 options:MTLResourceStorageModeShared deallocator:nil]; float *to = malloc((size_t)made * WIDE * 4);
-    if (!eye.work || !eye.b || !to) { eye.work = eye.b = nil; free(to); ds4_deepseek4_image_patches_free(&p); say_error(err, n, "no memory for the picture"); return false; } for (int i = 0; i < 13; i++) m[i].b = eye.work;
-    memcpy(at_(m[0]), p.patches, (size_t)rows * 588 * 4); place a = m[1], b = m[2]; const place all = m[3], q = m[4], k = m[5], v = m[6], seen = m[7], up = m[8], mid = m[9];
-    eye_step(V_ROUND, m[0], none, none, 588, rows); eye_matrix(eye_weight("vision.patch_embed.proj.weight", 0), 588, 1024, m[0], a, rows); eye_step(V_ADD_BIAS, a, eye_file(eye_weight("vision.patch_embed.proj.bias", 0)), none, 1024, rows); eye_step(V_ROUND, a, none, none, 1024, rows);
-    for (int l = 0; l < 32; l++) {
-        eye_norm(eye_weight("vision.blocks.%d.norm1.weight", l), a, b, rows); eye_step(V_ROUND, b, none, none, 1024, rows); eye_matrix(eye_weight("vision.blocks.%d.attn.wqkv.weight", l), 1024, 3072, b, all, rows);
-        K(V_THREE); C(0, row, 8); B(1, all, 0); B(2, eye_file(eye_weight("vision.blocks.%d.attn.wqkv.bias", l)), 0); B(3, q, 0); B(4, k, 0); B(5, v, 0); G(rows, 16, 1, 32, 1, 1);
-        const struct { uint32_t rows; float scale; } look_ = {rows, .125f}; K(V_LOOK); C(0, &look_, 8); B(1, q, 0); B(2, k, 0); B(3, v, 0); B(4, seen, 0); G(rows, 16, 1, 32, 1, 1); eye_step(V_ROUND, seen, none, none, 1024, rows);
-        eye_matrix(eye_weight("vision.blocks.%d.attn.wo.weight", l), 1024, 1024, seen, b, rows); eye_step(V_BIAS_ADD, b, eye_file(eye_weight("vision.blocks.%d.attn.wo.bias", l)), a, 1024, rows); eye_step(V_ROUND, b, none, none, 1024, rows); post();
-        eye_norm(eye_weight("vision.blocks.%d.norm2.weight", l), b, a, rows); eye_step(V_ROUND, a, none, none, 1024, rows); eye_matrix(eye_weight("vision.blocks.%d.mlp.w1.weight", l), 1024, 5632, a, up, rows); eye_step(V_ROUND, up, none, none, 5632, rows);
-        eye_step(V_SWIGLU, up, mid, none, 2816, rows); eye_matrix(eye_weight("vision.blocks.%d.mlp.w2.weight", l), 2816, 1024, mid, a, rows); eye_step(V_ROUND, a, none, none, 1024, rows); eye_step(V_ADD, a, b, none, 1024, rows); post();
+/* A certain token and a long quotation behind it, through all layers at once. Every row says something of its own here, so the rule of
+   writing decides which experts it gets. Their streams stay in chapter_rows. */
+static void evaluate_many_rows(int position, int rows)
+{
+    const double begun = current_milliseconds();
+    ensure_long_memory(position + rows);
+    begin_ingesting(position, rows);
+    best_blocks_first_row = 0;
+    page_is_picture = false;
+    select_page_buffers(0);
+    for (int row = 0; row < ROWS_PER_EVALUATION; row++) {
+        row_importance[row] = 1;
+        row_reach_probability[row] = many_rows_importance;   /* hardly any of them will be the last one that stands */
     }
-    eye_norm(eye_weight("vision.norm.weight", 0), a, b, rows); eye_step(V_ROUND, b, none, none, 1024, rows); K(V_THREE_BY_THREE); C(0, grid, 12); B(1, b, 0); B(2, m[10], 0); E(9216, made, 1, 256);
-    eye_matrix(eye_weight("aligner.w1.weight", 0), 9216, WIDE, m[10], m[11], made); eye_step(V_GELU, m[11], eye_file(eye_weight("aligner.w1.bias", 0)), m[12], WIDE, made);
-    eye_matrix(eye_weight("aligner.w2.weight", 0), WIDE, WIDE, m[12], m[11], made); eye_step(V_ADD_BIAS, m[11], eye_file(eye_weight("aligner.w2.bias", 0)), none, WIDE, made); eye_step(V_ROUND, m[11], none, none, WIDE, made);
-    id<MTLCommandBuffer> last = run; post(); tile_wait(last); orders_gone(); memcpy(to, at_(m[11]), (size_t)made * WIDE * 4); eye.work = eye.b = nil;
-    *out = (ds4_vision_embedding){.data = to, .token_count = made, .layout = 1, .grid_width = p.llm_grid_width, .grid_height = p.llm_grid_height, .width = image->width, .height = image->height, .content_width = p.content_width, .content_height = p.content_height}; memcpy(out->fingerprint, image->fingerprint, 32);
-    ds4_deepseek4_image_patches_free(&p); return true;
-}
-bool ds4_engine_has_vision(ds4_engine *e) { return eye.open; }
-const char *ds4_pack_vision_file(void) { static char p[1200]; snprintf(p, sizeof p, "%s/vision/DeepSeek-V4.1-Flash-1214-Vision.gguf", pack); struct stat st; return !stat(p, &st) && st.st_size > 500000000 ? p : NULL; }
-const char *ds4_engine_set_vision(ds4_engine *e, const char *path) { const char *wrong = NULL; if (path && *path && !eye.at) wrong = eye_opens(path); eye.open = path && *path && !wrong; return wrong; }
-int ds4_engine_vision_encode_file(ds4_engine *e, const char *p, ds4_vision_embedding *o, char *err, size_t n) { ds4_image i = {0}; if (!ds4_image_decode_file(&i, p, err, n)) return 0; const bool ok = look_at(&i, o, err, n); ds4_image_free(&i); return ok; }
-int ds4_engine_vision_encode_memory(ds4_engine *e, const uint8_t *p, size_t c, ds4_vision_embedding *o, char *err, size_t n) { ds4_image i = {0}; if (!ds4_image_decode_memory(&i, p, c, err, n)) return 0; const bool ok = look_at(&i, o, err, n); ds4_image_free(&i); return ok; }
-void ds4_vision_embedding_free(ds4_vision_embedding *v) { if (v) free(v->data), memset(v, 0, sizeof *v); }
-enum { PICTURE_WORD = 129264 };
-int ds4_prompt_append_vision(ds4_engine *e, ds4_tokens *t, ds4_vision_span *s, ds4_vision_embedding *v, char *err, size_t n) {
-    ds4_deepseek4_image_layout y = {0}; if (!eye.open || !v->data || v->layout != 1) return !say_error(err, n, "invalid vision prompt input"); if (!ds4_deepseek41_image_layout_build(&y, v->grid_height, v->grid_width, err, n)) return 0;
-    const uint16_t *between[5] = {(const uint16_t *)(eye.at + eye_weight("image_start", 0)), NULL, NULL, (const uint16_t *)(eye.at + eye_weight("image_newline", 0)), (const uint16_t *)(eye.at + eye_weight("image_end", 0))}; float *all = malloc((size_t)y.token_count * WIDE * 4); if (!all) die("no memory for a picture");
-    for (uint32_t r = 0, p = 0; r < y.token_count; r++) { float *to = all + (uint64_t)r * WIDE; const uint16_t *b = between[y.types[r]]; if (!b) memcpy(to, v->data + (uint64_t)y.perm[p++] * WIDE, WIDE * 4); else for (int i = 0; i < WIDE; i++) { const uint32_t u = (uint32_t)b[i] << 16; memcpy(to + i, &u, 4); } }
-    free(v->data); v->data = all; v->token_count = y.token_count; v->layout = v->grid_width = v->grid_height = 0; *s = (ds4_vision_span){.token_start = (uint32_t)t->len, .embedding = *v}; for (uint32_t i = 0; i < y.token_count; i++) ds4_tokens_push(t, PICTURE_WORD); memset(v, 0, sizeof *v); ds4_deepseek4_image_layout_free(&y); return 1;
-}
-int ds4_prompt_plan_deepseek41_image(ds4_engine *e, ds4_tokens *t, ds4_vision_span *s, const uint8_t *p, size_t c, const ds4_vision_embedding *known_, char *err, size_t n) {
-    ds4_vision_embedding m = {0}; uint32_t cols, rows; ds4_deepseek4_image_layout y = {0}; if (!eye.open) return 0; if (known_) m = *known_, m.data = NULL, cols = m.grid_width, rows = m.grid_height;
-    else { ds4_image i = {0}; if (!ds4_image_decode_memory(&i, p, c, err, n)) return 0; const int ok = ds4_deepseek41_image_grid(&i, &cols, &rows, err, n); m.width = i.width; m.height = i.height; memcpy(m.fingerprint, i.fingerprint, 32); ds4_image_free(&i); if (!ok) return 0; }
-    if (!ds4_deepseek41_image_layout_build(&y, rows, cols, err, n)) return 0; m.token_count = y.token_count; m.layout = m.grid_width = m.grid_height = 0; ds4_deepseek4_image_layout_free(&y); *s = (ds4_vision_span){.token_start = (uint32_t)t->len, .embedding = m}; for (uint32_t i = 0; i < m.token_count; i++) ds4_tokens_push(t, PICTURE_WORD); return 1;
-}
-int ds4_chat_append_multimodal_message(ds4_engine *e, ds4_tokens *t, const char *role, const char *const *parts, ds4_vision_embedding *v, size_t c, ds4_vision_span *s, char *err, size_t n) {
-    if (!c) { ds4_chat_append_message(e, t, role, parts[0]); return 1; } const bool tool = !strcmp(role, "tool") || !strcmp(role, "function"); if (!tool && strcmp(role, "user")) return !say_error(err, n, "multimodal messages require a supported user or tool role");
-    const int was = t->len; ds4_tokens_push(t, USER); if (tool) words("<tool_result>", 13, t);
-    for (size_t i = 0; i <= c; i++) {
-        const char *x = parts[i] ?: ""; if (tool) tool_words(x, t); else words(x, strlen(x), t); if (i == c) break;
-        if (!ds4_prompt_append_vision(e, t, &s[i], &v[i], err, n)) { for (size_t j = 0; j < i; j++) v[j] = s[j].embedding, memset(&s[j], 0, sizeof s[j]); t->len = was; return 0; }
+    for (int layer = 0; layer < LAYERS; layer++) {
+        prepare_phrases_for_layer(layer, rows);
+        if (layer >= 37)
+            give_rows_to_small_model(chapter_rows, layer, 0, (uint32_t)rows);
+        append_page_attention(layer, position, 0, rows, false);
+        append_page_router(layer, position, 0, rows, false);
+        const id<MTLCommandBuffer> first_part = gpu_task;
+        send_gpu_task();
+        wait_for_gpu_task(first_part);
+        page_signal = gpu_flag_value + 1;
+        remember_demand(layer, rows, (const int *)cpu_address(chosen_experts), (const float *)cpu_address(chosen_weights), fminf(1, 8.f / (float)rows));
+        for (int row = 0; row < rows && !every_expert_required; row += ROWS_PER_EVALUATION)
+            choose_experts_for_rows(layer, row, rows - row < ROWS_PER_EVALUATION ? rows - row : ROWS_PER_EVALUATION);
+        bring_experts_for_page(layer, rows);
+        collect_deliveries_for_page();
+        append_page_experts(layer, 0, rows);
+        send_gpu_task();
     }
-    if (tool) words("</tool_result>", 14, t); return 1;
+    finish_gpu_tasks();
+    finish_ingesting();
+    reduce_gpu_power(begun);
 }
 
-struct ds4_engine { int open; };
-static struct ds4_engine the_engine;
-static draw_rule rule_now(void){return (draw_rule){temperature,top_p,min_p,shy,top_k};}
-static place ring_of(int i) { return i<LAYERS ? window_kv[i] : d_window[i-LAYERS]; }
-static int rows_at(int n) { return n<WINDOW?n:WINDOW; }
-static void transfer_mark(int m,bool load) {
-    const int n=mark[m].at, rows=rows_at(n);
-    for(int i=0;i<MARK_KV;i++) {
+/* ======== PICTURES ======== antirez's encoder: 32 layers over pieces of 14 x 14 points; three by three pieces become one row of
+   the text. Its file is opened and its memory taken only while it looks at a picture. */
 
-        for(int j=0;j<rows;j++){
-            uint32_t *x=at_(ring_of(i))+((n-rows+j)&(RING-1))*KEYVALUE;
-            uint16_t *y=mark[m].kv[i][j];
-            if(load)for(int k=0;k<KEYVALUE;k++)x[k]=(uint32_t)y[k]<<16;
-            else for(int k=0;k<KEYVALUE;k++)y[k]=(uint16_t)(x[k]>>16);
-        }
+/* Where a matrix of the encoder lies in its file. */
+static uint64_t find_picture_matrix(const char *form, int layer)
+{
+    char name[80];
+    uint64_t length;
+    snprintf(name, sizeof name, form, layer);
+    header_cursor = picture_encoder.list;
+    header_end = picture_encoder.at + picture_encoder.bytes;
+    for (uint64_t i = 0; i < picture_encoder.many; i++) {
+        const char *text = parse_header_text(&length);
+        const bool is_wanted = is_header_name(text, length, name);
+        for (uint64_t dimensions = parse_header_number(4); dimensions; dimensions--)
+            parse_header_number(8);
+        parse_header_number(4);
+        const uint64_t offset = parse_header_number(8);
+        if (is_wanted)
+            return picture_encoder.data + offset;
     }
-    for(int i=0;i<6;i++){
-        uint8_t *x=(uint8_t*)at_(pool_ring)+(i/2+(i%2)*OWNERS)*(uint64_t)POOL+((n-1)&(RING-2))*2048ull;
-        uint8_t *y=(uint8_t*)mark[m].pool[i];
-        memcpy(load?x:y,load?y:x,2048);
-    }
-    if(load){the_session.seen=first_cut=n;oldest=0;}
-}
-static int mark_here(void) {
-    int m=-1; double least=INFINITY;
-    for(int i=0;i<MARKS-1&&m<0;i++) if(mark[i].at==history_n||!mark[i].at)m=i;
-    if(m<0) for(int i=0;i<MARKS-1;i++){
-        int before=0, behind=history_n; for(int j=0;j<MARKS-1;j++) if(mark[j].at<mark[i].at)before=mark[j].at>before?mark[j].at:before; else if(mark[j].at>mark[i].at&&mark[j].at<behind)behind=mark[j].at;
-        const double missed=(mark[i].at-before)*log((history_n-mark[i].at+64.)/(history_n-behind+64.)); if(missed<least)least=missed,m=i;
-    }
-    mark[m].at=history_n;transfer_mark(m,false);return m;
-}
-static int go_back(int n) {
-    now_talk->stopped_at = 0;
-    if (n <= now_talk->branched_at) now_talk->branched_at=0;
-    if (n < now_talk->last_tile) now_talk->last_tile=0;
-    if (n < now_talk->interior) now_talk->interior = 0;
-    int best=-1;
-    for(int i=0;i<MARKS;i++){
-        if(mark[i].at>n)mark[i].at=0;
-        else if(mark[i].at && (best<0||mark[i].at>mark[best].at))best=i;
-    }
-    if(n>=first_cut)return n;
-    if(best<0){first_cut=oldest=the_session.seen=0;return 0;}
-    odds_n=0;transfer_mark(best,true);return mark[best].at;
-}
-static void written_through(int end) {
-
-    if(first_cut<end-(RING-WINDOW))first_cut=end-(RING-WINDOW);
-}
-static void known_words(int from) { said.len = from < said.len ? from : said.len; for (int i = said.len; i < history_n; i++) ds4_tokens_push(&said, history[i]); }
-static void let_others(const ds4_session *s, double piece_ms);
-uint64_t ds4_session_rows_read(ds4_session *s) { return ((talk *)(void *)s)->logical_rows; }
-static bool read_from(int at, int n, bool resumed, bool may_pause) {
-    const int from=at; const bool again=resumed;
-    if (may_pause && !resumed && at) history_n=at, mark_here();
-    for (;;) {
-        odds_n=0; window_now=WINDOW; way_of_writing=what_is_written(from-1);
-        for (int i=0;i<ROWS;i++) row_worth[i]=row_reach[i]=1;
-        if (n-at<16) break;
-        const double started=clock_ms(); said_from=ds4_aside ? n : his_words(history,n); exact_to = exact_first < n ? exact_first : n; if (ds4_whole) while (exact_to < n && history[exact_to] != USER) exact_to++;
-        at=read_text(history,at,n-at-2,n,resumed,may_pause);
-        if (at<0) {
-            const int tile=now_talk->last_tile ? now_talk->last_tile : now_talk->interior, kept=may_pause && !pictures && tile>=from+!again ? tile : 0;
-            the_session.seen=n+RING; first_cut=n; the_session.live=false; next_sure=-1; odds_n=0;
-            if (kept) { restore_windows(kept); first_cut=kept+1; history_n=now_talk->stopped_at=kept; }
-            else history_n=go_back(from);
-            return false;
-        }
-        if (at==n-2) break;
-
-        the_session.live=false;
-        let_others(&the_session,clock_ms()-started);
-        resumed=true;
-    }
-    if(n-from>HALF_T+2)first_cut=n-2;
-    decides = .03f; for (int k; at < n; at += k) { k = n - at < ROWS ? n - at : ROWS; if (n - at == ROWS + 1) k = ROWS - 1; const int real = k; if (k < 2) history[at + 1] = 0; one_pass(at, k); waits = waited_rows = 0; the_session.row = real - 1; odds_at = at; odds_n = k = real; }
-    decides = 1; now_talk->logical_rows += (uint64_t)(n-from);
-    history_n = n; now_talk->stopped_at = 0; the_session.seen = n + 1; written_through(the_session.seen); the_session.live = true; next_sure = -1; return true;
-}
-static int go_back(int n);
-static bool read_on(int at,int n) { if (at && now_talk->stopped_at) at = go_back(at); return read_from(at,n,false,false); }
-
-static talk *inside, *at_work = &first_talk; static int deep; static void turn_to(const ds4_session *s), nobody(void);
-static void visit_over(talk **was) { now_talk = *was; }
-int (*ds4_me)(void); void (*ds4_sleep)(void), (*ds4_wake)(int);
-static struct { talk *t; int task; } turns[TALKS]; static int turns_n; static int line_first(void);
-static void gpu_free(void) {
-    inside = NULL; if (!ds4_wake) return; if (!turns_n) { const int w = line_first(); if (w >= 0) ds4_wake(w); return; }
-    inside = turns[0].t; const int w = turns[0].task; memmove(turns, turns + 1, sizeof *turns * (size_t)--turns_n); ds4_wake(w);
-}
-static void turn_over(int *x) { if (!--deep) gpu_free(); }
-static int turn_of(const ds4_session *s) {
-    if (inside && (const void *)inside != s && ds4_sleep) { if (turns_n == TALKS) die("too many wait for the GPU"); turns[turns_n].t = (talk *)(uintptr_t)s; turns[turns_n++].task = ds4_me(); while ((const void *)inside != s) ds4_sleep(); }
-    inside = (talk *)(uintptr_t)s; deep++; turn_to(s); return 0;
-}
-#define VISIT(s) talk *was_ __attribute__((cleanup(visit_over))) = now_talk; now_talk = (talk *)(uintptr_t)(s)
-#define TURN(s) int turn_ __attribute__((cleanup(turn_over))) = turn_of(s)
-const ds4_tokens *ds4_session_tokens(ds4_session *s) { VISIT(s); return &said; }
-int ds4_session_pos(ds4_session *s) { VISIT(s); return history_n; }
-int ds4_session_ctx(ds4_session *s) { return s->ctx; }
-int ds4_session_common_prefix(ds4_session *s, const ds4_tokens *p) { VISIT(s); int i = 0; while (i < history_n && i < p->len && history[i] == p->v[i]) i++; return i; }
-bool ds4_session_checkpoint_valid(const ds4_session *s) { VISIT(s); return history_n > 0; }
-void ds4_session_invalidate(ds4_session *s) { TURN(s);
-    prefix_only(0);now_talk->branched_at=now_talk->interior=now_talk->last_tile=now_talk->stopped_at=history_n=said.len=pictures=first_cut=oldest=s->seen=0;
-    for(int i=0;i<MARKS;i++)mark[i].at=0;
-    s->live=false;next_sure=-1;odds_n=0;
-}
-void ds4_session_rewind(ds4_session *s,int n){ TURN(s);
-    if(n>=history_n)return;
-    if(n<=0){ds4_session_invalidate(s);return;}
-    while(pictures&&picture[pictures-1].at>=n)pictures--;
-    if (n >= odds_at && n < odds_at + odds_n && n >= first_cut) {
-        go_back(n); words_back(history_n, n); given_back += (uint64_t)(history_n - n); history_n = n; next_sure = -1; s->live = n > odds_at; s->row = n - odds_at - 1; known_words(n); return;
-    }
-    odds_n=0;const int owner=own_from<n?own_from:n;int from=go_back(n);
-    s->live=false;next_sure=-1;
-    int seam=now_talk->last_tile;
-    if (!seam || n<seam+HALF_T+2) seam=now_talk->interior;
-    if (!pictures && seam>from && n>=seam+HALF_T+2) { restore_windows(seam);from=seam; }
-    else seam=0;
-    if(from<n){
-        prefix_only(from);
-        for(int i=0;i<pictures;i++)if(picture[i].at+picture[i].n>from&&!picture[i].rows){history_n=from;known_words(from);return;}
-        history_n=from;
-        if(!read_from(from,n,seam!=0,false)){prefix_only(history_n);known_words(0);return;}
-    }
-    history_n=n;prefix_only(n);if(from<n){own_from=owner;bare_n=0;memset(bare_last,0,sizeof bare_last);listings_noted(0,owner);}known_words(n);
-}
-static void odds_wanted(const ds4_session *s) { if (s->live) return; TURN(s); if (history_n) read_on(history_n - 1, history_n); }
-
-int ds4_session_interior(ds4_session *s, int common, int count) {
-    VISIT(s);
-
-    if (!pictures && count > 0 && common == count && count == own_from && count < history_n) {
-        if (count >= first_cut) return count;
-        for (int i = 0; i < MARKS; i++) if (mark[i].at == count) return count;
-    }
-    int seam=now_talk->last_tile;
-    if (!seam || common<seam || count<=seam+HALF_T+2) seam=now_talk->interior;
-    if (!seam || pictures || common<seam || count<=seam+HALF_T+2 || common>=first_cut) return 0;
-    for (int i=0;i<MARKS;i++) if (mark[i].at>=seam && mark[i].at<=common) return 0;
-    return seam;
-}
-
-int ds4_session_reach(ds4_session *s, int common, int count) {
-    int to = ds4_session_interior(s, common, count); VISIT(s); if (!now_talk->stopped_at && common >= first_cut) return common;
-    for (int i = 0; i < MARKS; i++) if (mark[i].at <= common && mark[i].at > to) to = mark[i].at;
-    return to;
-}
-
-static struct { int to, from, n; } taken[256]; static int taken_n, taken_end, take_least = 1024; static uint64_t rows_taken; static typeof(mark[0]) *taken_mark; static uint8_t *taken_rows[OWNERS][2]; static talk *taken_for;
-static int taken_begins(const ds4_tokens *p, int common) {
-    if (pictures || !take_least || p->len + take_least > history_n || (taken_for && taken_for != now_talk)) return 0; int m = -1, best = 0; taken_n = 0;
-    for (int below = history_n + 1; best < 24; below = mark[m].at) {
-        m = -1; best = 0; for (int i = 0; i < MARKS - 1; i++) if (mark[i].at < below && mark[i].at > common + take_least && (m < 0 || mark[i].at > mark[m].at)) m = i; if (m < 0) return 0;
-        for (int x = p->len, e = mark[m].at, k; x > common + take_least; x--) { for (k = 0; k < 256 && p->v[x - 1 - k] == history[e - 1 - k]; k++); if (k > best) best = k, taken_end = x; }
-    }
-    int i = taken_end, j = mark[m].at;
-    while (taken_n < 256) {
-        int n = 0; while (n < i - common && n < j && p->v[i - 1 - n] == history[j - 1 - n]) n++;
-        if (n) taken[taken_n++] = (typeof(taken[0])){i - n, j - n, n}; i -= n; j -= n; if (i < common + 16) break;
-        int d = 1; for (; d < 16384 && d < j - 16; d++) if (!memcmp(history + j - d - 16, p->v + i - 16, 64)) break;
-        if (d >= 16384 || d >= j - 16 || (j - d - i & 1)) break; j -= d;
-    }
-    if (!taken_n || (taken[0].from - taken[0].to & 1) || taken_end - i < take_least) return 0;
-    taken_mark = malloc(sizeof *taken_mark); *taken_mark = mark[m]; taken_for = now_talk; j = taken[taken_n - 1].from;
-    for (int o = 0; o < OWNERS; o++) for (int x = 0; x < 2; x++) { const size_t first = o == 3 ? j : j >> 1, z = o == 3 ? mark[m].at : (mark[m].at + 1) >> 1, b = x ? 2 * INDEX : 2 * KEYVALUE; taken_rows[o][x] = malloc((z - first) * b); memcpy(taken_rows[o][x], (uint8_t *)at_(x ? long_index[o] : long_kv[o]) + first * b, (z - first) * b); }
-    return i;
-}
-static void row_turned(float *x, int by, const float *speed) { for (int a = 0; a < 32; a++) { const double t = -(double)by * speed[a]; const float c = (float)cos(t), s = (float)sin(t), re = x[2 * a], im = x[2 * a + 1]; x[2 * a] = re * c - im * s; x[2 * a + 1] = re * s + im * c; } }
-static void taken_done(void) { free(taken_mark); taken_mark = NULL; for (int o = 0; o < 2 * OWNERS; o++) free(taken_rows[o / 2][o & 1]), taken_rows[o / 2][o & 1] = NULL; taken_for = NULL; }
-static void rows_moved(void) {
-    float x[64], turned[64]; const int below = taken[taken_n - 1].from;
-    for (int s = taken_n - 1; s >= 0; s--) {
-        const int to = taken[s].to, by = taken[s].from - to, n = taken[s].n; for (int a = 0; a < 32; a++) turned[2 * a] = 1, turned[2 * a + 1] = 0; row_turned(turned, by, speed_far);
-        for (int o = 0; o < OWNERS; o++) for (int r = o == 3 ? to : to >> 1, z = o == 3 ? to + n : (to + n + 1) >> 1, d = o == 3 ? by : by / 2; r < z; r++) for (int j = 0; j < 2; j++) {
-            const int wide = j ? INDEX : KEYVALUE; __fp16 *y = (__fp16 *)at_(j ? long_index[o] : long_kv[o]) + (size_t)r * wide; memcpy(y, taken_rows[o][j] + (size_t)(r + d - (o == 3 ? below : below >> 1)) * wide * 2, 2 * (size_t)wide); y += wide - 64;
-            for (int a = 0; a < 64; a += 2) { const float re = y[a], im = y[a + 1]; y[a] = re * turned[a] - im * turned[a + 1]; y[a + 1] = re * turned[a + 1] + im * turned[a]; }
-        }
-        rows_taken += (uint64_t)n;
-    }
-    const int by = taken[0].from - taken[0].to; for (int i = 0; i < MARK_KV; i++) for (int j = 0; j < WINDOW; j++) {
-        uint16_t *y = taken_mark->kv[i][j] + KEYVALUE - 64; for (int a = 0; a < 64; a++) { const uint32_t b = (uint32_t)y[a] << 16; memcpy(x + a, &b, 4); } row_turned(x, by, i < LAYERS ? speeds(i) : speed_near);
-        for (int a = 0; a < 64; a++) { uint32_t b; memcpy(&b, x + a, 4); b += 0x7fff + (b >> 16 & 1); y[a] = (uint16_t)(b >> 16); } }
-    history_n = taken_end; const int m = mark_here(); memcpy(mark[m].kv, taken_mark->kv, sizeof mark[m].kv); memcpy(mark[m].pool, taken_mark->pool, sizeof mark[m].pool); transfer_mark(m, true); the_session.live = false; next_sure = -1; odds_n = 0; taken_done();
-}
-static int sync_words(ds4_session *s, const ds4_tokens *p, char *err, size_t n) {
-    if (p->len >= s->ctx) return say_error(err, n, "the text has %d tokens, the context %d", p->len, s->ctx); if (p->len < 1) return say_error(err, n, "nothing to read");
-    int common = ds4_session_common_prefix(s, p);
-    int seam = ds4_session_interior(s, common, p->len);
-    if (seam == p->len) {
-        ds4_session_rewind(s, seam);
-        seam = 0;
-    }
-    if (common == p->len && common == history_n) { odds_wanted(s); return 0; }
-    if (common == p->len) common--;
-    const int take = taken_begins(p, common);
-    int from = common < history_n || !s->live ? go_back(common) : common;
-    if (seam) { restore_windows(seam); from=seam; }
-    const bool cut_text = from < history_n, replaced_message = common < own_from;
-    if (cut_text) prefix_only(from);
-    pending_at = next_sure = -1; history_n = from; for (int i = 0; i < pictures; i++) if (picture[i].at + picture[i].n > from && !picture[i].rows) return say_error(err, n, "the picture has to be looked at again"); memcpy(history + from, p->v + from, sizeof(int) * (size_t)(p->len - from));
-    if (tell_read) tell_read(tell_read_to, "prefill_chunk", from, p->len); known_words(from);
-
-    int fork_at = 0; if (!take && cut_text && !pictures && replaced_message && common < p->len - 1 && common - from > HALF_T + 2) { int k = p->len - 1; while (k > from + HALF_T + 2 && k >= p->len - HALF_T && history[k] != USER) k--; if (k > from + HALF_T + 2 && k < common && history[k] == USER) { if (k == now_talk->branched_at) fork_at = k; now_talk->branched_at = k; } }
-    if ((from < (take ? take : p->len) && !read_from(from, take ? take : fork_at ? fork_at : p->len, seam != 0, true)) || (take && (rows_moved(), history_n < p->len) && !read_from(history_n, p->len, false, true)) || (fork_at && !read_from(fork_at, p->len, false, true))) { if (taken_for == now_talk) taken_done(); prefix_only(history_n); known_words(0); say_error(err,n,"interrupted"); return DS4_SESSION_SYNC_INTERRUPTED; }
-    known_words(from); if (common > from) prefix_only(common); for (int i = common; i < history_n; i++) word_noted(i, NULL); listings_noted(common, history_n); own_from = history_n; mark_here(); if (tell_read) tell_read(tell_read_to, "prefill_chunk", p->len, p->len); return 0;
-}
-int ds4_session_sync_multimodal(ds4_session *s, const ds4_tokens *p, const ds4_vision_span *v, size_t c, char *err, size_t n) { TURN(s);
-    if (c > PICTURES) return say_error(err, n, "more than %d pictures", PICTURES); int same = 0; while (same < pictures && same < (int)c && picture[same].at == (int)v[same].token_start && picture[same].n == (int)v[same].embedding.token_count && !memcmp(picture[same].sign, v[same].embedding.fingerprint, 32)) same++;
-    int other = same < pictures ? picture[same].at : INT32_MAX; if (same < (int)c && (int)v[same].token_start < other) other = (int)v[same].token_start; if (other < history_n) ds4_session_rewind(s, other);
-    pictures = (int)c; for (size_t i = 0; i < c; i++) { picture[i].at = (int)v[i].token_start; picture[i].n = (int)v[i].embedding.token_count; picture[i].rows = v[i].embedding.data; memcpy(picture[i].sign, v[i].embedding.fingerprint, 32); }
-    const int wrong = sync_words(s, p, err, n); for (int i = 0; i < pictures; i++) picture[i].rows = NULL; return wrong;
-}
-int ds4_session_sync(ds4_session *s, const ds4_tokens *p, char *err, size_t n) { TURN(s); return ds4_session_sync_multimodal(s, p, NULL, 0, err, n); }
-static void ways_of_drawing(float t, int k, float p, float m) { temperature = t; top_k = k; top_p = p <= 0 ? 1 : p; min_p = m; }
-static const float *odds_now(void) { return odds_rows() + (uint64_t)the_session.row * WORDS; }
-int ds4_session_argmax_excluding(ds4_session *s, int not_) { odds_wanted(s); VISIT(s); const float *o = shyly(odds_now(), 0, -1); int b; for (;;) { b = -1; for (int i = 0; i < WORDS; i++) if (i != not_ && (b < 0 || o[i] > o[b])) b = i; if (!history_n || !echo_of(history[history_n - 1], b)) return b; o = exclude_score(o, b); } }
-int ds4_session_argmax(ds4_session *s) { VISIT(s); return ds4_session_argmax_excluding(s, -1); }
-int ds4_session_sample(ds4_session *s, float t, int k, float p, float m, uint64_t *rng) { odds_wanted(s); VISIT(s);
-    ways_of_drawing(t,k,p,m);
-    if(next_sure>=0){
-
-        const draw_rule want=rule_now();
-        if(!memcmp(&want,&extra_rule,sizeof want))return next_sure;
-        pending_at=next_sure=-1;
-    }
-    cut c=answer_space; if (rng && *rng) dice = *rng; const float *z = cut_behind(shyly(odds_now(), 0, -1), history_n ? history[history_n - 1] : -1, &c); pending_at = -1; circle_held(history_n, z, &c); float x = throw_dice();
-    if (rng) *rng = dice; for (int i = 0; i < c.n; i++) if ((x -= c.p[i]) <= 0) return c.id[i]; return c.id[c.n - 1];
-}
-int ds4_session_eval(ds4_session *s, int w, char *err, size_t n) { TURN(s); if (history_n + 2 >= s->ctx) return say_error(err, n, "the context is full");
-    if (history_n >= odds_at && history_n < odds_at + odds_n && history[history_n] == w) { record_cost(history_n, nats[history_n]); s->row = history_n++ - odds_at; s->live = true; next_sure = -1; asked_again++; known_words(history_n - 1); return 0; }
-    odds_wanted(s); const float *z = odds_now(); if (w != next_sure) pending_at = -1; history[history_n] = w; word_noted(history_n, history_n ? z : NULL); read_on(history_n, history_n + 1); known_words(history_n - 1); return 0; }
-static int first_word(ds4_session *s, int first) {
-    const int at = history_n, old = at > odds_at && at < odds_at + odds_n && history[at] == first ? at - odds_at : 0; history[at] = first; if (first != next_sure) pending_at = -1; word_noted(at, at ? odds_rows() + (uint64_t)s->row * WORDS : NULL); return old;
-}
-static int words_out(ds4_session *s, int at, int got, int written, int eos, uint64_t *rng, int *out) {
-    history_n = at + got; if (written) s->seen = at + written; written_through(s->seen); s->row = last_row; s->live = true; next_sure = history[history_n]; extra_rule = rule_now(); if (rng) *rng = dice;
-    memcpy(out, history + at, sizeof(int) * (size_t)got); for (int i = 0; i < got; i++) if (out[i] == eos) { ds4_session_rewind(s, at + i + 1); known_words(at); return i + 1; } known_words(at); return got;
-}
-static int room_for_words(const ds4_session *s, int most, int cap) { int r = s->ctx - history_n - 8; if (most < r) r = most; return cap < r ? cap : r; }
-static void round_alone(ds4_round *x, char *err, size_t n) { ds4_session *const s = x->session; TURN(s);
-    const int room_ = room_for_words(s, x->most, x->cap); if (room_ < 1) { say_error(err, n, "the context is full"); x->got = -1; return; }
-    if (!s->live && history_n) read_on(history_n - 1, history_n); ways_of_drawing(x->temperature, x->top_k, x->top_p, x->min_p); if (x->rng && *x->rng) dice = *x->rng;
-    const int at = history_n, old = first_word(s, x->first), got = old ? rows_again(old, room_) : round_of_words(at, room_); x->got = words_out(s, at, got, old ? 0 : open_rows, x->eos, x->rng, x->out);
-}
-
-static uint64_t rounds_shared, rows_shared;
-static int rounds_of(ds4_round **q, int count, char *err, size_t n) {
-    static int first_one; int wrong = 0;
-    for (int from = 0; from < count; from += ROWS) {
-        const int m = count - from < ROWS ? count - from : ROWS; static set_out b[ROWS]; static ds4_round *of[ROWS]; static int olds[ROWS]; int going = 0, row = 0;
-        if (m == 1) { inside = (talk *)q[from]->session; round_alone(q[from], err, n); continue; }
-        first_one++; static const int *copies[ROWS]; static int many[ROWS], kinds[ROWS];
-        for (int i = 0; i < m; i++) {
-            ds4_round *x = q[from + (i + first_one) % m]; ds4_session *s = x->session; inside = (talk *)s; now_talk = inside;
-            const int room_ = room_for_words(s, x->most, x->cap); if (room_ < 1) { wrong = say_error(err, n, "the context is full"); x->got = -1; continue; }
-            if (!s->live && history_n) { turn_to(s); read_on(history_n - 1, history_n); } ways_of_drawing(x->temperature, x->top_k, x->top_p, x->min_p); if (x->rng && *x->rng) dice = *x->rng;
-            const int at = history_n, old = first_word(s, x->first); if (old) { x->got = words_out(s, at, rows_again(old, room_), 0, x->eos, x->rng, x->out); continue; }
-            way_of_writing = what_is_written(at); look_for_circles(at); int c, kind; const int *copy_ = copy_at(at, room_, &c, &kind);
-            if (c > 5) { turn_to(s); const int got = wide_round(at, copy_, c, kind); x->got = words_out(s, at, got, open_rows, x->eos, x->rng, x->out); continue; }
-            b[going].at = at; b[going].dice = dice; b[going].way = way_of_writing; copies[going] = copy_; many[going] = c; kinds[going] = kind; olds[going] = room_; of[going++] = x;
-        }
-        if (!going) continue; nobody(); int way = 0; whose_n = 0;
-        for (int i = 0; i < going; i++) {
-            ds4_round *x = of[i]; now_talk = inside = (talk *)x->session; ways_of_drawing(x->temperature, x->top_k, x->top_p, x->min_p); dice = b[i].dice; way_of_writing = b[i].way; if (way_of_writing > way) way = way_of_writing;
-            const int left = ROWS - row - (going - i - 1) * (ROWS / going), most_ = many[i] || going == 1 || (going == 2 && !way_of_writing) ? left : 1;
-            b[i] = round_begins(b[i].at, olds[i], row, most_, copies[i], many[i], kinds[i], going == 1, false); rows_of(b[i].at, b[i].k); row += b[i].k;
-        }
-        const double t0 = clock_ms(); way_of_writing = way; rows_pass(); memset(row_inside, 0, sizeof row_inside); memcpy(lacks_, row_lacks, sizeof lacks_); ms_check += clock_ms() - t0; rounds++; rounds_shared += going > 1; rows_shared += going > 1 ? (uint64_t)row : 0;
-        for (int i = 0; i < going; i++) memcpy(((talk *)of[i]->session)->odds_kept[0], (const float *)at_(out_odds) + (uint64_t)b[i].row * WORDS, (size_t)b[i].k * WORDS * 4);
-        for (int i = 0; i < going; i++) {
-            nobody(); ds4_round *x = of[i]; ds4_session *s = x->session; now_talk = inside = (talk *)s; ways_of_drawing(x->temperature, x->top_k, x->top_p, x->min_p); dice = b[i].dice; s->row = 0; s->live = false; open_rows = b[i].k < 2 ? 2 : b[i].k;
-            const int got = round_ends(&b[i], now_talk->odds_kept[0], false, false); x->got = words_out(s, b[i].at, got, open_rows, x->eos, x->rng, x->out);
-        }
-        nobody();
-    }
-    return wrong;
-}
-
-enum { WANTS = -2 };
-static ds4_round *line[TALKS]; static int line_n, talks_open; static char line_err[200];
-void (*ds4_yield)(void);
-static void line_served(void) {
-    static ds4_round *q[TALKS]; const int n = line_n; talk *const was = inside; memcpy(q, line, sizeof *q * (size_t)n); line_n = 0; if (!deep++) inside = (talk *)q[0]->session;
-    rounds_of(q, n, line_err, sizeof line_err); for (int i = 0; i < n && ds4_wake; i++) ds4_wake(q[i]->task); if (--deep) inside = was; else gpu_free();
-}
-static int line_first(void) { return line_n ? line[0]->task : -1; }
-int ds4_session_eval_speculative(ds4_session *s, int first, int most, int eos, float t, int k, float p, float m, uint64_t *rng, int *out, int cap, char *err, size_t n) {
-    ds4_round me = {.session = s, .first = first, .most = most, .eos = eos, .top_k = k, .temperature = t, .top_p = p, .min_p = m, .rng = rng, .out = out, .cap = cap, .got = WANTS, .task = ds4_me ? ds4_me() : 0}; line[line_n++] = &me; ((talk *)s)->wrote_at = clock_ms();
-    while (me.got == WANTS) { if (inside) { ds4_sleep(); continue; } if (talks_open > 1 && ds4_yield) { ds4_yield(); if (me.got != WANTS || inside) continue; } line_served(); }
-    if (me.got < 0) say_error(err, n, "%s", line_err); return me.got;
-}
-int ds4_sessions_eval_rounds(ds4_round *q, int count, char *err, size_t n) { static ds4_round *each[TALKS]; if (count > TALKS) return say_error(err, n, "too many conversations"); for (int i = 0; i < count; i++) each[i] = q + i; if (count < 1) return 0; TURN(q[0].session); return rounds_of(each, count, err, n); }
-static int line_length(void) { return line_n + turns_n; }
-static bool others_write(void) { if (line_length()) return true; for (int i = 0; i < TALKS && talks_open > 1; i++) if (talk_of[i] && talk_of[i] != now_talk && talk_of[i]->open && clock_ms() - talk_of[i]->wrote_at < 3000) return true; return false; }
-void ds4_read_pieces(int words_) { piece_ = words_ < 256 ? 256 : words_ > STRETCH ? STRETCH : words_ / TILE * TILE; }
-static void let_others(const ds4_session *s, double piece_ms) {
-    if (turns_n) {
-        if (line_n) line_served();
-        const int depth=deep; deep=0; gpu_free(); turn_of(s); deep=depth;
-    }
-    const double until=clock_ms()+piece_ms/2;
-    while (line_n && clock_ms()<until) { line_served(); if (ds4_yield) ds4_yield(); }
-    turn_to(s);
-}
-
-enum { SAVED = 0x31343231, SAVED_FORM = 7 };
-static uint64_t saved_bytes(int n,int live) {
-    uint64_t b=32+8+20ull*n+MARK_KV*(uint64_t)rows_at(n)*KEYVALUE*2+sizeof mark[0].pool;
-    for(int o=0;o<OWNERS;o++)b+=(uint64_t)(o==3?n:n/2)*1280;
-    return b+(live?4ull*WORDS:0);
-}
-uint64_t ds4_session_payload_bytes(ds4_session *s) { VISIT(s); return history_n&&!now_talk->stopped_at?saved_bytes(history_n,s->live)+(s->live&&next_sure>=0?sizeof extra_rule:0):0;}
-
-static bool transfer_body(FILE *f,int m,int len,int live,int row,bool load,double *leave){
-#define TRANSFER1341(ptr,n) do{size_t b_=(size_t)(n);if(b_ && (load?fread((ptr),1,b_,f):fwrite((ptr),1,b_,f))!=b_)return false;}while(0)
-    TRANSFER1341(history,len*4ull);
-    TRANSFER1341(nats,len*4ull);
-    TRANSFER1341(evidence,len*4ull);
-    TRANSFER1341(saved_leave,len*8ull);
-    TRANSFER1341(leave,8);
-    for(int i=0;i<MARK_KV;i++)TRANSFER1341(mark[m].kv[i],rows_at(len)*1024ull);
-    TRANSFER1341(mark[m].pool,sizeof mark[m].pool);
-    for(int o=0;o<OWNERS;o++){
-        size_t c=o==3?len:len/2;
-        TRANSFER1341(at_(long_kv[o]),1024*c);TRANSFER1341(at_(long_index[o]),256*c);
-    }
-    if(live)TRANSFER1341(at_(out_odds)+(uint64_t)row*WORDS,WORDS*4);
-#undef TRANSFER1341
-    return true;
-}
-int ds4_session_save_payload(ds4_session *s,FILE *f,char *err,size_t n) { TURN(s);
-    if(!history_n||now_talk->stopped_at)return say_error(err,n,"nothing to save");
-    const int m=mark_here(),open=pending_at==history_n;
-    uint32_t h[8]={SAVED,SAVED_FORM,(uint32_t)history_n,WORDS,s->live,s->live?(uint32_t)(next_sure+1):0,(uint32_t)own_from,open?(uint32_t)(pending_start+1):0};
-    double leave=open?pending_leave:0;
-    if(!h[5])h[1]=6;
-    return fwrite(h,sizeof h,1,f)==1&&transfer_body(f,m,history_n,s->live,s->row,false,&leave)&&(!h[5]||fwrite(&extra_rule,sizeof extra_rule,1,f)==1)?0:say_error(err,n,"the conversation cannot be written: %s",strerror(errno));
-}
-
-static int rebuild_ids(ds4_session *s,FILE *f,uint32_t *h,uint64_t bytes,char *err,size_t n) {
-    uint32_t head=8,count=h[2];
-    if(h[0]==DS4_SESSION_PAYLOAD_MAGIC){
-        head=DS4_SESSION_PAYLOAD_U32_FIELDS;count=h[7];
-        if(bytes<4*head || fread(h+8,4,head-8,f)!=head-8 || h[8]!=40 || h[9]!=512 ||
-           h[10]!=128 || h[11]!=WORDS || ((h[12]&~0x01000000u)-0x413431u)>2)
-            return say_error(err,n,"not a 1214 session");
-    }else if(h[3]!=WORDS)return say_error(err,n,"different session vocabulary");
-    uint64_t used=4ull*(head+(uint64_t)count);
-    if(!count||count>=(uint32_t)s->ctx||bytes<=used||bytes>INT64_MAX||
-       fread(history,4,count,f)!=count || fseeko(f,(off_t)(bytes-used-1),SEEK_CUR) || fgetc(f)==EOF)
-        return say_error(err,n,"cannot read the saved token history");
-    for(uint32_t j=0;j<count;j++)if((unsigned)history[j]>=WORDS)return say_error(err,n,"invalid saved token");
-
-    typeof(tell_shown) display=tell_shown;tell_shown=NULL;
-    const bool ok=read_on(0,(int)count);tell_shown=display;
-    if(!ok){ds4_session_invalidate(s);return DS4_SESSION_SYNC_INTERRUPTED;}
-    for(int j=0;j<history_n;j++)word_noted(j,NULL);
-    listings_noted(0,history_n);own_from=history_n;known_words(0);mark_here();
-    return 0;
-}
-int ds4_session_load_payload(ds4_session *s,FILE *f,uint64_t bytes,char *err,size_t n) { TURN(s);
-    uint32_t h[DS4_SESSION_PAYLOAD_U32_FIELDS];ds4_session_invalidate(s);
-    if(bytes<32||fread(h,32,1,f)!=1)return say_error(err,n,"missing saved session header");
-    if((h[0]==SAVED&&h[1]==1)||(h[0]==DS4_SESSION_PAYLOAD_MAGIC&&h[1]==DS4_SESSION_PAYLOAD_VERSION))
-        return rebuild_ids(s,f,h,bytes,err,n);
-    if(h[0]!=SAVED||(h[1]!=6&&h[1]!=SAVED_FORM)||h[3]!=WORDS||h[2]>=s->ctx||!h[2]||h[4]>1||
-       h[5]>WORDS||h[6]>h[2]||h[7]>h[2]||saved_bytes(h[2],h[4])+(h[1]==SAVED_FORM&&h[5]?sizeof extra_rule:0)!=bytes)
-        return say_error(err,n,"this conversation was saved by another engine");
-    const int len=h[2];double leave;
-    if(!transfer_body(f,0,len,h[4],0,true,&leave))return say_error(err,n,"the saved conversation is cut short");
-    for(int i=0;i<len;i++)if((uint32_t)history[i]>=WORDS||(evidence[i]&0x7fffffffu)>(uint32_t)i)return say_error(err,n,"invalid conversation row");
-    if(h[5]){
-        if(h[1]==6){h[5]=h[7]=0;}
-        else if(fread(&extra_rule,sizeof extra_rule,1,f)!=1)return say_error(err,n,"missing saved sampling rule");
-    }
-    mark[0].at=len;transfer_mark(0,true);
-    history_n=len;own_from=h[6];
-
-    bool tagged=false;
-    for(int i=0;i<len;i++) if(saved_leave[i]<0){tagged=true;break;}
-    if(!tagged) for(int i=0;i<own_from;i++) if(!(evidence[i]&0x7fffffffu))saved_leave[i]=-1;
-    prefix_only(len);listings_noted(0,own_from);known_words(0);
-    s->row=0;odds_n=0;s->live=h[4]!=0;next_sure=(int)h[5]-1;
-    if(h[7]){pending_at=len;pending_start=(int)h[7]-1;pending_leave=leave;}
+    abort_with_message("the image encoder has no %s", name);
     return 0;
 }
 
-static const char *const log_colour[] = {"", "\x1b[90m", "\x1b[32m", "\x1b[33m", "\x1b[36m", "\x1b[33m", "\x1b[90m", "\x1b[32m", "\x1b[31m"};
-bool ds4_log_is_tty(FILE *f) { const int fd = fileno(f); return fd >= 0 && isatty(fd); }
-void ds4_log(FILE *f, ds4_log_type t, const char *form, ...) { va_list v; va_start(v, form); const bool c = t != DS4_LOG_DEFAULT && ds4_log_is_tty(f); if (c) fputs(log_colour[t], f); vfprintf(f, form, v); if (c) fputs("\x1b[0m", f); va_end(v); }
-static void beside_me(char *to, size_t n, const char *name) {
-    const char *r = getenv("DS4_ASSET_ROOT"); char me[2048], real[2048]; uint32_t z = sizeof me; if (r && *r) { snprintf(to, n, "%s/%s", r, name); if (!access(to, R_OK)) return; }
-    if (!_NSGetExecutablePath(me, &z) && realpath(me, real)) { char *s = strrchr(real, '/'); if (s) *s = 0; snprintf(to, n, "%s/%s", real, name); } else snprintf(to, n, "%s", name);
+static GpuLocation picture_matrix(const char *form, int layer)
+{
+    return (GpuLocation){picture_encoder.b, find_picture_matrix(form, layer)};
 }
-static const char *model_file(const char *given) {
-    static char p[2400]; static const char *const name = "DeepSeek-V4.1-Flash-1214.core", *const near_me[] = {"models/deepseek_1214", "../models/deepseek_1214", "../../models/deepseek_1214"}; struct stat s;
-    if (given && !stat(given, &s)) { snprintf(p, sizeof p, "%s", given); if (!S_ISDIR(s.st_mode)) { char *c = strrchr(p, '/'); if (c) *c = 0; else strcpy(p, "."); } strlcat(p, "/", sizeof p); strlcat(p, name, sizeof p); if (!access(p, R_OK)) return p; }
-    for (int i = 0; i < 3; i++) { beside_me(p, sizeof p, near_me[i]); strlcat(p, "/", sizeof p); strlcat(p, name, sizeof p); if (!access(p, R_OK)) return p; } return given;
-}
-int ds4_engine_open(ds4_engine **out, const ds4_engine_options *o) {
-    char kernels[2400]; int longest = o->context_size > o->placement_ctx_hint ? o->context_size : o->placement_ctx_hint; if (longest < 32768) longest = 32768; beside_me(kernels, sizeof kernels, "kernels.metal");
-    const int most = o->ssd_streaming_cache_experts ? (int)o->ssd_streaming_cache_experts : o->ssd_streaming_cache_bytes ? (int)(o->ssd_streaming_cache_bytes / EXPERT) : PLACES;
-    keep_wanted = o->keep_experts; wait_for_all = read_all = o->wait_for_every_expert; if (o->read_quickly) quick_rule = true, read_more = 1; if (o->power_percent >= 1 && o->power_percent < 100) power = o->power_percent; const char *wrong = engine_start(model_file(o->model_path), kernels, longest + 64, most); if (wrong) { fprintf(stderr, "ds4: %s\n", wrong); return 1; } the_engine.open = 1; *out = &the_engine;
-    if (o->directional_steering_attn != 0 || o->directional_steering_ffn != 0) {
-        FILE *d = o->directional_steering_file ? fopen(o->directional_steering_file, "rb") : NULL; own_there = d && fread(at_(own_ways), 4, LAYERS * WIDE, d) == LAYERS * WIDE; if (d) fclose(d);
-        if (!own_there) { fprintf(stderr, o->directional_steering_file ? "ds4: failed to load directional steering vectors from %s\n" : "ds4: directional steering needs --dir-steering-file\n", o->directional_steering_file); return 1; }
-        own_attn = o->directional_steering_attn; own_ffn = o->directional_steering_ffn; fprintf(stderr, "ds4: directional steering enabled: %s attn=%g ffn=%g\n", o->directional_steering_file, own_attn, own_ffn);
-    }
-    const char *say_[2] = {getenv("DS4_E5B"), getenv("DS4_BLACKFROST")}; for (int i = 0; i < 2; i++) if (say_[i] && *say_[i] && (wrong = i ? ds4_bf_set(say_[i]) : ds4_e5b_set(say_[i]))) { fprintf(stderr, "ds4: %s\n", wrong); return 1; }
-    const bool named = o->vision_path && *o->vision_path; if ((wrong = ds4_engine_set_vision(&the_engine, named ? o->vision_path : ds4_pack_vision_file())) && named) { fprintf(stderr, "ds4: %s\n", wrong); return 1; }
-    return 0;
-}
-int ds4_engine_create_with_gpu_config(ds4_engine **out, const ds4_engine_options *o, const struct ds4_gpu_config *g) { return ds4_engine_open(out, o); }
-void ds4_engine_close(ds4_engine *e) {}
-static size_t kept_rows(void) { return (size_t)(the_session.row + 1 > odds_n ? the_session.row + 1 : odds_n) * WORDS * 4; }
-static void nobody(void) { if (!at_work) return; now_talk = at_work; if (the_session.live) memcpy(now_talk->odds_kept, at_(out_odds), kept_rows()); at_work = NULL; }
-static void turn_to(const ds4_session *s) {
-    if ((const void *)s != (const void *)at_work) { nobody(); now_talk = at_work = (talk *)(uintptr_t)s; if (the_session.live) memcpy(at_(out_odds), now_talk->odds_kept, kept_rows()); gram_next = gram_asked = -1; } now_talk = at_work;
-}
-int ds4_session_create(ds4_session **out, ds4_engine *e, int ctx) {
-    int i = 0; while (i < TALKS && talk_of[i] && talk_of[i]->open) i++; if (i == TALKS) { fprintf(stderr, "ds4: %d conversations at a time are the most\n", TALKS); return 1; } if (ctx > longest_text - 64) { fprintf(stderr, "ds4: the engine was started for %d tokens of context\n", longest_text - 64); return 1; }
-    if (!talk_of[i]) { talk *k = mmap(NULL, sizeof *k, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0); if (k == MAP_FAILED) { fprintf(stderr, "ds4: no memory for one more conversation\n"); return 1; } talk_of[i] = k; }
-    if (!talk_of[i]->laid && !talk_lay(talk_of[i], longest_text)) { fprintf(stderr, "ds4: no memory for one more conversation\n"); return 1; }
-    TURN((ds4_session *)talk_of[i]); the_session = (ds4_session){.ctx = ctx}; ds4_session_invalidate(&the_session); talks_open += !now_talk->open; now_talk->open = true; *out = &the_session; return 0;
-}
-void ds4_session_free(ds4_session *s) { if (!s) return; TURN(s); ds4_session_invalidate(s); talks_open--; now_talk->open = false; }
-void ds4_session_set_progress(ds4_session *s, ds4_session_progress_fn f, void *to) { VISIT(s); tell_read = f; tell_read_to = to; }
-void ds4_session_set_display_progress(ds4_session *s, ds4_session_progress_fn f, void *to) { VISIT(s); tell_shown = f; tell_shown_to = to; }
-void ds4_session_set_cancel(ds4_session *s, ds4_session_cancel_fn f, void *from) { VISIT(s); stop_asked = f; stop_from = from; }
-int ds4_session_distributed_route_ready(ds4_session *s, char *err, size_t n) { return 1; }
-int ds4_session_power(ds4_session *s) { return power; }
-int ds4_session_set_power(ds4_session *s, int p) { if (p < 1 || p > 100) return 1; power = p; return 0; }
-float ds4_session_directional_steering_ffn(ds4_session *s) { return own_ffn; }
-int ds4_session_set_directional_steering_ffn(ds4_session *s, float x) { if (!isfinite(x) || fabsf(x) > 100) return 1; if (x != 0 && !own_there) { fprintf(stderr, "ds4: live FFN steering needs a directional steering vector loaded at startup\n"); return 1; } own_ffn = x; return 0; }
-bool ds4_session_rewrite_requires_rebuild(int live, int canonical, int common) { return live < 0 || canonical < 0 || common < 0 || common > live || common > canonical || common < live; }
-ds4_session_rewrite_result ds4_session_rewrite_from_common(ds4_session *s, const ds4_tokens *p, int common, char *err, size_t n) { TURN(s); return ds4_session_sync(s, p, err, n) ? DS4_SESSION_REWRITE_ERROR : DS4_SESSION_REWRITE_OK; }
-bool ds4_session_rewind_speculative(ds4_session *s,int n){ TURN(s);
-    if(n<=0||n>history_n)return false;
-    ds4_session_rewind(s,n);
-    if(history_n!=n)return false;
-    odds_wanted(s); return s->live;
-}
-static bool same_picture(int i, const ds4_vision_span *v) { return picture[i].n == (int)v->embedding.token_count && !memcmp(picture[i].sign, v->embedding.fingerprint, 32); }
-bool ds4_session_vision_fingerprint_prefix_matches(const ds4_session *s, const ds4_vision_span *v, size_t n) { VISIT(s); if (!history_n || pictures > (int)n) return false; for (int i = 0; i < pictures; i++) if (!same_picture(i, &v[i])) return false; return true; }
-bool ds4_session_vision_prefix_matches(const ds4_session *s, const ds4_vision_span *v, size_t n) { VISIT(s); if (!ds4_session_vision_fingerprint_prefix_matches(s, v, n)) return false; for (int i = 0; i < pictures; i++) if (picture[i].at != (int)v[i].token_start) return false; return pictures == (int)n || (int)v[pictures].token_start >= history_n; }
-bool ds4_session_vision_state_matches(const ds4_session *s, const ds4_vision_span *v, size_t n) { VISIT(s); return pictures == (int)n && ds4_session_vision_prefix_matches(s, v, n); }
-bool ds4_session_rebase_vision_state(const ds4_session *s, ds4_vision_span *v, size_t n) { VISIT(s); if (pictures != (int)n || !ds4_session_vision_fingerprint_prefix_matches(s, v, n)) return false; for (int i = 0; i < pictures; i++) v[i].token_start = (uint32_t)picture[i].at; return true; }
-bool ds4_session_has_vision_state(const ds4_session *s) { VISIT(s); return pictures; }
-void ds4_session_gpu_warmup(ds4_session *s) {}
-void ds4_session_begin_sampling(ds4_session *s, float p) { VISIT(s); if(shown_n && p!=0)pending_at=next_sure=-1; shy = p; while (shown_n) shown[shown_all[--shown_n]] = false; }
-void ds4_session_note_output(ds4_session *s, int w) { VISIT(s); if (shy != 0 && w >= 0 && w < WORDS && !shown[w]) shown[w] = true, shown_all[shown_n++] = w; }
-int ds4_session_argmax_ignoring_eos(ds4_session *s, ds4_think_mode m) { odds_wanted(s); VISIT(s); const float *o = odds_now(); int b = -1; for (int i = 0; i < WORDS; i++) if (!ds4_token_is_stop_for_think_mode(NULL, i, m) && (b < 0 || o[i] > o[b])) b = i; return b; }
-int ds4_session_eval_speculative_argmax_ignoring_eos(ds4_session *s, int first, int most, int eos, ds4_think_mode m, int *out, int cap, char *err, size_t n) { TURN(s); if (most < 1 || cap < 1) return 0; if (ds4_session_eval(s, first, err, n)) return -1; out[0] = first; return 1; }
-bool ds4_session_can_eval_argmax(const ds4_session *s) { return false; }
-int ds4_session_eval_argmax(ds4_session *s, int w, char *err, size_t n) { TURN(s); return ds4_session_eval(s, w, err, n) ? -1 : ds4_session_argmax(s); }
-int ds4_sessions_eval_batch(ds4_decode_item *i, int c, char *err, size_t n) {
-    static ds4_round q[TALKS]; static int out[TALKS]; if (c > TALKS) return say_error(err, n, "too many conversations"); for (int j = 0; j < c; j++) q[j] = (ds4_round){.session = i[j].session, .first = i[j].token, .most = 1, .cap = 1, .eos = -1, .temperature = temperature, .top_k = top_k, .top_p = top_p, .min_p = min_p, .out = out + j};
-    const int wrong = ds4_sessions_eval_rounds(q, c, err, n); for (int j = 0; j < c; j++) { VISIT(i[j].session); next_sure = -1; } return wrong;
-}
-int ds4_sessions_eval_batch_speculative_argmax(ds4_decode_item *i, int c, int (*got)[2], int *many, char *err, size_t n) { if (ds4_sessions_eval_batch(i, c, err, n)) return 1; for (int j = 0; j < c; j++) got[j][0] = i[j].token, many[j] = 1; return 0; }
-int ds4_session_token_logprob(ds4_session *s, int w, ds4_token_score *out) { odds_wanted(s); VISIT(s);
-    if (!out || w < 0 || w >= WORDS) return 0; const float *o = odds_now(); float top = -INFINITY; double sum = 0; for (int i = 0; i < WORDS; i++) top = fmaxf(top, o[i]); for (int i = 0; i < WORDS; i++) sum += exp((double)o[i] - top);
-    *out = (ds4_token_score){w, o[w], (float)((double)o[w] - top - log(sum))}; return 1;
-}
-int ds4_session_top_logprobs(ds4_session *s, ds4_token_score *out, int k) { odds_wanted(s); VISIT(s);
-    cut c=answer_space; const float *o = odds_now(); double sum = 0; c.n = 0; if (k > CUT) k = CUT; for (int i = 0; i < WORDS; i++) if (c.n < k || o[i] > c.p[k - 1]) insert(&c, k, i, o[i]); for (int i = 0; i < WORDS; i++) sum += exp((double)o[i] - c.p[0]);
-    for (int i = 0; i < c.n; i++) out[i] = (ds4_token_score){c.id[i], c.p[i], (float)((double)c.p[i] - c.p[0] - log(sum))}; return c.n;
-}
-int ds4_session_copy_logits(ds4_session *s, float *out, int cap) { odds_wanted(s); VISIT(s); const int n = cap < WORDS ? cap : WORDS; memcpy(out, odds_now(), sizeof(float) * (size_t)n); return n; }
-int ds4_session_stage_payload(ds4_session *s, ds4_session_payload_file *out, char *err, size_t n) { TURN(s);
-    char p[1200]; const char *t = getenv("TMPDIR"); snprintf(p, sizeof p, "%s/ds4-session-payload.XXXXXX", t && *t ? t : "."); memset(out, 0, sizeof *out); const int fd = mkstemp(p); FILE *f = fd < 0 ? NULL : fdopen(fd, "wb"); if (!f) return say_error(err, n, "failed to create staged session payload");
-    int wrong = ds4_session_save_payload(s, f, err, n); const off_t at = ftello(f); if (fclose(f) && !wrong) wrong = say_error(err, n, "failed to write staged session payload"); if (wrong) { unlink(p); return 1; } out->path = strdup(p); out->bytes = (uint64_t)at; return 0;
-}
-int ds4_session_write_staged_payload(const ds4_session_payload_file *p, FILE *f, char *err, size_t n) {
-    static char b[1 << 20]; FILE *from = p && p->path ? fopen(p->path, "rb") : NULL; if (!from) return say_error(err, n, "failed to open staged session payload"); bool ok = true; for (size_t c; ok && (c = fread(b, 1, sizeof b, from));) ok = fwrite(b, 1, c, f) == c; fclose(from); return ok ? 0 : say_error(err, n, "failed to copy the session payload");
-}
-void ds4_session_payload_file_free(ds4_session_payload_file *p) { if (p && p->path) unlink(p->path), free(p->path); if (p) memset(p, 0, sizeof *p); }
-int ds4_engine_vocab_size(ds4_engine *e) { return WORDS; }
-int ds4_engine_layer_count(ds4_engine *e) { return LAYERS; }
-int ds4_engine_embd_dim(ds4_engine *e) { return WIDE; }
-int ds4_engine_model_id(ds4_engine *e) { return 4; }
-int ds4_engine_routed_quant_bits(ds4_engine *e) { return 2; }
-int ds4_engine_mtp_draft_tokens(ds4_engine *e) { return d_on ? GUESSES : 0; }
-bool ds4_engine_mtp_exact_sampling(ds4_engine *e) { return d_on; }
-uint32_t ds4_engine_prefill_chunk(ds4_engine *e) { return STRETCH; }
-uint64_t ds4_engine_model_bytes(ds4_engine *e) { uint64_t b = 0; for (int i = 0; i < FILES; i++) b += file[i].bytes; return b + LAYERS * (uint64_t)NAMES * EXPERT; }
-const char *ds4_engine_model_name(ds4_engine *e) { return "DeepSeek V4.1 Flash"; }
-void ds4_engine_summary(ds4_engine *e) { printf("DeepSeek V4.1 Flash 1214: %d layers, %d experts, %.1f GB in %s\n", LAYERS, LAYERS * NAMES, (double)ds4_engine_model_bytes(e) / 1e9, pack); }
-bool ds4_engine_is_deepseek41(ds4_engine *e) { return true; }
-bool ds4_engine_is_glm_dsa(ds4_engine *e) { return false; }
-bool ds4_engine_is_glm53(ds4_engine *e) { return false; }
-bool ds4_engine_is_qwen4(ds4_engine *e) { return false; }
-bool ds4_engine_is_qwen4_35b(ds4_engine *e) { return false; }
-bool ds4_engine_is_mistral5(ds4_engine *e) { return false; }
-const char *ds4_engine_mistral5_model_id(ds4_engine *e) { return ""; }
-const char *ds4_mistral5_settings(ds4_think_mode m) { return ""; }
-const char *ds4_qwen4_reasoning_effort_text(ds4_think_mode m) { return NULL; }
-const char *ds4_glm_reasoning_effort_text(ds4_think_mode m) { return NULL; }
-void ds4_apply_qwen4_sampling_defaults(ds4_engine *e, ds4_think_mode m, ds4_sampling_options *o) {}
-const char *ds4_backend_name(ds4_backend b) { return b == DS4_BACKEND_METAL ? "metal" : b == DS4_BACKEND_CUDA ? "cuda" : "cpu"; }
-const char *ds4_think_mode_name(ds4_think_mode m) { static char n[4]; const int l = ds4_think_mode_level(m); if (l >= 0) { snprintf(n, sizeof n, "%d", l); return n; } return m == DS4_THINK_NONE ? "none" : m == DS4_THINK_HIGH ? "high" : m == DS4_THINK_MAX ? "max" : m == DS4_THINK_LOW ? "low" : m == DS4_THINK_MEDIUM ? "medium" : "unknown"; }
-bool ds4_think_mode_parse_level(const char *t, ds4_think_mode *out) { if (!t || !*t || !out) return false; unsigned l = 0; for (; *t; t++) { if (*t < '0' || *t > '9' || l > 100) return false; l = 10 * l + (unsigned)(*t - '0'); } if (l > 100) return false; *out = (ds4_think_mode)(DS4_THINK_LEVEL_BASE + l); return true; }
-ds4_think_mode ds4_think_mode_for_context(ds4_think_mode m, int ctx) { return m; }
-const char *ds4_think_max_prefix(void) { return ""; }
-uint32_t ds4_think_max_min_context(void) { return 0; }
-ds4_context_memory ds4_context_memory_estimate_with_prefill_mode(ds4_backend b, int ctx, uint32_t chunk, bool ssd) { ds4_context_memory m = {.prefill_cap = STRETCH, .raw_cap = RING, .comp_cap = (uint32_t)ctx}; m.raw_bytes = LAYERS * RING * 2048ull; m.compressed_bytes = (uint64_t)ctx * 3200; m.scratch_bytes = 1ull << 30; m.total_bytes = m.raw_bytes + m.compressed_bytes + m.scratch_bytes; return m; }
-static void words_said(FILE *f, const ds4_tokens *t) { fputc('[', f); for (int i = 0; i < t->len; i++) fprintf(f, "%s%d", i ? ", " : "", t->v[i]); fputs("]\n", f); for (int i = 0; i < t->len; i++) { size_t n; char *s = ds4_token_text(NULL, t->v[i], &n); fprintf(f, "%6d  ", t->v[i]); for (size_t j = 0; j < n; j++) if (s[j] == '\n') fputs("\\n", f); else fputc(s[j], f); fputc('\n', f); free(s); } }
-static bool only_words(const char *model) { return words_ready || !files_open(model_file(model)); }
-void ds4_engine_dump_tokens(ds4_engine *e, const ds4_tokens *t) { words_said(stdout, t); }
-int ds4_dump_text_tokenization(const char *model, const char *text, FILE *f) { ds4_tokens t = {0}; if (!only_words(model)) return 1; ds4_tokenize_rendered_chat(NULL, text ? text : "", &t); words_said(f ? f : stdout, &t); ds4_tokens_free(&t); return 0; }
-int ds4_dump_chat_tokenization(const char *model, const char *system, const char *prompt, ds4_think_mode m, int ctx, FILE *f) { ds4_tokens t = {0}; if (!only_words(model)) return 1; ds4_encode_chat_prompt(NULL, system, prompt ? prompt : "", m, &t); words_said(f ? f : stdout, &t); ds4_tokens_free(&t); return 0; }
-int ds4_engine_generate_argmax(ds4_engine *e, const ds4_tokens *p, int many, int ctx, ds4_token_emit_fn say_word, ds4_generation_done_fn done, void *to, ds4_session_progress_fn progress, void *progress_to) {
-    ds4_session *s; char err[256]; int out[DS4_VERIFY_CAP]; if (ds4_session_create(&s, e, ctx)) return 1; ds4_session_set_progress(s, progress, progress_to); if (ds4_session_sync(s, p, err, sizeof err)) { fprintf(stderr, "ds4: %s\n", err); ds4_session_free(s); return 1; }
-    for (int w = ds4_session_argmax(s); many > 0 && w != EOS;) { const int n = ds4_session_eval_speculative(s, w, many, EOS, 0, 0, 1, 0, NULL, out, DS4_VERIFY_CAP, err, sizeof err); if (n < 1) break; for (int i = 0; i < n; i++) if (say_word) say_word(to, out[i]); many -= n; w = ds4_session_argmax(s); } if (done) done(to); ds4_session_free(s); return 0;
-}
-static int not_here(const char *what) { fprintf(stderr, "ds4: this engine has no %s\n", what); return 1; }
-int ds4_engine_collect_imatrix(ds4_engine *e, const char *a, const char *b, int c, int d, int f, int g) { return not_here("imatrix"); }
-int ds4_engine_first_token_test(ds4_engine *e, const ds4_tokens *p) { return not_here("test"); }
-int ds4_engine_head_test(ds4_engine *e, const ds4_tokens *p) { return not_here("test"); }
-int ds4_engine_metal_graph_test(ds4_engine *e, const ds4_tokens *p) { return not_here("test"); }
-int ds4_engine_metal_graph_full_test(ds4_engine *e, const ds4_tokens *p) { return not_here("test"); }
-int ds4_engine_metal_graph_prompt_test(ds4_engine *e, const ds4_tokens *p, int c) { return not_here("test"); }
 
-static const char *set_strength(const char *s, bool bf) {
-    if (!s || !*s) return "Expected off, on or a finite number.";
-    char *end = NULL; errno = 0;
-    float x = !strcmp(s, "on") ? (bf ? 1.f : .9986409f) : !strcmp(s, "off") ? 0.f : strtof(s, &end);
-    if (errno || (end && (end == s || *end)) || (bits_of(x) & 0x7f800000u) == 0x7f800000u)
-        return "Expected off, on or a finite number.";
-    float *dst = bf ? &frost : &steering;
-    if (*dst == x) return NULL;
-    static bool loaded;
-    if (x != 0 && bf && !frost_factors) {
-        const size_t n = 4 * 24 * (5120 + 8192); char path[1200]; snprintf(path, sizeof path, "%s/steer/blackfrost-v2.f32", pack);
-        FILE *f = fopen(path, "rb"); id<MTLBuffer> b = [gpu newBufferWithLength:n options:MTLResourceStorageModeShared]; const bool there = f && b && fread(b.contents, 1, n, f) == n; if (f) fclose(f);
-        if (!there) return "Could not load steer/blackfrost-v2.f32 in the model directory: make deepseek-setup fetches it."; frost_factors = b;
+/* Returns what is wrong, or NULL. */
+static const char *open_picture_encoder(const char *path)
+{
+    struct stat facts;
+    uint64_t length;
+    void *address = MAP_FAILED;
+    const int file = open(path, O_RDONLY);
+    if (file >= 0 && !fstat(file, &facts) && facts.st_size >= 500000000)
+        address = mmap(NULL, (size_t)facts.st_size, PROT_READ, MAP_SHARED, file, 0);
+    if (file >= 0)
+        close(file);
+    if (address == MAP_FAILED)
+        return "the image encoder cannot be read, or it is not complete";
+    header_cursor = address;
+    header_end = header_cursor + facts.st_size;
+    if (parse_header_number(4) != 0x46554747 || parse_header_number(4) != 3) {
+        munmap(address, (size_t)facts.st_size);
+        return "the image encoder is no model file";
     }
-    if (x != 0 && !bf && !loaded) {
-        char path[1200]; snprintf(path, sizeof path, "%s/steer/defused.f32", pack);
-        FILE *f = fopen(path, "rb"); loaded = f && fread(at_(steer), 4, LAYERS * WIDE, f) == LAYERS * WIDE;
-        if (f) fclose(f);
-        if (!loaded) return "Could not load steer/defused.f32 in the model directory.";
+    picture_encoder.at = address;
+    picture_encoder.bytes = (uint64_t)facts.st_size;
+    picture_encoder.many = parse_header_number(8);
+    for (uint64_t count = parse_header_number(8); count; count--) {
+        parse_header_text(&length);
+        ignore_header_value((uint32_t)parse_header_number(4));
     }
-    *dst = x == 0 ? 0 : x; steered_rows = 0;
-    if (frost != 0) snprintf(steered, sizeof steered, "-bf4-%08x-%08x", bits_of(steering), bits_of(frost));
-    else if (steering != 0) snprintf(steered, sizeof steered, "-e5b-v2-%08x", bits_of(steering));
-    else steered[0] = 0;
+    picture_encoder.list = header_cursor;
+    for (uint64_t i = 0; i < picture_encoder.many; i++) {
+        parse_header_text(&length);
+        for (uint64_t skip = parse_header_number(4) * 8 + 12; skip; skip -= 4)
+            parse_header_number(4);
+    }
+    picture_encoder.data = ((uint64_t)(header_cursor - picture_encoder.at) + 31) / 32 * 32;
     return NULL;
 }
-const char *ds4_e5b_set(const char *s) { return set_strength(s, false); }
-const char *ds4_bf_set(const char *s) { return set_strength(s, true); }
-const char *ds4_e5b_cache_tag(void) { return steered; }
-float ds4_e5b_strength(void) { return steering; }
-float ds4_bf_strength(void) { return frost; }
-unsigned long long ds4_e5b_rows(void) { return steered_rows; }
 
-const char *ds4_inside(void) {
-    static uint64_t was[10]; static double stood_was; static char s[1200]; out_wanted = true; memory_now(); const uint64_t is[10] = {rounds, guessed, stood, words_redone, circles_held, circles_left, left_out, waited_for, reads, read_bytes}; uint64_t d[10]; for (int i = 0; i < 10; i++) { d[i] = is[i] - was[i]; was[i] = is[i]; } const double w = stood_ms - stood_was; stood_was = stood_ms;
-    snprintf(s, sizeof s, "%llu passes to write; %llu words guessed by the draft model, %llu of them kept (%.0f in 100); %llu words judged again with all their experts; a repetition held down at %llu words, left %llu times; experts left out as too light %llu, waited for %llu, fetched from the SSD %llu (%.2f GB), %.2f s of waiting for it; room for %d experts, %.1f GiB of them in the swap or the compressor now; lent %llu times, %llu experts gone by it, %.1f GiB out of memory when they were fetched back (at most %.1f at once), %.0f ms to fetch them, %.0f ms until the first work behind it was done; swap %.1f GiB (%.1f when the engine began), compressor %.1f, held %.1f", d[0], d[1], d[2], d[1] ? 100. * (double)d[2] / (double)d[1] : 0., d[3], d[4], d[5], d[6], d[7], d[8], (double)d[9] / 1e9, w / 1e3, places, experts_out(), lent_n, lent_gone, lent_out, lent_most, back_ms, back_first, mem.swapped, swap_first, mem.squeezed, mem.wired); return s;
+static void multiply_picture_matrix(GpuLocation matrix, uint32_t inputs, uint32_t outputs, GpuLocation x, GpuLocation y, uint32_t rows)
+{
+    begin_operation(PICTURE_MATRIX);
+    ATTACH_NUMBERS(0, inputs, outputs, rows);
+    ATTACH(1, matrix, x, y);
+    attach_scratch(8192);
+    execute_groups((rows + 31) / 32, (outputs + 63) / 64, 1, 128, 1);
 }
-void ds4_read_quickly(bool on) { quick_rule = on; read_more = on ? 1 : 4; }
-void ds4_session_reproject(ds4_session *s) { TURN(s); pending_at = next_sure = -1; odds_n = 0; }
 
-void ds4_pack_defaults(ds4_engine_options *o) {}
+/* One of the kernels that take every number for itself; b and c may be NOWHERE. */
+static void change_picture_rows(int kernel, uint32_t width, uint32_t rows, GpuLocation a, GpuLocation b, GpuLocation c)
+{
+    begin_operation(kernel);
+    ATTACH_NUMBERS(0, width, rows);
+    ATTACH(1, a, b, c);
+    execute_threads(width, rows, 256);
+}
 
-ds4_dist_options *ds4_dist_options_create(void) { return calloc(1, sizeof(ds4_dist_options)); }
-void ds4_dist_options_free(ds4_dist_options *o) { free(o); }
-ds4_dist_cli_parse_result ds4_dist_parse_cli_arg(const char *a, int *i, int n, char **v, ds4_dist_options *o, char *err, size_t e) { return DS4_DIST_CLI_NOT_MATCHED; }
-int ds4_dist_prepare_engine_options(const ds4_dist_options *o, ds4_engine_options *e, char *err, size_t n) { return 0; }
-int ds4_dist_run(ds4_engine *e, const ds4_dist_options *o, const ds4_dist_generation_options *g) { return not_here("work with other machines"); }
-bool ds4_tp_enabled(const ds4_tp_options *o) { return false; }
-int ds4_tp_parse_cli_arg(const char *a, int *i, int n, char **v, ds4_tp_options *o, char *err, size_t e) { return DS4_TP_CLI_NOT_MATCHED; }
-int ds4_tp_adopt_distributed_options(ds4_tp_options *t, ds4_distributed_options *d, char *err, size_t n) { return 1; }
-int ds4_tp_validate_engine_options(const ds4_engine_options *o, char *err, size_t n) { return 1; }
-int ds4_tp_create(ds4_tp **out, const ds4_tp_options *o, const ds4_tp_identity *id, char *err, size_t n) { return 0; }
-void ds4_tp_free(ds4_tp *t) {}
-int ds4_tp_send_stop(ds4_tp *t) { return 0; }
-int ds4_tp_worker_run(ds4_engine *e, const ds4_tp_options *o) { return not_here("work with other machines"); }
-int ds4_engine_tp_bind(ds4_engine *e, struct ds4_tp *t, char *err, size_t n) { return 1; }
-void ds4_engine_tp_gate_schedule(ds4_engine *e, uint32_t *a, uint32_t *b, uint32_t *c, uint64_t m[DS4_TP_GATE_MASK_WORDS]) { *a = *b = *c = 0; memset(m, 0, 8 * DS4_TP_GATE_MASK_WORDS); }
+/* The model was trained with sixteen bits a number. */
+static void round_picture_rows(GpuLocation x, uint32_t width, uint32_t rows)
+{
+    change_picture_rows(PICTURE_ROUND, width, rows, x, NOWHERE, NOWHERE);
+}
+
+static void normalize_picture_rows(GpuLocation weight, GpuLocation x, GpuLocation y, uint32_t rows)
+{
+    begin_operation(PICTURE_NORMALIZE);
+    ATTACH_NUMBERS(0, 1024, rows);
+    ATTACH(1, x, weight, y);
+    attach_scratch(128);
+    execute_groups(rows, 1, 1, 256, 1);
+    round_picture_rows(y, 1024, rows);
+}
+
+static void append_picture_layer(int layer, const GpuLocation *room, uint32_t rows, uint32_t width)
+{
+    const GpuLocation x = room[1], y = room[2], both = room[3], queries = room[4], keys = room[5], values = room[6], seen = room[7];
+    normalize_picture_rows(picture_matrix("vision.blocks.%d.norm1.weight", layer), x, y, rows);
+    multiply_picture_matrix(picture_matrix("vision.blocks.%d.attn.wqkv.weight", layer), 1024, 3072, y, both, rows);
+    begin_operation(PICTURE_SPLIT_THREE);
+    ATTACH_NUMBERS(0, rows, width);
+    ATTACH(1, both, picture_matrix("vision.blocks.%d.attn.wqkv.bias", layer), queries, keys, values);
+    execute_groups(rows, 16, 1, 32, 1);
+    begin_operation(PICTURE_ATTEND);
+    ATTACH_NUMBERS(0, rows);
+    ATTACH(1, queries, keys, values, seen);
+    execute_groups(rows, 16, 1, 32, 1);
+    round_picture_rows(seen, 1024, rows);
+    multiply_picture_matrix(picture_matrix("vision.blocks.%d.attn.wo.weight", layer), 1024, 1024, seen, y, rows);
+    change_picture_rows(PICTURE_BIAS_AND_ADD, 1024, rows, y, picture_matrix("vision.blocks.%d.attn.wo.bias", layer), x);
+    round_picture_rows(y, 1024, rows);
+    send_gpu_task();
+    normalize_picture_rows(picture_matrix("vision.blocks.%d.norm2.weight", layer), y, x, rows);
+    multiply_picture_matrix(picture_matrix("vision.blocks.%d.mlp.w1.weight", layer), 1024, 5632, x, room[8], rows);
+    round_picture_rows(room[8], 5632, rows);
+    change_picture_rows(PICTURE_GATE, 2816, rows, room[8], room[9], NOWHERE);
+    multiply_picture_matrix(picture_matrix("vision.blocks.%d.mlp.w2.weight", layer), 2816, 1024, room[9], x, rows);
+    round_picture_rows(x, 1024, rows);
+    change_picture_rows(PICTURE_ADD, 1024, rows, x, y, NOWHERE);
+    send_gpu_task();
+}
+
+/* The pieces of a picture lie in room[0]; the rows for the model come out in room[11]. */
+static void encode_picture_pieces(const GpuLocation *room, uint32_t height, uint32_t width, uint32_t rows)
+{
+    const uint32_t pieces = height * width;
+    round_picture_rows(room[0], 588, pieces);
+    multiply_picture_matrix(picture_matrix("vision.patch_embed.proj.weight", 0), 588, 1024, room[0], room[1], pieces);
+    change_picture_rows(PICTURE_ADD_BIAS, 1024, pieces, room[1], picture_matrix("vision.patch_embed.proj.bias", 0), NOWHERE);
+    round_picture_rows(room[1], 1024, pieces);
+    for (int layer = 0; layer < 32; layer++)
+        append_picture_layer(layer, room, pieces, width);
+    normalize_picture_rows(picture_matrix("vision.norm.weight", 0), room[1], room[2], pieces);
+    begin_operation(PICTURE_MERGE_NINE);
+    ATTACH_NUMBERS(0, height, width);
+    ATTACH(1, room[2], room[10]);
+    execute_threads(9216, rows, 256);
+    multiply_picture_matrix(picture_matrix("aligner.w1.weight", 0), 9216, ROW_WIDTH, room[10], room[11], rows);
+    change_picture_rows(PICTURE_ACTIVATION, ROW_WIDTH, rows, room[11], picture_matrix("aligner.w1.bias", 0), room[12]);
+    multiply_picture_matrix(picture_matrix("aligner.w2.weight", 0), ROW_WIDTH, ROW_WIDTH, room[12], room[11], rows);
+    change_picture_rows(PICTURE_ADD_BIAS, ROW_WIDTH, rows, room[11], picture_matrix("aligner.w2.bias", 0), NOWHERE);
+    round_picture_rows(room[11], ROW_WIDTH, rows);
+    finish_gpu_tasks();
+}
+
+static bool encode_picture(const ds4_image *image, ds4_vision_embedding *embedding, char *message, size_t message_room)
+{
+    ds4_deepseek4_image_patches patches = {0};
+    memset(embedding, 0, sizeof *embedding);
+    if (!picture_encoder.open)
+        return !explain_failure(message, message_room, "vision encoder is not loaded");
+    if (!ds4_image_preprocess_deepseek41(&patches, image, message, message_room))
+        return false;
+    const uint32_t height = patches.grid_height, width = patches.grid_width, pieces = height * width;
+    const uint32_t rows = ((height + 2) / 3) * ((width + 2) / 3);
+    const size_t bytes = (size_t)rows * ROW_WIDTH * 4;
+    GpuLocation room[13];
+    uint64_t used = 0;
+    for (int i = 0; i < 13; i++)
+        room[i] = take_room(nil, &used, (uint64_t)(i < 10 ? pieces : rows) * picture_buffer_sizes[i] * 4);
+    const id<MTLBuffer> work = [gpu_device newBufferWithLength:used options:MTLResourceStorageModeShared];
+    picture_encoder.b = [gpu_device newBufferWithBytesNoCopy:picture_encoder.at
+                                                      length:(picture_encoder.bytes + 16383) / 16384 * 16384
+                                                     options:MTLResourceStorageModeShared
+                                                 deallocator:nil];
+    float *data = work && picture_encoder.b ? malloc(bytes) : NULL;
+    if (data) {
+        for (int i = 0; i < 13; i++)
+            room[i].b = work;
+        memcpy(cpu_address(room[0]), patches.patches, (size_t)pieces * 588 * 4);
+        encode_picture_pieces(room, height, width, rows);
+        memcpy(data, cpu_address(room[11]), bytes);
+        *embedding = (ds4_vision_embedding){.data = data, .token_count = rows, .layout = 1, .grid_width = patches.llm_grid_width,
+            .grid_height = patches.llm_grid_height, .width = image->width, .height = image->height,
+            .content_width = patches.content_width, .content_height = patches.content_height};
+        memcpy(embedding->fingerprint, image->fingerprint, sizeof embedding->fingerprint);
+    }
+    picture_encoder.b = nil;
+    ds4_deepseek4_image_patches_free(&patches);
+    return data || !explain_failure(message, message_room, "no memory for the picture");
+}
+
+bool ds4_engine_has_vision(ds4_engine *engine)
+{
+    return picture_encoder.open;
+}
+
+const char *ds4_pack_vision_file(void)
+{
+    struct stat facts;
+    snprintf(vision_file_path, sizeof vision_file_path, "%s/vision/DeepSeek-V4.1-Flash-1214-Vision.gguf", model_folder);
+    return !stat(vision_file_path, &facts) && facts.st_size > 500000000 ? vision_file_path : NULL;
+}
+
+const char *ds4_engine_set_vision(ds4_engine *engine, const char *path)
+{
+    const bool is_wanted = path && *path;
+    const char *problem = is_wanted && !picture_encoder.at ? open_picture_encoder(path) : NULL;
+    picture_encoder.open = is_wanted && !problem;
+    return problem;
+}
+
+int ds4_engine_vision_encode_file(ds4_engine *engine, const char *path, ds4_vision_embedding *embedding, char *message, size_t message_room)
+{
+    ds4_image image = {0};
+    const bool is_right = ds4_image_decode_file(&image, path, message, message_room) && encode_picture(&image, embedding, message, message_room);
+    ds4_image_free(&image);
+    return is_right;
+}
+
+int ds4_engine_vision_encode_memory(ds4_engine *engine, const uint8_t *bytes, size_t count, ds4_vision_embedding *embedding, char *message,
+    size_t message_room)
+{
+    ds4_image image = {0};
+    const bool is_right = ds4_image_decode_memory(&image, bytes, count, message, message_room) && encode_picture(&image, embedding, message, message_room);
+    ds4_image_free(&image);
+    return is_right;
+}
+
+void ds4_vision_embedding_free(ds4_vision_embedding *embedding)
+{
+    if (!embedding)
+        return;
+    free(embedding->data);
+    memset(embedding, 0, sizeof *embedding);
+}
+
+/* Its places in the text are taken; what stands there comes later. */
+static void append_picture_places(ds4_tokens *tokens, ds4_vision_span *span, const ds4_vision_embedding *embedding)
+{
+    *span = (ds4_vision_span){.token_start = (uint32_t)tokens->len, .embedding = *embedding};
+    for (uint32_t i = 0; i < embedding->token_count; i++)
+        ds4_tokens_push(tokens, PICTURE_WORD);
+}
+
+/* The rows of the picture stand between a beginning, the ends of its lines, and an end. */
+int ds4_prompt_append_vision(ds4_engine *engine, ds4_tokens *tokens, ds4_vision_span *span, ds4_vision_embedding *embedding, char *message,
+    size_t message_room)
+{
+    ds4_deepseek4_image_layout layout = {0};
+    if (!picture_encoder.open || !embedding->data || embedding->layout != 1)
+        return !explain_failure(message, message_room, "invalid vision prompt input");
+    if (!ds4_deepseek41_image_layout_build(&layout, embedding->grid_height, embedding->grid_width, message, message_room))
+        return 0;
+    const uint16_t *const marks[5] = {(const uint16_t *)(picture_encoder.at + find_picture_matrix("image_start", 0)), NULL, NULL,
+        (const uint16_t *)(picture_encoder.at + find_picture_matrix("image_newline", 0)),
+        (const uint16_t *)(picture_encoder.at + find_picture_matrix("image_end", 0))};
+    float *rows = malloc((size_t)layout.token_count * ROW_WIDTH * 4);
+    if (!rows)
+        abort_with_message("no memory for a picture");
+    for (uint32_t row = 0, next = 0; row < layout.token_count; row++) {
+        const uint16_t *mark = marks[layout.types[row]];
+        float *to = rows + (size_t)row * ROW_WIDTH;
+        if (!mark)
+            memcpy(to, embedding->data + (size_t)layout.perm[next++] * ROW_WIDTH, ROW_WIDTH * 4);
+        for (int i = 0; mark && i < ROW_WIDTH; i++)
+            ((uint32_t *)to)[i] = (uint32_t)mark[i] << 16;
+    }
+    free(embedding->data);
+    embedding->data = rows;
+    embedding->token_count = layout.token_count;
+    embedding->layout = embedding->grid_width = embedding->grid_height = 0;
+    append_picture_places(tokens, span, embedding);
+    memset(embedding, 0, sizeof *embedding);
+    ds4_deepseek4_image_layout_free(&layout);
+    return 1;
+}
+
+/* The same places before anybody has looked at the picture; 'known': an encoded picture whose size is the same. */
+int ds4_prompt_plan_deepseek41_image(ds4_engine *engine, ds4_tokens *tokens, ds4_vision_span *span, const uint8_t *bytes, size_t count,
+    const ds4_vision_embedding *known, char *message, size_t message_room)
+{
+    ds4_vision_embedding embedding = {0};
+    ds4_deepseek4_image_layout layout = {0};
+    uint32_t columns, rows;
+    if (!picture_encoder.open)
+        return 0;
+    if (known) {
+        embedding = *known;
+        embedding.data = NULL;
+        columns = embedding.grid_width;
+        rows = embedding.grid_height;
+    } else {
+        ds4_image image = {0};
+        if (!ds4_image_decode_memory(&image, bytes, count, message, message_room))
+            return 0;
+        const int is_right = ds4_deepseek41_image_grid(&image, &columns, &rows, message, message_room);
+        embedding.width = image.width;
+        embedding.height = image.height;
+        memcpy(embedding.fingerprint, image.fingerprint, sizeof embedding.fingerprint);
+        ds4_image_free(&image);
+        if (!is_right)
+            return 0;
+    }
+    if (!ds4_deepseek41_image_layout_build(&layout, rows, columns, message, message_room))
+        return 0;
+    embedding.token_count = layout.token_count;
+    embedding.layout = embedding.grid_width = embedding.grid_height = 0;
+    ds4_deepseek4_image_layout_free(&layout);
+    append_picture_places(tokens, span, &embedding);
+    return 1;
+}
+
+/* count + 1 texts with a picture between each two. */
+int ds4_chat_append_multimodal_message(ds4_engine *engine, ds4_tokens *tokens, const char *role, const char *const *texts,
+    ds4_vision_embedding *embeddings, size_t count, ds4_vision_span *spans, char *message, size_t message_room)
+{
+    const bool is_tool = is_role(role, "tool", "function");
+    const int length = tokens->len;
+    if (!count) {
+        ds4_chat_append_message(engine, tokens, role, texts[0]);
+        return 1;
+    }
+    if (!is_tool && strcmp(role, "user"))
+        return !explain_failure(message, message_room, "multimodal messages require a supported user or tool role");
+    ds4_tokens_push(tokens, USER);
+    if (is_tool)
+        append_text_as_tokens("<tool_result>", 13, tokens);
+    for (size_t i = 0; i <= count; i++) {
+        const char *text = texts[i] ?: "";
+        if (is_tool)
+            append_tool_text_as_tokens(text, tokens);
+        else
+            append_text_as_tokens(text, strlen(text), tokens);
+        if (i == count || ds4_prompt_append_vision(engine, tokens, &spans[i], &embeddings[i], message, message_room))
+            continue;
+        for (size_t j = 0; j < i; j++) {   /* the caller gets his pictures back */
+            embeddings[j] = spans[j].embedding;
+            memset(&spans[j], 0, sizeof spans[j]);
+        }
+        tokens->len = length;
+        return 0;
+    }
+    if (is_tool)
+        append_text_as_tokens("</tool_result>", 14, tokens);
+    return 1;
+}
+
+/* ======== A CONVERSATION ======== What a layer keeps of the last 128 rows lies in rings of 256, and the long memory in arrays by
+   position. So going back up to 128 rows costs nothing, and farther back a bookmark brings the rings back. Bookmarks stand where a text
+   that was read has ended. */
+
+static ChoiceRule current_choice_rule(void)
+{
+    return (ChoiceRule){temperature, top_p, min_p, repetition_penalty, top_k};
+}
+
+static int recent_row_count(int length)
+{
+    return length < RECENT_ROWS ? length : RECENT_ROWS;
+}
+
+/* The recent rows have sixteen bits a number, the upper ones of a float. */
+static void copy_rings_into_bookmark(int number)
+{
+    const int position = bookmarks[number].at, rows = recent_row_count(position);
+    for (int layer = 0; layer < ALL_LAYERS; layer++) {
+        const uint32_t *ring = cpu_address(recent_keys_values[layer]);
+        for (int row = 0; row < rows; row++)
+            for (int i = 0; i < KEY_VALUE_WIDTH; i++)
+                bookmarks[number].key_value_rows[layer][row][i] = (uint16_t)(ring[(position - rows + row) % RING_ROWS * KEY_VALUE_WIDTH + i] >> 16);
+    }
+    for (int i = 0; i < 6; i++)   /* half a pair may wait for the other half */
+        memcpy(bookmarks[number].pool[i], (uint8_t *)cpu_address(pair_ring) + (i / 2 + i % 2 * LONG_MEMORIES) * (size_t)PAIR_RING_BYTES +
+            ((position - 1) & (RING_ROWS - 2)) * (size_t)2048, 2048);
+}
+
+static void copy_bookmark_into_rings(int number)
+{
+    const int position = bookmarks[number].at, rows = recent_row_count(position);
+    for (int layer = 0; layer < ALL_LAYERS; layer++) {
+        uint32_t *ring = cpu_address(recent_keys_values[layer]);
+        for (int row = 0; row < rows; row++)
+            for (int i = 0; i < KEY_VALUE_WIDTH; i++)
+                ring[(position - rows + row) % RING_ROWS * KEY_VALUE_WIDTH + i] = (uint32_t)bookmarks[number].key_value_rows[layer][row][i] << 16;
+    }
+    for (int i = 0; i < 6; i++)
+        memcpy((uint8_t *)cpu_address(pair_ring) + (i / 2 + i % 2 * LONG_MEMORIES) * (size_t)PAIR_RING_BYTES +
+            ((position - 1) & (RING_ROWS - 2)) * (size_t)2048, bookmarks[number].pool[i], 2048);
+    session_state.seen = oldest_rewind_position = position;
+    oldest_upper_row = 0;
+}
+
+/* The one that would be missed least, by what would have to be read again; going far back is rarer than going back a little. So they lie
+   dense near the end and thin at the beginning. The last one is kept for the two places inside a read. */
+static int choose_bookmark_to_replace(void)
+{
+    double least = INFINITY;
+    int chosen = 0;
+    for (int i = 0; i < BOOKMARK_TOTAL - 1; i++) {
+        const int position = bookmarks[i].at;
+        int before = 0, behind = text_length;
+        if (position == text_length || !position)
+            return i;
+        for (int j = 0; j < BOOKMARK_TOTAL - 1; j++) {
+            if (bookmarks[j].at < position && bookmarks[j].at > before)
+                before = bookmarks[j].at;
+            if (bookmarks[j].at > position && bookmarks[j].at < behind)
+                behind = bookmarks[j].at;
+        }
+        const double missed = (position - before) * log((text_length - position + 64.) / (text_length - behind + 64.));
+        if (missed < least) {
+            least = missed;
+            chosen = i;
+        }
+    }
+    return chosen;
+}
+
+static int save_bookmark(void)
+{
+    const int number = choose_bookmark_to_replace();
+    bookmarks[number].at = text_length;
+    copy_rings_into_bookmark(number);
+    return number;
+}
+
+/* Returns the position from which the text has to be read again to have this one. */
+static int rewind_to_position(int position)
+{
+    int nearest = -1;
+    interrupted_position = 0;
+    if (position <= branch_position)
+        branch_position = 0;
+    if (position < last_page_end)
+        last_page_end = 0;
+    if (position < inner_bookmark_position)
+        inner_bookmark_position = 0;
+    for (int i = 0; i < BOOKMARK_TOTAL; i++) {
+        if (bookmarks[i].at > position)
+            bookmarks[i].at = 0;
+        else if (bookmarks[i].at && (nearest < 0 || bookmarks[i].at > bookmarks[nearest].at))
+            nearest = i;
+    }
+    if (position >= oldest_rewind_position)
+        return position;
+    if (nearest < 0) {
+        oldest_rewind_position = oldest_upper_row = session_state.seen = 0;
+        return 0;
+    }
+    scored_row_count = 0;
+    copy_bookmark_into_rings(nearest);
+    return bookmarks[nearest].at;
+}
+
+/* Every row that was written counts, also those of predictions that were refused. */
+static void remember_overwritten_rows(int end)
+{
+    if (oldest_rewind_position < end - (RING_ROWS - RECENT_ROWS))
+        oldest_rewind_position = end - (RING_ROWS - RECENT_ROWS);
+}
+
+static void synchronize_token_list(int from)
+{
+    if (token_list.len > from)
+        token_list.len = from;
+    for (int i = token_list.len; i < text_length; i++)
+        ds4_tokens_push(&token_list, text_tokens[i]);
+}
+
+static void forget_scores(void)
+{
+    session_state.live = false;
+    certain_next_token = -1;
+    scored_row_count = 0;
+}
+
+/* ---- reading */
+
+/* What has been read whole stays, and the same text goes on behind it: a client with a time limit began at the first token every time. */
+static void keep_interrupted_text(int start, int end, bool was_resumed, bool may_pause)
+{
+    const int page_end = last_page_end ? last_page_end : inner_bookmark_position;
+    forget_scores();
+    session_state.seen = end + RING_ROWS;
+    oldest_rewind_position = end;
+    if (!may_pause || picture_count || page_end < start + !was_resumed) {
+        text_length = rewind_to_position(start);
+        return;
+    }
+    restore_page_bookmark(page_end);
+    oldest_rewind_position = page_end + 1;   /* the upper layers have not seen it: only a read may go on from here */
+    text_length = interrupted_position = page_end;
+}
+
+/* Reads the tokens from 'start' to 'end'. Long texts go in chapters, and the last tokens in rows, so that there are scores. Returns false
+   when it was stopped. */
+static bool ingest_tokens(int start, int end, bool is_resumed, bool may_pause)
+{
+    int position = start;
+    bool goes_on = is_resumed;
+    if (may_pause && !is_resumed && start) {   /* a new message begins here, and may be replaced by another one */
+        text_length = start;
+        save_bookmark();
+    }
+    for (;;) {
+        scored_row_count = 0;
+        visible_row_count = RECENT_ROWS;
+        current_text_kind = identify_text_kind(start - 1);
+        for (int row = 0; row < ROWS_PER_EVALUATION; row++)
+            row_importance[row] = row_reach_probability[row] = 1;
+        if (end - position < 16)
+            break;
+        const double begun = current_milliseconds();
+        user_message_start = ds4_aside ? end : find_start_of_user_message(end);
+        ingested_text_end = end;
+        exact_ingestion_end = exact_token_count < end ? exact_token_count : end;
+        while (ds4_whole && exact_ingestion_end < end && text_tokens[exact_ingestion_end] != USER)
+            exact_ingestion_end++;
+        position = ingest_chapters(position, end - position - 2, end, goes_on, may_pause);
+        if (position < 0) {
+            keep_interrupted_text(start, end, is_resumed, may_pause);
+            return false;
+        }
+        if (position == end - 2)
+            break;
+        session_state.live = false;
+        let_others_generate(&session_state, current_milliseconds() - begun);
+        goes_on = true;
+    }
+    if (end - start > HALF_PAGE_ROWS + 2)
+        oldest_rewind_position = end - 2;
+    price_factor = .03f;
+    for (int count; position < end; position += count) {
+        const int left = end - position;
+        count = left == ROWS_PER_EVALUATION + 1 ? left - 2 : left < ROWS_PER_EVALUATION ? left : ROWS_PER_EVALUATION;   /* never one alone at the end */
+        if (count == 1)
+            text_tokens[position + 1] = 0;
+        evaluate_rows(position, count);
+        price_paid = priced_row_count = 0;   /* what these rows wait for does not count for those that are generated */
+        session_state.row = count - 1;
+        scored_position = position;
+        scored_row_count = count;
+    }
+    price_factor = 1;
+    logical_rows += (uint64_t)(end - start);
+    text_length = end;
+    interrupted_position = 0;
+    session_state.seen = end + 1;
+    remember_overwritten_rows(session_state.seen);
+    session_state.live = true;
+    certain_next_token = -1;
+    return true;
+}
+
+static bool ingest_last_tokens(int start, int end)
+{
+    if (start && interrupted_position)
+        start = rewind_to_position(start);
+    return ingest_tokens(start, end, false, false);
+}
+
+/* ---- who has the engine: whoever computes has it for himself, and the next one in line waits for his end. Whoever only looks or sets
+   something leaves it as it was. */
+static void return_from_visit(Conversation **previous)
+{
+    active_conversation = *previous;
+}
+#define VISIT(session) \
+    Conversation *previous __attribute__((cleanup(return_from_visit))) = active_conversation; \
+    active_conversation = (Conversation *)(uintptr_t)(session)
+
+/* The first one in line has it now; if nobody computes for himself, those who want tokens are woken. */
+static void give_gpu_to_next(void)
+{
+    gpu_owner = NULL;
+    if (!ds4_wake)
+        return;
+    if (!waiting_owner_count) {
+        if (waiting_round_count)
+            ds4_wake(waiting_rounds[0]->task);
+        return;
+    }
+    const int task = waiting_owners[0].task;
+    gpu_owner = waiting_owners[0].owner;
+    memmove(waiting_owners, waiting_owners + 1, sizeof *waiting_owners * (size_t)--waiting_owner_count);
+    ds4_wake(task);
+}
+
+static void finish_gpu_ownership(int *unused)
+{
+    if (!--ownership_depth)
+        give_gpu_to_next();
+}
+
+static int wait_for_gpu_ownership(const ds4_session *session)
+{
+    Conversation *const conversation = (Conversation *)(uintptr_t)session;
+    if (gpu_owner && gpu_owner != conversation && ds4_sleep) {
+        if (waiting_owner_count == CONVERSATION_LIMIT)
+            abort_with_message("too many wait for the GPU");
+        waiting_owners[waiting_owner_count].owner = conversation;
+        waiting_owners[waiting_owner_count++].task = ds4_me();
+        while (gpu_owner != conversation)
+            ds4_sleep();
+    }
+    gpu_owner = conversation;
+    ownership_depth++;
+    enter_conversation(session);
+    return 0;
+}
+#define OWN_GPU(session) int ownership __attribute__((cleanup(finish_gpu_ownership))) = wait_for_gpu_ownership(session)
+
+/* ---- looking */
+uint64_t ds4_session_rows_read(ds4_session *session)
+{
+    VISIT(session);
+    return logical_rows;
+}
+
+const ds4_tokens *ds4_session_tokens(ds4_session *session)
+{
+    VISIT(session);
+    return &token_list;
+}
+
+int ds4_session_pos(ds4_session *session)
+{
+    VISIT(session);
+    return text_length;
+}
+
+int ds4_session_ctx(ds4_session *session)
+{
+    return session->ctx;
+}
+
+int ds4_session_common_prefix(ds4_session *session, const ds4_tokens *tokens)
+{
+    VISIT(session);
+    int common = 0;
+    while (common < text_length && common < tokens->len && text_tokens[common] == tokens->v[common])
+        common++;
+    return common;
+}
+
+bool ds4_session_checkpoint_valid(const ds4_session *session)
+{
+    VISIT(session);
+    return text_length > 0;
+}
+
+/* The end of a page behind which 'length' tokens may be read again, or 0. */
+static int find_page_bookmark(int common, int length)
+{
+    const int least = HALF_PAGE_ROWS + 2;   /* the upper layers need a whole window behind it */
+    if (picture_count)
+        return 0;
+    if (last_page_end && common >= last_page_end && length >= last_page_end + least)
+        return last_page_end;
+    return inner_bookmark_position && common >= inner_bookmark_position && length >= inner_bookmark_position + least ? inner_bookmark_position : 0;
+}
+
+/* Where a text that shares 'common' tokens would be read from by the bookmark inside of the last read; 0 when another one is nearer. */
+int ds4_session_interior(ds4_session *session, int common, int count)
+{
+    VISIT(session);
+    /* The same text once more, behind an answer: nothing has to be read again but one token. */
+    if (!picture_count && count > 0 && common == count && count == own_text_start && count < text_length) {
+        if (count >= oldest_rewind_position)
+            return count;
+        for (int i = 0; i < BOOKMARK_TOTAL; i++)
+            if (bookmarks[i].at == count)
+                return count;
+    }
+    const int page_end = find_page_bookmark(common, count - 1);
+    if (common >= oldest_rewind_position)
+        return 0;
+    for (int i = 0; i < BOOKMARK_TOTAL; i++)
+        if (bookmarks[i].at >= page_end && bookmarks[i].at <= common && page_end)
+            return 0;
+    return page_end;
+}
+
+/* For whoever chooses between sessions: from which token on this one would have to read. */
+int ds4_session_reach(ds4_session *session, int common, int count)
+{
+    int position = ds4_session_interior(session, common, count);
+    VISIT(session);
+    if (!interrupted_position && common >= oldest_rewind_position)
+        return common;
+    for (int i = 0; i < BOOKMARK_TOTAL; i++)
+        if (bookmarks[i].at <= common && bookmarks[i].at > position)
+            position = bookmarks[i].at;
+    return position;
+}
+
+/* ---- going back */
+void ds4_session_invalidate(ds4_session *session)
+{
+    OWN_GPU(session);
+    rebuild_token_memory(0);
+    forget_scores();
+    branch_position = inner_bookmark_position = last_page_end = interrupted_position = 0;
+    text_length = token_list.len = picture_count = oldest_rewind_position = oldest_upper_row = session->seen = 0;
+    for (int i = 0; i < BOOKMARK_TOTAL; i++)
+        bookmarks[i].at = 0;
+}
+
+void ds4_session_rewind(ds4_session *session, int length)
+{
+    OWN_GPU(session);
+    if (length >= text_length)
+        return;
+    if (length <= 0) {
+        ds4_session_invalidate(session);
+        return;
+    }
+    while (picture_count && pictures_in_text[picture_count - 1].at >= length)
+        picture_count--;
+    if (length >= scored_position && length < scored_position + scored_row_count && length >= oldest_rewind_position) {
+        rewind_to_position(length);   /* the last evaluation has read these tokens: its rows stay */
+        forget_tokens(text_length, length);
+        returned_token_count += (uint64_t)(text_length - length);
+        text_length = length;
+        certain_next_token = -1;
+        session->live = length > scored_position;
+        session->row = length - scored_position - 1;
+        synchronize_token_list(length);
+        return;
+    }
+    const int own_start = own_text_start < length ? own_text_start : length;
+    int from = rewind_to_position(length);
+    forget_scores();
+    const int page_end = find_page_bookmark(length, length);
+    const bool is_resumed = page_end > from;
+    if (is_resumed) {
+        restore_page_bookmark(page_end);
+        from = page_end;
+    }
+    if (from < length) {
+        rebuild_token_memory(from);
+        text_length = from;
+        for (int i = 0; i < picture_count; i++)
+            if (pictures_in_text[i].at + pictures_in_text[i].n > from && !pictures_in_text[i].rows) {
+                synchronize_token_list(from);   /* the caller has to bring it once more */
+                return;
+            }
+        if (!ingest_tokens(from, length, is_resumed, false)) {
+            rebuild_token_memory(text_length);
+            synchronize_token_list(0);
+            return;
+        }
+    }
+    text_length = length;
+    rebuild_token_memory(length);
+    if (from < length) {
+        own_text_start = own_start;
+        rebuild_listings(own_start);
+    }
+    synchronize_token_list(length);
+}
+
+static void ensure_token_scores(const ds4_session *session)
+{
+    if (session->live)
+        return;
+    OWN_GPU(session);
+    if (text_length)
+        ingest_last_tokens(text_length - 1, text_length);
+}
+
+/* Back to this length, with the scores of the next token. False: the caller has to go back in the ordinary way. */
+bool ds4_session_rewind_speculative(ds4_session *session, int length)
+{
+    OWN_GPU(session);
+    if (length <= 0 || length > text_length)
+        return false;
+    ds4_session_rewind(session, length);
+    if (text_length != length)
+        return false;
+    ensure_token_scores(session);
+    return session->live;
+}
+
+/* ---- taking rows along. The agent has pressed a full conversation together, or a client leaves out what is old: the end of the old text
+   is the end of the new one. Its rows need not be read again, for a row knows its place only by an angle: the last 64 numbers of a key turn
+   with the position. The new text may lack pieces of the old one; every piece moves by itself, by an even number of places, since some
+   layers keep two rows in one. The recent rows come from the bookmark where the last message began. */
+
+/* How many tokens are the same in front of these two places. */
+static int count_common_tokens(const int *end_a, const int *end_b, int most)
+{
+    int count = 0;
+    while (count < most && end_a[-1 - count] == end_b[-1 - count])
+        count++;
+    return count;
+}
+
+/* The last bookmark whose tokens stand in the new text, there in front of movable_end. Returns -1 when there is none. */
+static int find_movable_bookmark(const ds4_tokens *tokens, int common)
+{
+    for (int below = text_length + 1;;) {
+        int number = -1, best = 0;
+        for (int i = 0; i < BOOKMARK_TOTAL - 1; i++)
+            if (bookmarks[i].at < below && bookmarks[i].at > common + shortest_movable_text && (number < 0 || bookmarks[i].at > bookmarks[number].at))
+                number = i;
+        if (number < 0)
+            return -1;
+        below = bookmarks[number].at;
+        for (int end = tokens->len; end > common + shortest_movable_text; end--) {
+            const int same = count_common_tokens(tokens->v + end, text_tokens + below, 256);
+            if (same > best) {
+                best = same;
+                movable_end = end;
+            }
+        }
+        if (best >= 24)
+            return number;
+    }
+}
+
+/* From the end to the front: pieces that stand in both texts, and what was left out between them. Returns where the first one begins in the
+   new text. */
+static int collect_movable_pieces(const ds4_tokens *tokens, int common, int old_end)
+{
+    int end = movable_end;
+    movable_piece_count = 0;
+    while (movable_piece_count < 256) {
+        const int most = end - common < old_end ? end - common : old_end, same = count_common_tokens(tokens->v + end, text_tokens + old_end, most);
+        int left_out = 1;
+        end -= same;
+        old_end -= same;
+        if (same)
+            movable_pieces[movable_piece_count++] = (typeof(movable_pieces[0])){end, old_end, same};
+        if (end < common + 16)
+            break;
+        while (left_out < 16384 && left_out < old_end - 16 && memcmp(text_tokens + old_end - left_out - 16, tokens->v + end - 16, 64))
+            left_out++;
+        if (left_out == 16384 || left_out >= old_end - 16 || (old_end - left_out - end) % 2)
+            break;
+        old_end -= left_out;
+    }
+    return end;
+}
+
+/* A long memory by its number, its values or its keys. */
+static uint8_t *address_of_memory(int memory, int is_key, size_t *place_bytes)
+{
+    *place_bytes = is_key ? 2 * SEARCH_WIDTH : 2 * KEY_VALUE_WIDTH;
+    return (uint8_t *)cpu_address(is_key ? long_memory_keys[memory] : long_memory_values[memory]);
+}
+
+/* The rows are set aside, for the new text in front of them is read over them. Returns from which token on the new text stands in the old
+   one, or 0. */
+static int find_movable_rows(const ds4_tokens *tokens, int common)
+{
+    if (picture_count || !shortest_movable_text || tokens->len + shortest_movable_text > text_length ||
+        (relocation_owner && relocation_owner != active_conversation))   /* only where the text has become shorter */
+        return 0;
+    const int number = find_movable_bookmark(tokens, common);
+    if (number < 0)
+        return 0;
+    const int start = collect_movable_pieces(tokens, common, bookmarks[number].at);
+    if (!movable_piece_count || (movable_pieces[0].from - movable_pieces[0].to) % 2 || movable_end - start < shortest_movable_text)
+        return 0;
+    const int first = movable_pieces[movable_piece_count - 1].from, end = bookmarks[number].at;
+    relocation_owner = active_conversation;
+    relocated_bookmark = malloc(sizeof *relocated_bookmark);
+    *relocated_bookmark = bookmarks[number];
+    for (int i = 0; i < 2 * LONG_MEMORIES; i++) {
+        const int memory = i / 2, is_paired = memory != 3;
+        size_t place_bytes;
+        const uint8_t *places = address_of_memory(memory, i % 2, &place_bytes);
+        const size_t first_place = (size_t)first >> is_paired, count = ((size_t)(end + is_paired) >> is_paired) - first_place;
+        relocated_rows[memory][i % 2] = malloc(count * place_bytes);
+        memcpy(relocated_rows[memory][i % 2], places + first_place * place_bytes, count * place_bytes);
+    }
+    return start;
+}
+
+static void discard_moved_rows(void)
+{
+    for (int i = 0; i < 2 * LONG_MEMORIES; i++) {
+        free(relocated_rows[i / 2][i % 2]);
+        relocated_rows[i / 2][i % 2] = NULL;
+    }
+    free(relocated_bookmark);
+    relocated_bookmark = NULL;
+    relocation_owner = NULL;
+}
+
+/* Cosine and sine of the angles by which a row turns when it moves back so many places. */
+static void compute_turn(float turn[64], int places, const float *speeds)
+{
+    for (int i = 0; i < 32; i++) {
+        turn[2 * i] = (float)cos(-(double)places * speeds[i]);
+        turn[2 * i + 1] = (float)sin(-(double)places * speeds[i]);
+    }
+}
+
+static void turn_pair(float *a, float *b, const float *turn)
+{
+    const float x = *a, y = *b;
+    *a = x * turn[0] - y * turn[1];
+    *b = x * turn[1] + y * turn[0];
+}
+
+static void move_piece(int number, int first_set_aside)
+{
+    const int to = movable_pieces[number].to, distance = movable_pieces[number].from - to, count = movable_pieces[number].n;
+    float turn[64];
+    compute_turn(turn, distance, later_layer_speeds);
+    for (int i = 0; i < 2 * LONG_MEMORIES; i++) {
+        const int memory = i / 2, is_paired = memory != 3, shift = (distance >> is_paired) - (first_set_aside >> is_paired);
+        size_t place_bytes;
+        uint8_t *places = address_of_memory(memory, i % 2, &place_bytes);
+        for (int place = to >> is_paired; place < (to + count + is_paired) >> is_paired; place++) {
+            __fp16 *numbers = memcpy(places + (size_t)place * place_bytes, relocated_rows[memory][i % 2] + (size_t)(place + shift) * place_bytes, place_bytes);
+            numbers += place_bytes / 2 - 64;
+            for (int k = 0; k < 64; k += 2) {
+                float a = numbers[k], b = numbers[k + 1];
+                turn_pair(&a, &b, turn + k);
+                numbers[k] = a;
+                numbers[k + 1] = b;
+            }
+        }
+    }
+}
+
+static void turn_bookmark(int places)
+{
+    float turn[64], pair[2];
+    for (int layer = 0; layer < ALL_LAYERS; layer++) {
+        compute_turn(turn, places, rotation_speeds(layer));
+        for (int row = 0; row < RECENT_ROWS; row++)
+            for (int k = 0; k < 64; k += 2) {
+                uint16_t *halves = relocated_bookmark->key_value_rows[layer][row] + KEY_VALUE_WIDTH - 64 + k;
+                uint32_t bits[2] = {(uint32_t)halves[0] << 16, (uint32_t)halves[1] << 16};
+                memcpy(pair, bits, 8);
+                turn_pair(&pair[0], &pair[1], turn + k);
+                memcpy(bits, pair, 8);
+                for (int i = 0; i < 2; i++)
+                    halves[i] = (uint16_t)((bits[i] + 0x7fff + (bits[i] >> 16 & 1)) >> 16);
+            }
+    }
+}
+
+/* The new text has been read up to the first piece. */
+static void relocate_rows(void)
+{
+    for (int i = movable_piece_count - 1; i >= 0; i--)
+        move_piece(i, movable_pieces[movable_piece_count - 1].from);
+    turn_bookmark(movable_pieces[0].from - movable_pieces[0].to);
+    text_length = movable_end;
+    const int number = save_bookmark();
+    relocated_bookmark->at = movable_end;
+    bookmarks[number] = *relocated_bookmark;
+    copy_bookmark_into_rings(number);
+    forget_scores();
+    discard_moved_rows();
+}
+
+/* ---- the text of a conversation becomes this one: what both share stays, the rest is read */
+
+/* The same conversation with another last message, for the second time: what they share is read whole first and leaves a bookmark, so that the
+   next one begins right behind it. That costs three seconds once. Returns where it ends, or 0. */
+static int find_branch(int from, int common, int length)
+{
+    int position = length - 1;
+    if (common - from <= HALF_PAGE_ROWS + 2 || common >= length - 1)
+        return 0;
+    while (position > from + HALF_PAGE_ROWS + 2 && position >= length - HALF_PAGE_ROWS && text_tokens[position] != USER)
+        position--;
+    if (position <= from + HALF_PAGE_ROWS + 2 || position >= common || text_tokens[position] != USER)
+        return 0;
+    const bool is_known = position == branch_position;
+    branch_position = position;
+    return is_known ? position : 0;
+}
+
+static int synchronize_text(ds4_session *session, const ds4_tokens *tokens, char *message, size_t message_room)
+{
+    const int length = tokens->len;
+    if (length >= session->ctx)
+        return explain_failure(message, message_room, "the text has %d tokens, the context %d", length, session->ctx);
+    if (length < 1)
+        return explain_failure(message, message_room, "nothing to read");
+    if (!extend_long_memory(length))
+        return explain_failure(message, message_room, "this Mac has no memory left for a text of %d tokens", length);
+    int common = ds4_session_common_prefix(session, tokens), page_end = ds4_session_interior(session, common, length);
+    if (page_end == length) {
+        ds4_session_rewind(session, length);
+        page_end = 0;
+    }
+    if (common == length && common == text_length) {
+        ensure_token_scores(session);
+        return 0;
+    }
+    if (common == length)
+        common--;
+    const int moved = find_movable_rows(tokens, common);
+    int from = common < text_length || !session->live ? rewind_to_position(common) : common;
+    if (page_end) {
+        restore_page_bookmark(page_end);
+        from = page_end;
+    }
+    const bool is_cut = from < text_length, is_message_replaced = common < own_text_start;
+    if (is_cut)
+        rebuild_token_memory(from);
+    pending_exit_position = certain_next_token = -1;
+    text_length = from;
+    for (int i = 0; i < picture_count; i++)
+        if (pictures_in_text[i].at + pictures_in_text[i].n > from && !pictures_in_text[i].rows)
+            return explain_failure(message, message_room, "the picture has to be looked at again");
+    memcpy(text_tokens + from, tokens->v + from, sizeof(int) * (size_t)(length - from));
+    if (ingest_listener)
+        ingest_listener(ingest_listener_context, "prefill_chunk", from, length);
+    synchronize_token_list(from);
+    const int stop = moved ? moved : is_cut && is_message_replaced && !picture_count ? find_branch(from, common, length) : 0;
+    bool is_read = from >= (stop ? stop : length) || ingest_tokens(from, stop ? stop : length, page_end != 0, true);
+    if (is_read && moved)
+        relocate_rows();
+    if (is_read && stop && text_length < length)
+        is_read = ingest_tokens(text_length, length, false, true);
+    if (!is_read) {
+        if (relocation_owner == active_conversation)
+            discard_moved_rows();
+        rebuild_token_memory(text_length);
+        synchronize_token_list(0);
+        explain_failure(message, message_room, "interrupted");
+        return DS4_SESSION_SYNC_INTERRUPTED;
+    }
+    synchronize_token_list(from);
+    if (common > from)
+        rebuild_token_memory(common);
+    for (int i = common; i < text_length; i++)
+        memorize_generated_token(i, NULL);
+    collect_listings(common, text_length);
+    own_text_start = text_length;
+    save_bookmark();
+    shorten_long_memory();
+    if (ingest_listener)
+        ingest_listener(ingest_listener_context, "prefill_chunk", length, length);
+    return 0;
+}
+
+static bool is_same_picture(int number, const ds4_vision_span *span)
+{
+    return pictures_in_text[number].n == (int)span->embedding.token_count &&
+           !memcmp(pictures_in_text[number].sign, span->embedding.fingerprint, sizeof pictures_in_text[number].sign);
+}
+
+/* The places of pictures look alike in the text: what tells them apart is the picture's fingerprint. */
+int ds4_session_sync_multimodal(ds4_session *session, const ds4_tokens *tokens, const ds4_vision_span *spans, size_t count, char *message, size_t message_room)
+{
+    OWN_GPU(session);
+    if (count > PICTURE_LIMIT)
+        return explain_failure(message, message_room, "more than %d pictures", PICTURE_LIMIT);
+    int same = 0;
+    while (same < picture_count && same < (int)count && pictures_in_text[same].at == (int)spans[same].token_start && is_same_picture(same, &spans[same]))
+        same++;
+    int unchanged = text_length;
+    if (same < picture_count && pictures_in_text[same].at < unchanged)
+        unchanged = pictures_in_text[same].at;
+    if (same < (int)count && (int)spans[same].token_start < unchanged)
+        unchanged = (int)spans[same].token_start;
+    if (unchanged < text_length)
+        ds4_session_rewind(session, unchanged);
+    picture_count = (int)count;
+    for (size_t i = 0; i < count; i++) {
+        pictures_in_text[i].at = (int)spans[i].token_start;
+        pictures_in_text[i].n = (int)spans[i].embedding.token_count;
+        pictures_in_text[i].rows = spans[i].embedding.data;
+        memcpy(pictures_in_text[i].sign, spans[i].embedding.fingerprint, sizeof pictures_in_text[i].sign);
+    }
+    const int problem = synchronize_text(session, tokens, message, message_room);
+    for (int i = 0; i < picture_count; i++)
+        pictures_in_text[i].rows = NULL;
+    return problem;
+}
+
+int ds4_session_sync(ds4_session *session, const ds4_tokens *tokens, char *message, size_t message_room)
+{
+    return ds4_session_sync_multimodal(session, tokens, NULL, 0, message, message_room);
+}
+
+ds4_session_rewrite_result ds4_session_rewrite_from_common(ds4_session *session, const ds4_tokens *tokens, int common, char *message, size_t message_room)
+{
+    return ds4_session_sync(session, tokens, message, message_room) ? DS4_SESSION_REWRITE_ERROR : DS4_SESSION_REWRITE_OK;
+}
+
+/* ---- one token */
+static void set_choice_rule(float new_temperature, int new_top_k, float new_top_p, float new_min_p)
+{
+    temperature = new_temperature;
+    top_k = new_top_k;
+    top_p = new_top_p <= 0 ? 1 : new_top_p;
+    min_p = new_min_p;
+}
+
+static const float *scores_of_next_token(void)
+{
+    return current_token_scores() + (size_t)session_state.row * VOCABULARY_SIZE;
+}
+
+int ds4_session_argmax_excluding(ds4_session *session, int excluded)
+{
+    ensure_token_scores(session);
+    VISIT(session);
+    const float *scores = discourage_said_tokens(scores_of_next_token(), 0, 0);
+    for (;;) {
+        int best = -1;
+        for (int token = 0; token < VOCABULARY_SIZE; token++)
+            if (token != excluded && (best < 0 || scores[token] > scores[best]))
+                best = token;
+        if (!text_length || !repeats_end_of_token(text_tokens[text_length - 1], best))
+            return best;
+        scores = exclude_token(scores, best);
+    }
+}
+
+int ds4_session_argmax(ds4_session *session)
+{
+    return ds4_session_argmax_excluding(session, -1);
+}
+
+/* The first token of a round stands under the same rules as the others. What was drawn behind the last one still counts if the caller has not
+   changed how he wants it drawn. */
+int ds4_session_sample(ds4_session *session, float new_temperature, int new_top_k, float new_top_p, float new_min_p, uint64_t *dice)
+{
+    ensure_token_scores(session);
+    VISIT(session);
+    set_choice_rule(new_temperature, new_top_k, new_top_p, new_min_p);
+    const ChoiceRule rule = current_choice_rule();
+    if (certain_next_token >= 0 && !memcmp(&rule, &rule_of_next_token, sizeof rule))
+        return certain_next_token;
+    pending_exit_position = certain_next_token = -1;
+    if (dice && *dice)
+        random_state = *dice;
+    const float *scores = select_tokens_without_echo(discourage_said_tokens(scores_of_next_token(), 0, 0),
+        text_length ? text_tokens[text_length - 1] : -1, &large_model_choice);
+    avoid_repetition(text_length, scores, &large_model_choice);
+    const int token = choose_token(&large_model_choice);
+    if (dice)
+        *dice = random_state;
+    return token;
+}
+
+int ds4_session_eval(ds4_session *session, int token, char *message, size_t message_room)
+{
+    OWN_GPU(session);
+    if (text_length + 2 >= session->ctx)
+        return explain_failure(message, message_room, "the context is full");
+    if (text_length >= scored_position && text_length < scored_position + scored_row_count && text_tokens[text_length] == token) {
+        memorize_token(text_length, token_cost[text_length]);   /* it was taken back and is given again */
+        session->row = text_length++ - scored_position;
+        session->live = true;
+        certain_next_token = -1;
+        reused_token_count++;
+        synchronize_token_list(text_length - 1);
+        return 0;
+    }
+    ensure_token_scores(session);
+    if (token != certain_next_token)
+        pending_exit_position = -1;
+    text_tokens[text_length] = token;
+    memorize_generated_token(text_length, text_length ? scores_of_next_token() : NULL);
+    ingest_last_tokens(text_length, text_length + 1);
+    synchronize_token_list(text_length - 1);
+    return 0;
+}
+
+/* ======== SEVERAL CONVERSATIONS ======== in one evaluation, each with its own memory, text and dice. An evaluation costs some 25 ms and 11 more
+   for every row, so the certain token of one more conversation always counts. */
+
+/* The scores of whoever had the engine go with him. */
+static size_t size_of_live_scores(void)
+{
+    const int rows = session_state.row + 1 > scored_row_count ? session_state.row + 1 : scored_row_count;
+    return (size_t)rows * VOCABULARY_SIZE * 4;
+}
+
+static void leave_conversation(void)
+{
+    if (!scores_owner)
+        return;
+    active_conversation = scores_owner;
+    if (session_state.live)
+        memcpy(preserved_scores, scores_of_row(0), size_of_live_scores());
+    scores_owner = NULL;
+}
+
+/* From here on the engine works for this one. A session is the first thing in its conversation. */
+static void enter_conversation(const ds4_session *session)
+{
+    Conversation *const conversation = (Conversation *)(uintptr_t)session;
+    if (conversation != scores_owner) {
+        leave_conversation();
+        active_conversation = scores_owner = conversation;
+        if (session_state.live)
+            memcpy(cpu_address(token_scores), preserved_scores, size_of_live_scores());
+        next_phrase_position = announced_phrase_position = -1;
+    }
+    active_conversation = conversation;
+}
+
+/* ---- a round for one of them */
+static void take_wishes(const ds4_round *round)
+{
+    set_choice_rule(round->temperature, round->top_k, round->top_p, round->min_p);
+    if (round->rng && *round->rng)
+        random_state = *round->rng;
+}
+
+/* The certain token goes in. Returns 0, or the row in which the last evaluation has read it already. */
+static int append_first_token(ds4_session *session, int token)
+{
+    const int position = text_length;
+    const bool is_evaluated = position > scored_position && position < scored_position + scored_row_count && text_tokens[position] == token;
+    text_tokens[position] = token;
+    if (token != certain_next_token)
+        pending_exit_position = -1;
+    memorize_generated_token(position, position ? scores_of_next_token() : NULL);
+    return is_evaluated ? position - scored_position : 0;
+}
+
+/* The tokens of a round are handed over. rows: so many have been written into the rings. */
+static void deliver_tokens(ds4_round *round, int position, int count, int rows)
+{
+    ds4_session *const session = round->session;
+    text_length = position + count;
+    if (rows)
+        session->seen = position + rows;
+    remember_overwritten_rows(session->seen);
+    session->row = last_scored_row;
+    session->live = true;
+    certain_next_token = text_tokens[text_length];
+    rule_of_next_token = current_choice_rule();
+    if (round->rng)
+        *round->rng = random_state;
+    memcpy(round->out, text_tokens + position, sizeof(int) * (size_t)count);
+    for (int i = 0; i < count; i++)
+        if (round->out[i] == round->eos) {
+            count = i + 1;
+            ds4_session_rewind(session, position + count);
+        }
+    synchronize_token_list(position);
+    round->got = count;   /* last: from now on the conversation goes its own way */
+}
+
+/* Returns how many tokens may still come, or 0 when the context is full. */
+static int begin_round(ds4_round *round, char *message, size_t message_room)
+{
+    int room = round->session->ctx - text_length - 8;
+    room = round->most < room ? round->most : room;
+    room = round->cap < room ? round->cap : room;
+    if (room < 1) {
+        explain_failure(message, message_room, "the context is full");
+        round->got = -1;
+        return 0;
+    }
+    if (!round->session->live && text_length) {
+        enter_conversation(round->session);
+        ingest_last_tokens(text_length - 1, text_length);
+    }
+    take_wishes(round);
+    return room;
+}
+
+static void generate_for_one(ds4_round *round, char *message, size_t message_room)
+{
+    OWN_GPU(round->session);
+    const int room = begin_round(round, message, message_room);
+    if (!room)
+        return;
+    const int position = text_length, row = append_first_token(round->session, round->first);
+    const int count = row ? reuse_evaluated_rows(row, room) : generate_some_tokens(position, room);
+    deliver_tokens(round, position, count, row ? 0 : current_row_count);
+}
+
+/* ---- a round for up to six of them */
+
+/* What needs no evaluation, or one of its own, goes first. Returns whether this one takes part in the common one. */
+static bool prepare_common_round(ds4_round *round, int number, int *problem, char *message, size_t message_room)
+{
+    active_conversation = gpu_owner = (Conversation *)round->session;
+    const int room = begin_round(round, message, message_room);
+    if (!room) {
+        *problem = 1;
+        return false;
+    }
+    const int position = text_length, row = append_first_token(round->session, round->first);
+    if (row) {
+        deliver_tokens(round, position, reuse_evaluated_rows(row, room), 0);
+        return false;
+    }
+    current_text_kind = identify_text_kind(position);
+    detect_repetition(position);
+    quotation_sources[number] = find_quotation(position, room, &quotation_token_counts[number], &quotation_kinds[number]);
+    if (quotation_token_counts[number] > 5) {
+        enter_conversation(round->session);
+        const int count = verify_long_quotation(position, quotation_sources[number], quotation_token_counts[number], quotation_kinds[number]);
+        deliver_tokens(round, position, count, current_row_count);
+        return false;
+    }
+    prepared_rounds[number].at = position;
+    prepared_rounds[number].random_state = random_state;
+    prepared_rounds[number].way = current_text_kind;
+    remaining_tokens[number] = room;
+    served_rounds[number] = round;
+    return true;
+}
+
+static void enter_common_round(int number)
+{
+    active_conversation = gpu_owner = (Conversation *)served_rounds[number]->session;
+    take_wishes(served_rounds[number]);
+    random_state = prepared_rounds[number].random_state;
+    current_text_kind = prepared_rounds[number].way;
+}
+
+/* Everybody brings his certain token, and quoted ones; the small model predicts only in tool calls of two, where four of five stand. */
+static void generate_common_round(int count)
+{
+    int kind = 0, rows = 0;
+    leave_conversation();
+    for (int i = 0; i < count; i++) {
+        enter_common_round(i);
+        kind = current_text_kind > kind ? current_text_kind : kind;
+        const int left = ROWS_PER_EVALUATION - rows - (count - i - 1) * (ROWS_PER_EVALUATION / count);
+        const bool may_predict = quotation_token_counts[i] || count == 1 || (count == 2 && current_text_kind == IS_TOOL_CALL);
+        const int most = !may_predict ? 1 : left < remaining_tokens[i] ? left : remaining_tokens[i];
+        prepared_rounds[i] = prepare_predictions(prepared_rounds[i].at, most, rows, quotation_sources[i], quotation_token_counts[i],
+            quotation_kinds[i], count == 1, false);
+        rows += prepared_rounds[i].k;
+    }
+    evaluated_part_count = evaluated_row_count = 0;
+    for (int i = 0; i < count; i++) {
+        active_conversation = (Conversation *)served_rounds[i]->session;
+        add_rows_of_conversation(prepared_rounds[i].at, prepared_rounds[i].k);
+    }
+    const double begun = current_milliseconds();
+    current_text_kind = kind;
+    evaluate_prepared_rows();
+    memset(row_is_inside_word, 0, sizeof row_is_inside_word);
+    memcpy(missing_cost_copy, missing_cost_of_row, sizeof missing_cost_copy);
+    large_model_ms += current_milliseconds() - begun;
+    generation_round_count++;
+    for (int i = 0; i < count; i++) {
+        active_conversation = (Conversation *)served_rounds[i]->session;
+        memcpy(preserved_scores, scores_of_row(prepared_rounds[i].row), (size_t)prepared_rounds[i].k * VOCABULARY_SIZE * 4);
+    }
+    for (int i = 0; i < count; i++) {
+        leave_conversation();
+        enter_common_round(i);
+        session_state.row = 0;
+        session_state.live = false;
+        current_row_count = prepared_rounds[i].k < 2 ? 2 : prepared_rounds[i].k;
+        const int accepted = verify_predictions(&prepared_rounds[i], preserved_scores[0], false, false);
+        deliver_tokens(served_rounds[i], prepared_rounds[i].at, accepted, current_row_count);
+    }
+    leave_conversation();
+}
+
+/* The caller has the engine. Returns 1 when one of them could not go on. */
+static int generate_for_several(ds4_round **rounds, int count, char *message, size_t message_room)
+{
+    int problem = 0;
+    for (int first = 0; first < count; first += ROWS_PER_EVALUATION) {
+        const int some = count - first < ROWS_PER_EVALUATION ? count - first : ROWS_PER_EVALUATION;
+        int common = 0;
+        if (some == 1) {
+            gpu_owner = (Conversation *)rounds[first]->session;
+            generate_for_one(rounds[first], message, message_room);
+            continue;
+        }
+        first_served++;
+        for (int i = 0; i < some; i++) {
+            ds4_round *round = rounds[first + (i + first_served) % some];
+            common += prepare_common_round(round, common, &problem, message, message_room);
+        }
+        if (common)
+            generate_common_round(common);
+    }
+    return problem;
+}
+
+/* ---- the line at the GPU. Who wants tokens says so and waits. Whoever finds the GPU free lets the others that are awake say what they want, then
+   takes all of them into one evaluation. A long text that is read stops between two chapters while somebody stands here. */
+static void serve_waiting_conversations(void)
+{
+    const int count = waiting_round_count;
+    Conversation *const previous_owner = gpu_owner;
+    memcpy(rounds_being_served, waiting_rounds, sizeof *rounds_being_served * (size_t)count);
+    waiting_round_count = 0;
+    if (!ownership_depth++)
+        gpu_owner = (Conversation *)rounds_being_served[0]->session;
+    generate_for_several(rounds_being_served, count, waiting_error, sizeof waiting_error);
+    for (int i = 0; i < count && ds4_wake; i++)
+        ds4_wake(rounds_being_served[i]->task);
+    if (--ownership_depth)
+        gpu_owner = previous_owner;
+    else
+        give_gpu_to_next();
+}
+
+int ds4_session_eval_speculative(ds4_session *session, int first, int most, int end_token, float wanted_temperature, int wanted_top_k, float wanted_top_p,
+    float wanted_min_p, uint64_t *dice, int *tokens, int token_room, char *message, size_t message_room)
+{
+    ds4_round round = {.session = session, .first = first, .most = most, .eos = end_token, .top_k = wanted_top_k, .temperature = wanted_temperature,
+        .top_p = wanted_top_p, .min_p = wanted_min_p, .rng = dice, .out = tokens, .cap = token_room, .got = STILL_WAITING, .task = ds4_me ? ds4_me() : 0};
+    waiting_rounds[waiting_round_count++] = &round;
+    ((Conversation *)session)->last_generation_time = current_milliseconds();
+    while (round.got == STILL_WAITING) {
+        if (gpu_owner) {
+            ds4_sleep();
+            continue;
+        }
+        if (open_conversation_count > 1 && ds4_yield)
+            ds4_yield();
+        if (round.got == STILL_WAITING && !gpu_owner)
+            serve_waiting_conversations();
+    }
+    if (round.got < 0)
+        explain_failure(message, message_room, "%s", waiting_error);
+    return round.got;
+}
+
+int ds4_sessions_eval_rounds(ds4_round *rounds, int count, char *message, size_t message_room)
+{
+    if (count > CONVERSATION_LIMIT)
+        return explain_failure(message, message_room, "too many conversations");
+    if (count < 1)
+        return 0;
+    for (int i = 0; i < count; i++)
+        requested_rounds[i] = rounds + i;
+    OWN_GPU(rounds[0].session);
+    return generate_for_several(requested_rounds, count, message, message_room);
+}
+
+static int number_of_waiting_conversations(void)
+{
+    return waiting_round_count + waiting_owner_count;
+}
+
+static bool others_are_generating(void)
+{
+    if (number_of_waiting_conversations())
+        return true;
+    for (int i = 0; i < CONVERSATION_LIMIT && open_conversation_count > 1; i++)
+        if (conversations[i] && conversations[i] != active_conversation && conversations[i]->is_open &&
+            current_milliseconds() - conversations[i]->last_generation_time < 3000)
+            return true;
+    return false;
+}
+
+void ds4_read_pieces(int tokens)
+{
+    shared_chapter_limit = tokens < PAGE_ROWS ? PAGE_ROWS : tokens > CHAPTER_ROWS ? CHAPTER_ROWS : tokens / PAGE_ROWS * PAGE_ROWS;
+}
+
+/* Between two chapters of a long text: the others have their turn, for half the time this one had. */
+static void let_others_generate(const ds4_session *session, double chapter_ms)
+{
+    if (waiting_owner_count) {
+        const int depth = ownership_depth;
+        if (waiting_round_count)
+            serve_waiting_conversations();
+        ownership_depth = 0;
+        give_gpu_to_next();
+        wait_for_gpu_ownership(session);
+        ownership_depth = depth;
+    }
+    const double end = current_milliseconds() + chapter_ms / 2;
+    while (waiting_round_count && current_milliseconds() < end) {
+        serve_waiting_conversations();
+        if (ds4_yield)
+            ds4_yield();
+    }
+    enter_conversation(session);
+}
+
+/* ======== A CONVERSATION AS A FILE ======== eight numbers, the text, the last recent rows, the long memory, the scores of the next token */
+enum { SAVED_LENGTH = 2, SAVED_VOCABULARY, SAVED_LIVE, SAVED_NEXT_TOKEN, SAVED_OWN_START, SAVED_EXIT_START };
+
+static uint64_t compute_saved_size(int length, bool is_live)
+{
+    const uint64_t tokens = (uint64_t)length, places = 3 * (tokens / 2) + tokens;
+    return 32 + 8 + 20 * tokens + ALL_LAYERS * (uint64_t)recent_row_count(length) * KEY_VALUE_WIDTH * 2 + sizeof bookmarks[0].pool +
+           1280 * places + (is_live ? 4ull * VOCABULARY_SIZE : 0);
+}
+
+uint64_t ds4_session_payload_bytes(ds4_session *session)
+{
+    VISIT(session);
+    if (!text_length || interrupted_position)
+        return 0;
+    return compute_saved_size(text_length, session->live) + (session->live && certain_next_token >= 0 ? sizeof rule_of_next_token : 0);
+}
+
+/* One function for both directions, so that a part which is left out is left out in both. */
+static bool transfer(FILE *file, void *address, uint64_t bytes, bool is_loading)
+{
+    return (is_loading ? fread(address, 1, bytes, file) : fwrite(address, 1, bytes, file)) == bytes;
+}
+
+static bool transfer_conversation(FILE *file, int bookmark, int length, float *scores, bool is_loading, double *exit)
+{
+    const uint64_t tokens = (uint64_t)length;
+    bool is_right = transfer(file, text_tokens, 4 * tokens, is_loading) && transfer(file, token_cost, 4 * tokens, is_loading) &&
+                    transfer(file, token_evidence, 4 * tokens, is_loading) && transfer(file, exit_probability, 8 * tokens, is_loading) &&
+                    transfer(file, exit, 8, is_loading);
+    for (int layer = 0; layer < ALL_LAYERS; layer++)
+        is_right = is_right && transfer(file, bookmarks[bookmark].key_value_rows[layer], (uint64_t)recent_row_count(length) * KEY_VALUE_WIDTH * 2, is_loading);
+    is_right = is_right && transfer(file, bookmarks[bookmark].pool, sizeof bookmarks[bookmark].pool, is_loading);
+    for (int memory = 0; memory < LONG_MEMORIES; memory++) {
+        const uint64_t places = memory == 3 ? tokens : tokens / 2;
+        is_right = is_right && transfer(file, cpu_address(long_memory_values[memory]), 1024 * places, is_loading) &&
+                   transfer(file, cpu_address(long_memory_keys[memory]), 256 * places, is_loading);
+    }
+    return is_right && (!scores || transfer(file, scores, 4 * VOCABULARY_SIZE, is_loading));
+}
+
+int ds4_session_save_payload(ds4_session *session, FILE *file, char *message, size_t message_room)
+{
+    OWN_GPU(session);
+    if (!text_length || interrupted_position)
+        return explain_failure(message, message_room, "nothing to save");
+    const int bookmark = save_bookmark(), next = session->live ? certain_next_token + 1 : 0;
+    const bool has_exit = pending_exit_position == text_length;
+    double exit = has_exit ? pending_exit_probability : 0;
+    uint32_t header[8] = {SAVED_FILE_SIGNATURE, next ? SAVED_FILE_VERSION : 6, (uint32_t)text_length, VOCABULARY_SIZE, session->live, (uint32_t)next,
+        (uint32_t)own_text_start, has_exit ? (uint32_t)pending_exit_start + 1 : 0};
+    if (transfer(file, header, sizeof header, false) &&
+        transfer_conversation(file, bookmark, text_length, session->live ? (float *)scores_of_row(session->row) : NULL, false, &exit) &&
+        (!next || transfer(file, &rule_of_next_token, sizeof rule_of_next_token, false)))
+        return 0;
+    return explain_failure(message, message_room, "the conversation cannot be written: %s", strerror(errno));
+}
+
+/* The text of a file of another engine for this model: its tokens stand in front, and are read again. */
+static int ingest_old_file(ds4_session *session, FILE *file, uint32_t *header, uint64_t bytes, char *message, size_t message_room)
+{
+    uint32_t header_length = 8, length = header[SAVED_LENGTH];
+    if (header[0] == DS4_SESSION_PAYLOAD_MAGIC) {
+        header_length = DS4_SESSION_PAYLOAD_U32_FIELDS;
+        length = header[7];
+        if (bytes < 4 * header_length || !transfer(file, header + 8, 4 * (header_length - 8), true) || header[8] != LAYERS || header[9] != KEY_VALUE_WIDTH ||
+            header[10] != RECENT_ROWS || header[11] != VOCABULARY_SIZE || (header[12] & ~0x01000000u) - 0x413431u > 2)
+            return explain_failure(message, message_room, "not a 1214 session");
+    } else if (header[SAVED_VOCABULARY] != VOCABULARY_SIZE) {
+        return explain_failure(message, message_room, "different session vocabulary");
+    }
+    const uint64_t used = 4 * (header_length + (uint64_t)length);
+    if (!length || length >= (uint32_t)session->ctx || bytes <= used || bytes > INT64_MAX || !transfer(file, text_tokens, 4ull * length, true) ||
+        fseeko(file, (off_t)(bytes - used - 1), SEEK_CUR) || fgetc(file) == EOF)
+        return explain_failure(message, message_room, "cannot read the saved token history");
+    for (uint32_t i = 0; i < length; i++)
+        if ((uint32_t)text_tokens[i] >= VOCABULARY_SIZE)
+            return explain_failure(message, message_room, "invalid saved token");
+    typeof(display_listener) listener = display_listener;
+    display_listener = NULL;
+    const bool is_read = ingest_last_tokens(0, (int)length);
+    display_listener = listener;
+    if (!is_read) {
+        ds4_session_invalidate(session);
+        return DS4_SESSION_SYNC_INTERRUPTED;
+    }
+    for (int i = 0; i < text_length; i++)
+        memorize_generated_token(i, NULL);
+    collect_listings(0, text_length);
+    own_text_start = text_length;
+    synchronize_token_list(0);
+    save_bookmark();
+    return 0;
+}
+
+int ds4_session_load_payload(ds4_session *session, FILE *file, uint64_t bytes, char *message, size_t message_room)
+{
+    uint32_t header[DS4_SESSION_PAYLOAD_U32_FIELDS];
+    double exit;
+    OWN_GPU(session);
+    ds4_session_invalidate(session);
+    if (bytes < 32 || !transfer(file, header, 32, true))
+        return explain_failure(message, message_room, "missing saved session header");
+    if ((header[0] == SAVED_FILE_SIGNATURE && header[1] == 1) || (header[0] == DS4_SESSION_PAYLOAD_MAGIC && header[1] == DS4_SESSION_PAYLOAD_VERSION))
+        return ingest_old_file(session, file, header, bytes, message, message_room);
+    const uint32_t length = header[SAVED_LENGTH];
+    const bool is_live = header[SAVED_LIVE] == 1, has_rule = header[1] == SAVED_FILE_VERSION && header[SAVED_NEXT_TOKEN];
+    if (header[0] != SAVED_FILE_SIGNATURE || (header[1] != 6 && header[1] != SAVED_FILE_VERSION) || header[SAVED_VOCABULARY] != VOCABULARY_SIZE ||
+        !length || length >= (uint32_t)session->ctx || header[SAVED_LIVE] > 1 || header[SAVED_NEXT_TOKEN] > VOCABULARY_SIZE ||
+        header[SAVED_OWN_START] > length || header[SAVED_EXIT_START] > length ||
+        compute_saved_size((int)length, is_live) + (has_rule ? sizeof rule_of_next_token : 0) != bytes)
+        return explain_failure(message, message_room, "this conversation was saved by another engine");
+    if (!extend_long_memory((int)length))
+        return explain_failure(message, message_room, "this Mac has no memory left for a text of %u tokens", length);
+    if (!transfer_conversation(file, 0, (int)length, is_live ? (float *)scores_of_row(0) : NULL, true, &exit) ||
+        (has_rule && !transfer(file, &rule_of_next_token, sizeof rule_of_next_token, true)))
+        return explain_failure(message, message_room, "the saved conversation is cut short");
+    for (uint32_t i = 0; i < length; i++)
+        if ((uint32_t)text_tokens[i] >= VOCABULARY_SIZE || (token_evidence[i] & 0x7fffffffu) > i)
+            return explain_failure(message, message_room, "invalid conversation row");
+    bool knows_what_was_read = false;   /* older files do not */
+    for (uint32_t i = 0; i < length; i++)
+        knows_what_was_read |= exit_probability[i] < 0;
+    for (uint32_t i = 0; !knows_what_was_read && i < header[SAVED_OWN_START]; i++)
+        if (!(token_evidence[i] & 0x7fffffffu))
+            exit_probability[i] = -1;
+    bookmarks[0].at = text_length = (int)length;
+    copy_bookmark_into_rings(0);
+    own_text_start = (int)header[SAVED_OWN_START];
+    rebuild_token_memory(text_length);
+    rebuild_listings(own_text_start);
+    synchronize_token_list(0);
+    scored_row_count = session->row = 0;
+    session->live = is_live;
+    certain_next_token = has_rule ? (int)header[SAVED_NEXT_TOKEN] - 1 : -1;   /* without its rule it is drawn again */
+    if (header[SAVED_EXIT_START] && (has_rule || !header[SAVED_NEXT_TOKEN])) {
+        pending_exit_position = text_length;
+        pending_exit_start = (int)header[SAVED_EXIT_START] - 1;
+        pending_exit_probability = exit;
+    }
+    return 0;
+}
+
+/* ---- a copy that lies aside while the conversation goes on */
+int ds4_session_stage_payload(ds4_session *session, ds4_session_payload_file *staged, char *message, size_t message_room)
+{
+    OWN_GPU(session);
+    char path[1200];
+    const char *directory = getenv("TMPDIR");
+    snprintf(path, sizeof path, "%s/ds4-session-payload.XXXXXX", directory && *directory ? directory : ".");
+    memset(staged, 0, sizeof *staged);
+    const int descriptor = mkstemp(path);
+    FILE *file = descriptor < 0 ? NULL : fdopen(descriptor, "wb");
+    if (!file)
+        return explain_failure(message, message_room, "failed to create staged session payload");
+    int problem = ds4_session_save_payload(session, file, message, message_room);
+    const off_t bytes = ftello(file);
+    if (fclose(file) && !problem)
+        problem = explain_failure(message, message_room, "failed to write staged session payload");
+    if (problem) {
+        unlink(path);
+        return 1;
+    }
+    staged->path = strdup(path);
+    staged->bytes = (uint64_t)bytes;
+    return 0;
+}
+
+int ds4_session_write_staged_payload(const ds4_session_payload_file *staged, FILE *to, char *message, size_t message_room)
+{
+    FILE *from = staged && staged->path ? fopen(staged->path, "rb") : NULL;
+    bool is_right = true;
+    if (!from)
+        return explain_failure(message, message_room, "failed to open staged session payload");
+    for (size_t bytes; is_right && (bytes = fread(payload_copy_buffer, 1, sizeof payload_copy_buffer, from));)
+        is_right = fwrite(payload_copy_buffer, 1, bytes, to) == bytes;
+    fclose(from);
+    return is_right ? 0 : explain_failure(message, message_room, "failed to copy the session payload");
+}
+
+void ds4_session_payload_file_free(ds4_session_payload_file *staged)
+{
+    if (!staged)
+        return;
+    if (staged->path)
+        unlink(staged->path);
+    free(staged->path);
+    memset(staged, 0, sizeof *staged);
+}
+
+/* ======== WHAT THE PROGRAMS IN FRONT ASK ======== */
+
+bool ds4_log_is_tty(FILE *file)
+{
+    return isatty(fileno(file));
+}
+
+void ds4_log(FILE *file, ds4_log_type type, const char *format, ...)
+{
+    const bool has_colour = type != DS4_LOG_DEFAULT && ds4_log_is_tty(file);
+    va_list values;
+    va_start(values, format);
+    fputs(has_colour ? log_colours[type] : "", file);
+    vfprintf(file, format, values);
+    fputs(has_colour ? "\x1b[0m" : "", file);
+    va_end(values);
+}
+
+/* ---- opening: a file of the program lies where DS4_ASSET_ROOT says, or beside it */
+static void path_beside_program(char *path, size_t room, const char *name)
+{
+    const char *root = getenv("DS4_ASSET_ROOT");
+    char program[2048], real[2048], *slash = NULL;
+    uint32_t size = sizeof program;
+    if (root && *root) {
+        snprintf(path, room, "%s/%s", root, name);
+        if (!access(path, R_OK))
+            return;
+    }
+    if (!_NSGetExecutablePath(program, &size) && realpath(program, real))
+        slash = strrchr(real, '/');
+    snprintf(path, room, "%.*s%s", slash ? (int)(slash + 1 - real) : 0, slash ? real : "", name);
+}
+
+/* The pack: a directory, a file in it, or models/deepseek_1214 near the program. */
+static const char *find_model_file(const char *given)
+{
+    struct stat facts;
+    if (given && !stat(given, &facts)) {
+        const char *slash = strrchr(given, '/');
+        if (S_ISDIR(facts.st_mode))
+            snprintf(model_file_path, sizeof model_file_path, "%s/%s", given, model_file_name);
+        else
+            snprintf(model_file_path, sizeof model_file_path, "%.*s%s", slash ? (int)(slash + 1 - given) : 0, given, model_file_name);
+        if (!access(model_file_path, R_OK))
+            return model_file_path;
+    }
+    for (int i = 0; i < 3; i++) {
+        path_beside_program(model_file_path, sizeof model_file_path - 64, usual_model_folders[i]);
+        strlcat(model_file_path, "/", sizeof model_file_path);
+        strlcat(model_file_path, model_file_name, sizeof model_file_path);
+        if (!access(model_file_path, R_OK))
+            return model_file_path;
+    }
+    return given;
+}
+
+static bool read_directions(const char *path, void *to, size_t bytes)
+{
+    FILE *file = fopen(path, "rb");
+    const bool is_read = file && fread(to, 1, bytes, file) == bytes;
+    if (file)
+        fclose(file);
+    return is_read;
+}
+
+static int report_failure(const char *problem)
+{
+    fprintf(stderr, "ds4: %s\n", problem);
+    return 1;
+}
+
+/* --dir-steering-file: what every answer says along these directions is taken out, so strongly. */
+static const char *open_user_directions(const ds4_engine_options *options)
+{
+    const char *path = options->directional_steering_file;
+    if (options->directional_steering_attn == 0 && options->directional_steering_ffn == 0)
+        return NULL;
+    if (!path)
+        return "directional steering needs --dir-steering-file";
+    if (!read_directions(path, cpu_address(user_directions), LAYERS * ROW_WIDTH * 4))
+        return describe_problem("failed to load directional steering vectors from %s", path);
+    user_directions_loaded = true;
+    user_attention_strength = options->directional_steering_attn;
+    user_expert_strength = options->directional_steering_ffn;
+    fprintf(stderr, "ds4: directional steering enabled: %s attn=%g ffn=%g\n", path, user_attention_strength, user_expert_strength);
+    return NULL;
+}
+
+int ds4_engine_open(ds4_engine **engine, const ds4_engine_options *options)
+{
+    const int most_experts = options->ssd_streaming_cache_experts ? (int)options->ssd_streaming_cache_experts
+        : options->ssd_streaming_cache_bytes ? (int)(options->ssd_streaming_cache_bytes / EXPERT_BYTES) : EXPERT_TOTAL;
+    char kernels[2400];
+    const char *problem;
+    path_beside_program(kernels, sizeof kernels, "kernels.metal");
+    keep_shelves_after_exit = options->keep_experts;
+    every_expert_required = ingest_with_every_expert = options->wait_for_every_expert;
+    if (options->read_quickly)
+        ds4_read_quickly(true);
+    if (options->power_percent >= 1 && options->power_percent < 100)
+        gpu_power_percent = options->power_percent;
+    if ((problem = initialize_engine(find_model_file(options->model_path), kernels, most_experts)))
+        return report_failure(problem);
+    engine_instance.open = 1;
+    *engine = &engine_instance;
+    if ((problem = open_user_directions(options)))
+        return report_failure(problem);
+    if ((problem = ds4_e5b_set(getenv("DS4_E5B") ?: "off")) || (problem = ds4_bf_set(getenv("DS4_BLACKFROST") ?: "off")))
+        return report_failure(problem);
+    const bool is_vision_named = options->vision_path && *options->vision_path;
+    problem = ds4_engine_set_vision(&engine_instance, is_vision_named ? options->vision_path : ds4_pack_vision_file());
+    if (problem && is_vision_named)
+        return report_failure(problem);
+    return 0;
+}
+
+int ds4_engine_create_with_gpu_config(ds4_engine **engine, const ds4_engine_options *options, const struct ds4_gpu_config *config)
+{
+    return ds4_engine_open(engine, options);
+}
+
+void ds4_engine_close(ds4_engine *engine)
+{
+}
+
+/* ---- conversations */
+int ds4_session_create(ds4_session **session, ds4_engine *engine, int context)
+{
+    int number = 0;
+    while (number < CONVERSATION_LIMIT && conversations[number] && conversations[number]->is_open)
+        number++;
+    if (number == CONVERSATION_LIMIT)
+        return report_failure("too many conversations at a time");
+    if (!conversations[number]) {
+        void *address = mmap(NULL, sizeof(Conversation), PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
+        conversations[number] = address == MAP_FAILED ? NULL : address;
+    }
+    if (!conversations[number] || (!conversations[number]->has_memory && !allocate_conversation(number)))
+        return report_failure("no memory for one more conversation");
+    OWN_GPU((ds4_session *)conversations[number]);
+    session_state = (ds4_session){.ctx = context < LONGEST_TEXT - 64 ? context : LONGEST_TEXT - 64};
+    ds4_session_invalidate(&session_state);
+    open_conversation_count += !active_conversation->is_open;
+    active_conversation->is_open = true;
+    *session = &session_state;
+    return 0;
+}
+
+void ds4_session_free(ds4_session *session)
+{
+    if (!session)
+        return;
+    OWN_GPU(session);
+    ds4_session_invalidate(session);
+    open_conversation_count--;
+    active_conversation->is_open = false;
+}
+
+void ds4_session_set_progress(ds4_session *session, ds4_session_progress_fn listener, void *context)
+{
+    VISIT(session);
+    ingest_listener = listener;
+    ingest_listener_context = context;
+}
+
+void ds4_session_set_display_progress(ds4_session *session, ds4_session_progress_fn listener, void *context)
+{
+    VISIT(session);
+    display_listener = listener;
+    display_listener_context = context;
+}
+
+void ds4_session_set_cancel(ds4_session *session, ds4_session_cancel_fn wanted, void *context)
+{
+    VISIT(session);
+    is_stop_wanted = wanted;
+    stop_wanted_context = context;
+}
+
+int ds4_session_power(ds4_session *session)
+{
+    return gpu_power_percent;
+}
+
+int ds4_session_set_power(ds4_session *session, int percent)
+{
+    if (percent < 1 || percent > 100)
+        return 1;
+    gpu_power_percent = percent;
+    return 0;
+}
+
+float ds4_session_directional_steering_ffn(ds4_session *session)
+{
+    return user_expert_strength;
+}
+
+int ds4_session_set_directional_steering_ffn(ds4_session *session, float strength)
+{
+    if (!isfinite(strength) || fabsf(strength) > 100)
+        return 1;
+    if (strength != 0 && !user_directions_loaded)
+        return report_failure("live FFN steering needs a directional steering vector loaded at startup");
+    user_expert_strength = strength;
+    return 0;
+}
+
+/* A switch that changes how the next tokens come: what has been evaluated ahead no longer counts. */
+void ds4_session_reproject(ds4_session *session)
+{
+    OWN_GPU(session);
+    pending_exit_position = certain_next_token = -1;
+    scored_row_count = 0;
+}
+
+bool ds4_session_vision_fingerprint_prefix_matches(const ds4_session *session, const ds4_vision_span *spans, size_t count)
+{
+    VISIT(session);
+    bool is_same = text_length && picture_count <= (int)count;
+    for (int i = 0; is_same && i < picture_count; i++)
+        is_same = is_same_picture(i, &spans[i]);
+    return is_same;
+}
+
+bool ds4_session_vision_prefix_matches(const ds4_session *session, const ds4_vision_span *spans, size_t count)
+{
+    VISIT(session);
+    bool is_same = ds4_session_vision_fingerprint_prefix_matches(session, spans, count);
+    for (int i = 0; is_same && i < picture_count; i++)
+        is_same = pictures_in_text[i].at == (int)spans[i].token_start;
+    return is_same && (picture_count == (int)count || (int)spans[picture_count].token_start >= text_length);
+}
+
+bool ds4_session_vision_state_matches(const ds4_session *session, const ds4_vision_span *spans, size_t count)
+{
+    VISIT(session);
+    return picture_count == (int)count && ds4_session_vision_prefix_matches(session, spans, count);
+}
+
+bool ds4_session_rebase_vision_state(const ds4_session *session, ds4_vision_span *spans, size_t count)
+{
+    VISIT(session);
+    if (picture_count != (int)count || !ds4_session_vision_fingerprint_prefix_matches(session, spans, count))
+        return false;
+    for (int i = 0; i < picture_count; i++)
+        spans[i].token_start = (uint32_t)pictures_in_text[i].at;
+    return true;
+}
+
+bool ds4_session_has_vision_state(const ds4_session *session)
+{
+    VISIT(session);
+    return picture_count;
+}
+
+/* ---- presence_penalty: what has been said since the answer began */
+void ds4_session_begin_sampling(ds4_session *session, float penalty)
+{
+    VISIT(session);
+    if (said_token_count && penalty != 0)
+        pending_exit_position = certain_next_token = -1;
+    repetition_penalty = penalty;
+    while (said_token_count)
+        is_said[said_tokens[--said_token_count]] = false;
+}
+
+void ds4_session_note_output(ds4_session *session, int token)
+{
+    VISIT(session);
+    if (repetition_penalty == 0 || token < 0 || token >= VOCABULARY_SIZE || is_said[token])
+        return;
+    is_said[token] = true;
+    said_tokens[said_token_count++] = token;
+}
+
+/* ---- scores and single tokens */
+int ds4_session_argmax_ignoring_eos(ds4_session *session, ds4_think_mode mode)
+{
+    ensure_token_scores(session);
+    VISIT(session);
+    const float *scores = scores_of_next_token();
+    int best = -1;
+    for (int token = 0; token < VOCABULARY_SIZE; token++)
+        if (!ds4_token_is_stop_for_think_mode(NULL, token, mode) && (best < 0 || scores[token] > scores[best]))
+            best = token;
+    return best;
+}
+
+int ds4_session_eval_speculative_argmax_ignoring_eos(ds4_session *session, int first, int most, int end_token, ds4_think_mode mode, int *tokens, int room,
+    char *message, size_t message_room)
+{
+    if (most < 1 || room < 1)
+        return 0;
+    if (ds4_session_eval(session, first, message, message_room))
+        return -1;
+    tokens[0] = first;
+    return 1;
+}
+
+int ds4_session_eval_argmax(ds4_session *session, int token, char *message, size_t message_room)
+{
+    return ds4_session_eval(session, token, message, message_room) ? -1 : ds4_session_argmax(session);
+}
+
+/* One token for each conversation, all in one evaluation. */
+int ds4_sessions_eval_batch(ds4_decode_item *items, int count, char *message, size_t message_room)
+{
+    if (count > CONVERSATION_LIMIT)
+        return explain_failure(message, message_room, "too many conversations");
+    for (int i = 0; i < count; i++)
+        batched_rounds[i] = (ds4_round){.session = items[i].session, .first = items[i].token, .most = 1, .cap = 1, .eos = -1, .temperature = temperature,
+            .top_k = top_k, .top_p = top_p, .min_p = min_p, .out = batched_tokens + i};
+    const int problem = ds4_sessions_eval_rounds(batched_rounds, count, message, message_room);
+    for (int i = 0; i < count; i++) {
+        VISIT(items[i].session);
+        certain_next_token = -1;
+    }
+    return problem;
+}
+
+static double logarithm_of_sum(const float *scores, float highest)
+{
+    double sum = 0;
+    for (int token = 0; token < VOCABULARY_SIZE; token++)
+        sum += exp((double)scores[token] - highest);
+    return highest + log(sum);
+}
+
+int ds4_session_top_logprobs(ds4_session *session, ds4_token_score *best, int count)
+{
+    ensure_token_scores(session);
+    VISIT(session);
+    const float *scores = scores_of_next_token();
+    TokenChoice *choice = &large_model_choice;
+    if (count > CHOICE_LIMIT)
+        count = CHOICE_LIMIT;
+    choice->n = 0;
+    for (int token = 0; token < VOCABULARY_SIZE; token++)
+        if (choice->n < count || scores[token] > choice->p[count - 1])
+            insert_by_score(choice, count, token, scores[token]);
+    const double all = logarithm_of_sum(scores, choice->p[0]);
+    for (int i = 0; i < choice->n; i++)
+        best[i] = (ds4_token_score){choice->id[i], choice->p[i], (float)(choice->p[i] - all)};
+    return choice->n;
+}
+
+int ds4_session_token_logprob(ds4_session *session, int token, ds4_token_score *score)
+{
+    ensure_token_scores(session);
+    VISIT(session);
+    const float *scores = scores_of_next_token();
+    float highest;
+    if (!score || token < 0 || token >= VOCABULARY_SIZE)
+        return 0;
+    vDSP_maxv(scores, 1, &highest, VOCABULARY_SIZE);
+    *score = (ds4_token_score){token, scores[token], (float)(scores[token] - logarithm_of_sum(scores, highest))};
+    return 1;
+}
+
+int ds4_session_copy_logits(ds4_session *session, float *to, int room)
+{
+    ensure_token_scores(session);
+    VISIT(session);
+    const int count = room < VOCABULARY_SIZE ? room : VOCABULARY_SIZE;
+    memcpy(to, scores_of_next_token(), sizeof(float) * (size_t)count);
+    return count;
+}
+
+/* ---- /defused and /blackfrost */
+
+/* Returns what is wrong, or NULL. The conversation's text stays; the switch changes what comes. */
+static const char *set_steering_strength(const char *text, float *strength, float usual_strength)
+{
+    char *end = NULL;
+    if (!text || !*text)
+        return "Expected off, on or a finite number.";
+    errno = 0;
+    const float wanted = !strcmp(text, "on") ? usual_strength : !strcmp(text, "off") ? 0 : strtof(text, &end);
+    if (errno || (end && (end == text || *end)) || (float_as_bits(wanted) & 0x7f800000u) == 0x7f800000u)   /* isfinite() is always true here */
+        return "Expected off, on or a finite number.";
+    if (*strength == wanted)
+        return NULL;
+    *strength = wanted == 0 ? 0 : wanted;
+    steering_label[0] = 0;
+    if (curved_strength != 0)
+        snprintf(steering_label, sizeof steering_label, "-bf4-%08x-%08x", float_as_bits(steering_strength), float_as_bits(curved_strength));
+    else if (steering_strength != 0)
+        snprintf(steering_label, sizeof steering_label, "-e5b-v2-%08x", float_as_bits(steering_strength));
+    return NULL;
+}
+
+const char *ds4_e5b_set(const char *text)
+{
+    char path[1200];
+    snprintf(path, sizeof path, "%s/steer/defused.f32", model_folder);
+    if (text && strcmp(text, "off") && !steering_directions_loaded) {
+        steering_directions_loaded = read_directions(path, cpu_address(steering_directions), LAYERS * ROW_WIDTH * 4);
+        if (!steering_directions_loaded)
+            return "Could not load steer/defused.f32 in the model directory.";
+    }
+    return set_steering_strength(text, &steering_strength, .9986409f);
+}
+
+const char *ds4_bf_set(const char *text)
+{
+    enum { BYTES = 4 * 24 * (ROW_WIDTH + 8192) };
+    char path[1200];
+    snprintf(path, sizeof path, "%s/steer/blackfrost-v2.f32", model_folder);
+    if (text && strcmp(text, "off") && !curved_factors) {
+        const id<MTLBuffer> factors = [gpu_device newBufferWithLength:BYTES options:MTLResourceStorageModeShared];
+        if (!factors || !read_directions(path, factors.contents, BYTES))
+            return "Could not load steer/blackfrost-v2.f32 in the model directory: make deepseek-setup fetches it.";
+        curved_factors = factors;
+    }
+    return set_steering_strength(text, &curved_strength, 1);
+}
+
+const char *ds4_e5b_cache_tag(void)
+{
+    return steering_label;
+}
+
+float ds4_e5b_strength(void)
+{
+    return steering_strength;
+}
+
+float ds4_bf_strength(void)
+{
+    return curved_strength;
+}
+
+void ds4_read_quickly(bool is_wanted)
+{
+    is_quick_ingestion = is_wanted;
+    generosity = is_wanted ? 1 : 4;
+}
+
+/* ---- --inside on: what has happened since the last report */
+static uint64_t count_since_last_report(int number, uint64_t count)
+{
+    const uint64_t before = previous_counters[number];
+    previous_counters[number] = count;
+    return count - before;
+}
+
+const char *ds4_inside(void)
+{
+    const double waited = waiting_ms - previous_waiting_ms;
+    const uint64_t predicted = count_since_last_report(1, prediction_count), accepted = count_since_last_report(2, accepted_prediction_count);
+    lending_figures_wanted = true;
+    previous_waiting_ms = waiting_ms;
+    observe_memory();
+    snprintf(inside_report, sizeof inside_report,
+        "%llu passes to write; %llu words guessed by the draft model, %llu of them kept (%.0f in 100); %llu words judged again with all their experts; a "
+        "repetition held down at %llu words, left %llu times; experts left out as too light %llu, waited for %llu, fetched from the SSD %llu (%.2f GB), %.2f s "
+        "of waiting for it; room for %d experts, %.1f GiB of them in the swap or the compressor now; lent %llu times, %llu experts gone by it, %.1f GiB out of "
+        "memory when they were fetched back (at most %.1f at once), %.0f ms to fetch them, %.0f ms until the first work behind it was done; swap %.1f GiB (%.1f "
+        "when the engine began), compressor %.1f, held %.1f",
+        count_since_last_report(0, generation_round_count), predicted, accepted, predicted ? 100. * (double)accepted / (double)predicted : 0,
+        count_since_last_report(3, reconsidered_token_count), count_since_last_report(4, ensured_exit_count), count_since_last_report(5, taken_exit_count),
+        count_since_last_report(6, skipped_expert_count), count_since_last_report(7, awaited_expert_count), count_since_last_report(8, experts_brought),
+        (double)count_since_last_report(9, bytes_brought) / 1e9, waited / 1e3, slot_count, compute_swapped_out_memory(), lending_count,
+        experts_lost_by_lending, swapped_out_total, swapped_out_most, reclaiming_ms, first_activity_ms, memory_figures.swapped, swap_at_start,
+        memory_figures.squeezed, memory_figures.wired);
+    return inside_report;
+}
+
+/* ---- names and sizes */
+static uint64_t count_model_bytes(void)
+{
+    uint64_t bytes = (uint64_t)EXPERT_TOTAL * EXPERT_BYTES;
+    for (int i = 0; i < FILES; i++)
+        bytes += model_files[i].bytes;
+    return bytes;
+}
+
+void ds4_engine_summary(ds4_engine *engine)
+{
+    printf("DeepSeek V4.1 Flash 1214: %d layers, %d experts, %.1f GB in %s\n", LAYERS, EXPERT_TOTAL, (double)count_model_bytes() / 1e9, model_folder);
+}
+
+const char *ds4_backend_name(ds4_backend backend)
+{
+    return backend == DS4_BACKEND_METAL ? "metal" : backend == DS4_BACKEND_CUDA ? "cuda" : "cpu";
+}
+
+const char *ds4_think_mode_name(ds4_think_mode mode)
+{
+    const int level = ds4_think_mode_level(mode);
+    if (level >= 0) {
+        snprintf(think_mode_number, sizeof think_mode_number, "%d", level);
+        return think_mode_number;
+    }
+    switch (mode) {
+    case DS4_THINK_NONE: return "none";
+    case DS4_THINK_LOW: return "low";
+    case DS4_THINK_MEDIUM: return "medium";
+    case DS4_THINK_HIGH: return "high";
+    case DS4_THINK_MAX: return "max";
+    default: return "unknown";
+    }
+}
+
+bool ds4_think_mode_parse_level(const char *text, ds4_think_mode *mode)
+{
+    unsigned level = 0;
+    if (!text || !*text || !mode)
+        return false;
+    for (; *text; text++) {
+        if (!isdigit((uint8_t)*text) || level > 100)
+            return false;
+        level = 10 * level + (unsigned)(*text - '0');
+    }
+    if (level > 100)
+        return false;
+    *mode = (ds4_think_mode)(DS4_THINK_LEVEL_BASE + level);
+    return true;
+}
+
+ds4_context_memory ds4_context_memory_estimate_with_prefill_mode(ds4_backend backend, int context, uint32_t chapter, bool is_streaming)
+{
+    ds4_context_memory memory = {.prefill_cap = CHAPTER_ROWS, .raw_cap = RING_ROWS, .comp_cap = (uint32_t)context};
+    memory.raw_bytes = LAYERS * RING_ROWS * 2048ull;
+    memory.compressed_bytes = FIRST_LONG_MEMORY_ROOM * ALL_LONG_MEMORY_BYTES_PER_TOKEN;   /* it grows with the text */
+    memory.scratch_bytes = 1ull << 30;
+    memory.total_bytes = memory.raw_bytes + memory.compressed_bytes + memory.scratch_bytes;
+    return memory;
+}
+
+/* ---- the tokenizer alone needs neither the experts nor the kernels */
+static void print_tokens(FILE *file, const ds4_tokens *tokens)
+{
+    fputc('[', file);
+    for (int i = 0; i < tokens->len; i++)
+        fprintf(file, "%s%d", i ? ", " : "", tokens->v[i]);
+    fputs("]\n", file);
+    for (int i = 0; i < tokens->len; i++) {
+        size_t length;
+        char *text = ds4_token_text(NULL, tokens->v[i], &length);
+        fprintf(file, "%6d  ", tokens->v[i]);
+        for (size_t k = 0; k < length; k++)
+            if (text[k] == '\n')
+                fputs("\\n", file);
+            else
+                fputc(text[k], file);
+        fputc('\n', file);
+        free(text);
+    }
+}
+
+void ds4_engine_dump_tokens(ds4_engine *engine, const ds4_tokens *tokens)
+{
+    print_tokens(stdout, tokens);
+}
+
+static bool open_vocabulary(const char *model)
+{
+    return vocabulary_ready || !open_model_files(find_model_file(model));
+}
+
+int ds4_dump_text_tokenization(const char *model, const char *text, FILE *file)
+{
+    ds4_tokens tokens = {0};
+    if (!open_vocabulary(model))
+        return 1;
+    ds4_tokenize_rendered_chat(NULL, text ?: "", &tokens);
+    print_tokens(file ?: stdout, &tokens);
+    ds4_tokens_free(&tokens);
+    return 0;
+}
+
+int ds4_dump_chat_tokenization(const char *model, const char *system, const char *prompt, ds4_think_mode mode, int context, FILE *file)
+{
+    ds4_tokens tokens = {0};
+    if (!open_vocabulary(model))
+        return 1;
+    ds4_encode_chat_prompt(NULL, system, prompt ?: "", mode, &tokens);
+    print_tokens(file ?: stdout, &tokens);
+    ds4_tokens_free(&tokens);
+    return 0;
+}
+
+int ds4_engine_generate_argmax(ds4_engine *engine, const ds4_tokens *tokens, int most, int context, ds4_token_emit_fn emit, ds4_generation_done_fn done,
+    void *emit_context, ds4_session_progress_fn listener, void *listener_context)
+{
+    ds4_session *session;
+    char message[256];
+    int generated[DS4_VERIFY_CAP];
+    if (ds4_session_create(&session, engine, context))
+        return 1;
+    ds4_session_set_progress(session, listener, listener_context);
+    if (ds4_session_sync(session, tokens, message, sizeof message)) {
+        ds4_session_free(session);
+        return report_failure(message);
+    }
+    for (int count, token = ds4_session_argmax(session); most > 0 && token != EOS; most -= count, token = ds4_session_argmax(session)) {
+        count = ds4_session_eval_speculative(session, token, most, EOS, 0, 0, 1, 0, NULL, generated, DS4_VERIFY_CAP, message, sizeof message);
+        for (int i = 0; emit && i < count; i++)
+            emit(emit_context, generated[i]);
+        if (count < 1)
+            break;
+    }
+    if (done)
+        done(emit_context);
+    ds4_session_free(session);
+    return 0;
+}
+
+/* ---- facts about this model, and functions of ds4.h that belong to other models or to several machines */
+#define ANSWER(type, name, parameters, value) type name parameters { return value; }
+ANSWER(int, ds4_engine_vocab_size, (ds4_engine *engine), VOCABULARY_SIZE)
+ANSWER(int, ds4_engine_layer_count, (ds4_engine *engine), LAYERS)
+ANSWER(int, ds4_engine_embd_dim, (ds4_engine *engine), ROW_WIDTH)
+ANSWER(int, ds4_engine_model_id, (ds4_engine *engine), 4)
+ANSWER(int, ds4_engine_routed_quant_bits, (ds4_engine *engine), 2)
+ANSWER(int, ds4_engine_mtp_draft_tokens, (ds4_engine *engine), PREDICTION_LIMIT)
+ANSWER(bool, ds4_engine_mtp_exact_sampling, (ds4_engine *engine), true)
+ANSWER(uint32_t, ds4_engine_prefill_chunk, (ds4_engine *engine), CHAPTER_ROWS)
+ANSWER(uint64_t, ds4_engine_model_bytes, (ds4_engine *engine), count_model_bytes())
+ANSWER(const char *, ds4_engine_model_name, (ds4_engine *engine), "DeepSeek V4.1 Flash")
+ANSWER(bool, ds4_engine_is_deepseek41, (ds4_engine *engine), true)
+ANSWER(bool, ds4_engine_is_glm_dsa, (ds4_engine *engine), false)
+ANSWER(bool, ds4_engine_is_glm53, (ds4_engine *engine), false)
+ANSWER(bool, ds4_engine_is_qwen4, (ds4_engine *engine), false)
+ANSWER(bool, ds4_engine_is_qwen4_35b, (ds4_engine *engine), false)
+ANSWER(bool, ds4_engine_is_mistral5, (ds4_engine *engine), false)
+ANSWER(const char *, ds4_engine_mistral5_model_id, (ds4_engine *engine), "")
+ANSWER(const char *, ds4_mistral5_settings, (ds4_think_mode mode), "")
+ANSWER(const char *, ds4_qwen4_reasoning_effort_text, (ds4_think_mode mode), NULL)
+ANSWER(const char *, ds4_glm_reasoning_effort_text, (ds4_think_mode mode), NULL)
+ANSWER(ds4_think_mode, ds4_think_mode_for_context, (ds4_think_mode mode, int context), mode)
+ANSWER(const char *, ds4_think_max_prefix, (void), "")
+ANSWER(uint32_t, ds4_think_max_min_context, (void), 0)
+ANSWER(int, ds4_session_distributed_route_ready, (ds4_session *session, char *message, size_t message_room), 1)
+ANSWER(bool, ds4_session_can_eval_argmax, (const ds4_session *session), false)
+ANSWER(int, ds4_engine_collect_imatrix, (ds4_engine *engine, const char *a, const char *b, int c, int d, int e, int f), report_failure("this engine has no imatrix"))
+ANSWER(int, ds4_engine_first_token_test, (ds4_engine *engine, const ds4_tokens *tokens), report_failure("this engine has no test"))
+ANSWER(int, ds4_engine_head_test, (ds4_engine *engine, const ds4_tokens *tokens), report_failure("this engine has no test"))
+ANSWER(int, ds4_engine_metal_graph_test, (ds4_engine *engine, const ds4_tokens *tokens), report_failure("this engine has no test"))
+ANSWER(int, ds4_engine_metal_graph_full_test, (ds4_engine *engine, const ds4_tokens *tokens), report_failure("this engine has no test"))
+ANSWER(int, ds4_engine_metal_graph_prompt_test, (ds4_engine *engine, const ds4_tokens *tokens, int count), report_failure("this engine has no test"))
+ANSWER(ds4_dist_options *, ds4_dist_options_create, (void), &no_other_machines)
+ANSWER(ds4_dist_cli_parse_result, ds4_dist_parse_cli_arg, (const char *argument, int *i, int count, char **values, ds4_dist_options *options, char *message,
+    size_t message_room), DS4_DIST_CLI_NOT_MATCHED)
+ANSWER(int, ds4_dist_prepare_engine_options, (const ds4_dist_options *options, ds4_engine_options *engine_options, char *message, size_t message_room), 0)
+ANSWER(int, ds4_dist_run, (ds4_engine *engine, const ds4_dist_options *options, const ds4_dist_generation_options *generation),
+    report_failure("this engine has no work with other machines"))
+ANSWER(bool, ds4_tp_enabled, (const ds4_tp_options *options), false)
+ANSWER(int, ds4_tp_parse_cli_arg, (const char *argument, int *i, int count, char **values, ds4_tp_options *options, char *message, size_t message_room),
+    DS4_TP_CLI_NOT_MATCHED)
+ANSWER(int, ds4_tp_adopt_distributed_options, (ds4_tp_options *options, ds4_distributed_options *distributed, char *message, size_t message_room), 1)
+ANSWER(int, ds4_tp_validate_engine_options, (const ds4_engine_options *options, char *message, size_t message_room), 1)
+ANSWER(int, ds4_tp_create, (ds4_tp **out, const ds4_tp_options *options, const ds4_tp_identity *identity, char *message, size_t message_room), 0)
+ANSWER(int, ds4_tp_send_stop, (ds4_tp *out), 0)
+ANSWER(int, ds4_tp_worker_run, (ds4_engine *engine, const ds4_tp_options *options), report_failure("this engine has no work with other machines"))
+ANSWER(int, ds4_engine_tp_bind, (ds4_engine *engine, struct ds4_tp *other, char *message, size_t message_room), 1)
+#undef ANSWER
+
+void ds4_engine_tp_gate_schedule(ds4_engine *engine, uint32_t *a, uint32_t *b, uint32_t *c, uint64_t mask[DS4_TP_GATE_MASK_WORDS])
+{
+    *a = *b = *c = 0;
+    memset(mask, 0, 8 * DS4_TP_GATE_MASK_WORDS);
+}
+
+void ds4_dist_options_free(ds4_dist_options *options) {}
+void ds4_tp_free(ds4_tp *other) {}
+void ds4_session_gpu_warmup(ds4_session *session) {}
+void ds4_apply_qwen4_sampling_defaults(ds4_engine *engine, ds4_think_mode mode, ds4_sampling_options *options) {}

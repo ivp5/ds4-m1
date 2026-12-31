@@ -361,7 +361,7 @@ static void print_agent_sessions(FILE *fp, const help_colors *c) {
     opt(fp, c, "/history [N]", "Show N recent user turns from the current session.");
     opt(fp, c, "/hints on|off", "Enable or disable brief programming hints. New and resumed sessions start off.");
     opt(fp, c, "/loop-escaping [on|off]", "Show or change loop escaping, even during generation.");
-    opt(fp, c, "/think [N]", "V4.1: set effort 0..100 (75 without N; it starts at 50) after this turn; rebuilds the prefix.");
+    opt(fp, c, "/think [N]", "V4.1: set effort 0..100 (75 without N; it starts at 25) after this turn; rebuilds the prefix.");
     opt(fp, c, "/power N", "Set GPU duty cycle percentage, 1..100.");
     opt(fp, c, "/defused [off|on|N] [text|tools]", "Experimental. Changes the attention output. Alias /e5b. Starts off.");
     opt(fp, c, "/blackfrost [off|on|N] [text|tools]", "Experimental. 1 applies the v2 edit. Starts off. Text mode disables model commands.");

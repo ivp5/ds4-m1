@@ -1065,6 +1065,7 @@ static void api_local(agent_worker *w, char *path) {
         w->engine = engine;
         w->local_path = (char *)options.model_path;
         w->cfg->engine.model_path = w->local_path;
+        agent_begin_at_level(engine, w->cfg);
         agent_apply_model_sampling_defaults(engine, &w->cfg->gen);
     } else if (*path && strcmp(path, w->cfg->engine.model_path)) {
         puts("A local model is already loaded. Use /local to return to it.");

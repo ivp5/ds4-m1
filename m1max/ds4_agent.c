@@ -765,7 +765,7 @@ static agent_config parse_options(int argc, char **argv) {
             .system = "You are a helpful coding assistant running inside ds4-agent.",
             /* A single reply can span several context compactions. */
             .n_predict = 1000000,
-            .ctx_size = 100000,
+            .ctx_size = 1000000,
             .sampling.temperature = DS4_DEFAULT_TEMPERATURE,
             .sampling.top_p = DS4_DEFAULT_TOP_P,
             .sampling.min_p = DS4_DEFAULT_MIN_P,
@@ -1111,6 +1111,11 @@ static void agent_apply_model_sampling_defaults(
     if (!gen->sampling.temperature_set) gen->sampling.temperature = 1.0f;
     if (!gen->sampling.top_p_set) gen->sampling.top_p = 0.95f;
     if (!gen->sampling.min_p_set) gen->sampling.min_p = 0.0f;
+}
+
+static void agent_begin_at_level(ds4_engine *engine, agent_config *cfg) {
+    if (engine && !cfg->api_effort && cfg->gen.think_mode == DS4_THINK_LOW && ds4_engine_is_deepseek41(engine))
+        ds4_think_mode_parse_level("25", &cfg->gen.think_mode);
 }
 
 static ds4_think_mode effective_think_mode(const agent_config *cfg) {
@@ -5670,8 +5675,7 @@ static bool agent_kv_save_path(agent_worker *w, const char *path,
                             ds4_kvstore_reason_code(reason),
                             (session_identity ? DS4_KVSTORE_EXT_SESSION_TITLE : 0) |
                             (has_images ? DS4_KVSTORE_EXT_SESSION_IMAGES : 0),
-                            (uint32_t)tokens->len, 0,
-                            (uint32_t)ds4_session_ctx(w->session),
+                            (uint32_t)tokens->len, 0, 0,
                             created_at, now, payload_bytes);
     uint8_t tb[4];
     ds4_kvstore_le_put32(tb, (uint32_t)text_len);
@@ -9419,6 +9423,12 @@ static void agent_bash_job_free(agent_bash_job *job) {
     free(job);
 }
 
+static agent_worker *living_worker;
+static void agent_end_commands(void) {
+    for (agent_bash_job *job = living_worker ? living_worker->bash_jobs : NULL; job; job = job->next)
+        if (job->running) kill(-job->pid, SIGKILL);
+}
+
 static void agent_bash_jobs_free(agent_worker *w) {
     agent_bash_job *job = w->bash_jobs;
     while (job) {
@@ -10011,11 +10021,18 @@ static char *agent_bash_observation(agent_bash_job *job, bool mark_observed, boo
                      job->path[0] ? job->path : "<unavailable>",
                      job->bytes, display_lines);
             agent_buf_puts(&out, line);
-            snprintf(line, sizeof(line), "<head -%d>\n", AGENT_BASH_HEAD_LINES);
+
+            snprintf(line, sizeof(line), "<head -%d>\n", shown_lines);
             agent_buf_puts(&out, line);
             agent_buf_puts(&out, head);
             if (head[0] && head[strlen(head) - 1] != '\n') agent_buf_puts(&out, "\n");
-            agent_buf_puts(&out, "</head>\n");
+            agent_buf_puts(&out, "</head>");
+            if (byte_limited) agent_buf_puts(&out, " cut inside a line,");
+            if (truncated) {
+                snprintf(line, sizeof(line), " %d more lines in output_path", display_lines - shown_lines);
+                agent_buf_puts(&out, line);
+            }
+            agent_buf_puts(&out, "\n");
         }
         free(head);
     } else {
@@ -14136,6 +14153,7 @@ static int agent_worker_init(agent_worker *w, ds4_engine *engine, agent_config *
             return -1;
         }
     }
+    living_worker = w;
     if (one_create(&w->thread, worker_main, w) != 0) return -1;
     return 0;
 }
@@ -14146,6 +14164,7 @@ static void agent_worker_free(agent_worker *w) {
     worker_stop(w);
     if (w->thread) one_join(w->thread);
     agent_bash_jobs_free(w);
+    living_worker = NULL;
     ds4_web_free(w->web);
     ds4_session_free(w->session);
     api_free(w->connection);
@@ -15028,8 +15047,8 @@ int main(int argc, char **argv) {
     atexit(curl_global_cleanup);
 #endif
     agent_trash_init(cfg.trash);
+    ds4_at_the_end(agent_end_commands);
     if (batch_on && !batch_start(cfg.trash)) return 1;
-    if (batch_on && !cfg.api_effort && cfg.gen.think_mode == DS4_THINK_LOW) ds4_think_mode_parse_level("25", &cfg.gen.think_mode);
     if (cfg.chdir_path) {
         struct stat st;
         if (stat(cfg.chdir_path, &st) != 0) {
@@ -15115,6 +15134,7 @@ int main(int argc, char **argv) {
             return 1;
         }
     }
+    agent_begin_at_level(engine, &cfg);
     agent_apply_model_sampling_defaults(engine, &cfg.gen);
 
     /* Model paths and Metal kernel sources are resolved from the launch

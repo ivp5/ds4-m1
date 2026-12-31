@@ -1082,7 +1082,7 @@ bool ds4_kvstore_store_live_prefix_text(ds4_kvstore *kc,
         .text_len = text_len,
         .model_id = (uint8_t)model_id,
         .quant_bits = (uint8_t)quant_bits,
-        .ctx_size = (uint32_t)ds4_session_ctx(session),
+        .ctx_size = 0,
         .reject_different_quant = kc->reject_different_quant,
     };
     ds4_kvstore_evict(kc, live_tokens, est_file_bytes, &incoming);
@@ -1111,8 +1111,7 @@ bool ds4_kvstore_store_live_prefix_text(ds4_kvstore *kc,
     if (text_override) ext_flags |= cache_text_ext;
     ds4_kvstore_fill_header(h, (uint8_t)model_id, (uint8_t)quant_bits,
                             reason_code, ext_flags,
-                            (uint32_t)store_tokens.len, 0,
-                            (uint32_t)ds4_session_ctx(session),
+                            (uint32_t)store_tokens.len, 0, 0,
                             now, now, payload_bytes);
     uint8_t tb[4];
     ds4_kvstore_le_put32(tb, (uint32_t)text_len);

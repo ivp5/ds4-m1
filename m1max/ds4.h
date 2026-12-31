@@ -249,6 +249,8 @@ int ds4_prompt_plan_deepseek41_image(ds4_engine *e, ds4_tokens *tokens, ds4_visi
 
 const char *ds4_engine_set_vision(ds4_engine *e, const char *path);
 
+void ds4_at_the_end(void (*deed)(void));
+
 const char *ds4_pack_vision_file(void);
 
 void ds4_pack_defaults(ds4_engine_options *e);

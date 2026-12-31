@@ -167,13 +167,14 @@ static int batch_exec(agent_worker *w, char *const argv[], bool script_) {
         if (script_ && (all_ > BATCH_LONG || still_)) on = false;
     }
     for (off_t at = 0; batch_got_n < BATCH_ROOM - 1;) { const ssize_t k = pread(f, batch_got + batch_got_n, (size_t)(BATCH_ROOM - 1 - batch_got_n), at); if (k <= 0) break; batch_got_n += (int)k; at += k; }
-    batch_got[batch_got_n] = 0; close(f); if (!on) { batch_left[batch_left_n++ % 64] = batch_child; return -1; } return WIFEXITED(rc) ? WEXITSTATUS(rc) : 128 + WTERMSIG(rc);
+    batch_got[batch_got_n] = 0; close(f); const pid_t ran_ = batch_child; batch_child = 0; if (!on) { batch_left[batch_left_n++ % 64] = ran_; return -1; } return WIFEXITED(rc) ? WEXITSTATUS(rc) : 128 + WTERMSIG(rc);
 }
 static int batch_passes(agent_worker *w, char *const argv[]) {
     static char f[PATH_MAX]; snprintf(f, sizeof f, "%s/failed", batch_dir); unlink(f); const int rc = batch_exec(w, argv, true); return rc ? rc : !access(f, F_OK) || batch_stopped;
 }
 static bool batch_ask(char *const argv[]) { const int rc = batch_exec(NULL, argv, false); int n = 0; for (int i = 0; i < batch_got_n; i++) if (batch_got[i] != 1 && batch_got[i] != 2) batch_got[n++] = batch_got[i]; batch_got_n = n; batch_got[n] = 0; return !rc && n; }
-static void batch_leave(void) { for (int i = 0; i < batch_left_n && i < 64; i++) if (!waitpid(batch_left[i], NULL, WNOHANG)) kill(-batch_left[i], SIGKILL);     if (batch_dir[0]) { char *q[] = {"/bin/rm", "-rf", "--", batch_dir, NULL}; const pid_t k = fork(); if (!k) { execv(q[0], q); _exit(1); } if (k > 0) waitpid(k, NULL, 0); } }
+static void batch_end_programs(void) { if (batch_child > 0) kill(-batch_child, SIGKILL); for (int i = 0; i < batch_left_n && i < 64; i++) if (!waitpid(batch_left[i], NULL, WNOHANG)) kill(-batch_left[i], SIGKILL); }
+static void batch_leave(void) { batch_end_programs(); if (batch_dir[0]) { char *q[] = {"/bin/rm", "-rf", "--", batch_dir, NULL}; const pid_t k = fork(); if (!k) { execv(q[0], q); _exit(1); } if (k > 0) waitpid(k, NULL, 0); } }
 static bool batch_start(bool trash) {
     uint32_t n = sizeof batch_out; static char real[PATH_MAX], at[PATH_MAX + 64], home[PATH_MAX]; const char *h = getenv("HOME") ? getenv("HOME") : ".";
     if (_NSGetExecutablePath(batch_out, &n) || !realpath(batch_out, real)) return false; *strrchr(real, '/') = 0; snprintf(batch_lib, sizeof batch_lib, "%s", real); snprintf(at, sizeof at, "%s/hands", real);
@@ -183,7 +184,7 @@ static bool batch_start(bool trash) {
     static const char *const names[] = {"read", "search", "edit", "insert", "replace", "write", "finish", "undo", "view", "place", "old", "changed", "others", "left", "glance", "trail", "used", "suspects", "births", "rm", "mv"};
     for (size_t i = 0; i < sizeof names / sizeof *names - (trash ? 0 : 2); i++) { static char to[PATH_MAX + 64]; snprintf(to, sizeof to, "%s/%s", batch_bin, names[i]); symlink(at, to); }
     static char py[PATH_MAX * 2], from[PATH_MAX + 64]; snprintf(py, sizeof py, "%s/py", batch_dir); mkdir(py, 0755); snprintf(from, sizeof from, "%s/values.py", batch_lib); if (!access(from, R_OK)) { static char all[PATH_MAX * 4]; const char *had = getenv("PYTHONPATH"); snprintf(all, sizeof all, "%s%s%s", py, had && *had ? ":" : "", had && *had ? had : ""); strlcat(py, "/sitecustomize.py", sizeof py); symlink(from, py); setenv("PYTHONPATH", all, 1); }
-    atexit(batch_leave); return true;
+    ds4_at_the_end(batch_end_programs); atexit(batch_leave); return true;
 }
 
 static void batch_tell(agent_worker *w, const char *role, const char *text) { inside_text("THE MODEL IS TOLD, NOT BY YOU", text, strlen(text)); ds4_chat_append_message(w->engine, &w->transcript, role, text); }

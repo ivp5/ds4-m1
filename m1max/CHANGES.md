@@ -2,6 +2,18 @@
 
 To update: `git pull`, then `make deepseek-setup`. Only new or changed model files are downloaded.
 
+## 31 December 2026: faster at fixing bugs, longer conversations
+
+- **Faster by default.** The agent now starts with thinking level 25 instead of 50. In our test the model fixed 14 of 15 bugs instead of 13, in about 30% less time. `/think 50` or `--think-level 50` brings level 50 back. The first start after this update takes 15 seconds longer, once.
+- **Up to 1,000,000 tokens per conversation,** which is the new default. The memory for a conversation grows with the conversation: 0.1 GB at the start, 0.8 GB at 200,000 tokens, 3.4 GB at 1,000,000 tokens. Before this change, the engine reserved all memory at the start.
+- **`ds4-server` without `--ctx`** refused texts of more than 32,768 tokens. Now the server takes up to 1,000,000 tokens. Found by Simon Bunge (#5).
+- **Fixed:** conversations of more than 500,000 tokens could go wrong. The default limit was 100,000 tokens, so only users of `--ctx` with more than 500,000 were affected.
+- **`--ctx 200000`** keeps conversations shorter and slightly faster: at 200,000 tokens the agent sums up the older part of the conversation.
+- **Long command output:** the agent tells the model how many lines are not shown. Before this change, the model sometimes skipped lines without noticing.
+- **Fixed:** a command kept running when you closed the terminal window while the command was still at work. Now every command that the agent has started ends with the agent.
+- **Writing is about 5% faster.** The engine waits less often for parts of the model that are still on the SSD.
+- **The engine was rewritten.** The GPU code has half as many lines. Conversations saved with the version before still open.
+
 ## 31 December 2026
 
 - **Faster by default.** The agent now starts with thinking level 50 instead of 75. Bugs are fixed as often as with level 75, in about 30% less time. `/think 75` or `--think-level 75` brings level 75 back. The first start after this update takes 15 seconds longer, once.

@@ -2064,7 +2064,7 @@ static cli_config parse_options(int argc, char **argv) {
             .prompt = NULL,
             .system = NULL,
             .n_predict = 50000,
-            .ctx_size = 32768,
+            .ctx_size = 1000000,
             .sampling.temperature = DS4_DEFAULT_TEMPERATURE,
             .sampling.top_p = DS4_DEFAULT_TOP_P,
             .sampling.min_p = DS4_DEFAULT_MIN_P,
