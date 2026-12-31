@@ -34,6 +34,14 @@ Two models got 15 reports about real bugs in open-source projects. Neither model
 - **Amount of text:** the full model wrote about 1.3 times as much as this version per report.
 - **How sure is the result?** 15 reports show large differences only. A repeated test could easily end with one or two bugs more or fewer for either model.
 
+### Rules in a long conversation
+
+A conversation started with 20 rules about how to answer. Then came 56,000 tokens of other text, then a coding request. We did this ten times with ten different requests. A program checked every answer against every rule that applied.
+
+| | This version on a 64 GB Mac | Full model through OpenCode Go |
+| --- | --- | --- |
+| Rules kept | **196 of 198** | **197 of 198** |
+
 ### Unusual instructions
 
 We asked questions with a rule that goes against habit, in the middle of a coding session. This version followed the rule in 112 of 118 answers. The full model followed the rule in 122 of 130 answers.
