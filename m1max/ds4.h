@@ -143,6 +143,8 @@ typedef struct {
     int mtp_draft_tokens;
     float mtp_margin;
     float dspark_confidence_threshold;
+    float lessthink;
+    const char *lessthink_file;
     const char *directional_steering_file;
     const char *expert_profile_path;
     float directional_steering_attn;
@@ -258,6 +260,11 @@ const char *ds4_pack_vision_file(void);
 void ds4_pack_defaults(ds4_engine_options *e);
 const char *ds4_e5b_set(const char *strength);
 void ds4_session_reproject(ds4_session *s);
+bool ds4_lessthink_parse(const char *arg, float *out);
+float ds4_lessthink_strength(void);
+const char *ds4_lessthink_set(float strength);
+const char *ds4_lessthink_change(float strength, ds4_session *s, const ds4_tokens *transcript,
+                                 const ds4_vision_span *images, size_t count);
 const char *ds4_e5b_cache_tag(void);
 float ds4_e5b_strength(void);
 float ds4_bf_strength(void);

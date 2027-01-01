@@ -4,6 +4,8 @@
 
 First visit? Start with the [front page](../README.md). All changes by date: [CHANGES.md](CHANGES.md).
 
+[LessThink](lessthink/README.md) is an optional 1214 projection. It is off by default.
+
 ## Speed
 
 Measured in whole coding sessions on an M1 Max with 64 GB, December 2026:

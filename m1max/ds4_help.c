@@ -167,6 +167,10 @@ static void print_model_runtime(FILE *fp, const help_colors *c,
         opt(fp, c, "--cuda-tensor-parallel", "Enable the paired DeepSeek tensor/expert path on an even multi-GPU CUDA placement.");
     }
 #endif
+    if (tool == DS4_HELP_DS4 || tool == DS4_HELP_AGENT || tool == DS4_HELP_SERVER) {
+        opt(fp, c, "--lessthink N", "Apply LessThink at strength 0 to 1. Default: 0");
+        opt(fp, c, "--lessthink-file FILE", "Path to the validated LessThink direction.");
+    }
     if (tool != DS4_HELP_BENCH) {
         opt(fp, c, "-c, --ctx N", "Allocated context tokens.");
     }
@@ -320,6 +324,7 @@ static void print_cli_commands(FILE *fp, const help_colors *c) {
     title_red(fp, c, "Interactive Commands");
     opt(fp, c, "/help", "Show interactive commands.");
     opt(fp, c, "/think [N], /think-max, /nothink", "Switch thinking mode; V4.1 accepts effort 0..100.");
+    opt(fp, c, "/lessthink [off|N]", "Show or change LessThink; replay on the next turn.");
     opt(fp, c, "/ctx N", "Restart the interactive session with a new context size.");
     opt(fp, c, "/power N", "Set GPU duty cycle percentage, 1..100.");
     opt(fp, c, "/read FILE", "Submit a text file, PNG, or JPEG as the next user message.");

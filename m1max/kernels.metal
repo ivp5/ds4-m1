@@ -2193,6 +2193,23 @@ kernel void add_corrections(constant Directions &shape [[buffer(0)]], device con
     y[at.y * shape.outputs + at.x] += sum;
 }
 
+/* One group owns one output or the fifth (shared value) slice of a phrase. */
+kernel void lt_project(constant uint2 &args [[buffer(0)]], device const float *direction [[buffer(1)]], device float *rows [[buffer(2)]],
+    threadgroup float *partial [[threadgroup(0)]], THREAD)
+{
+    device float *y = rows + ((group.x + 1) * args.y - 1) * ROW_WIDTH;
+    float dot = 0;
+    for (uint i = member; i < ROW_WIDTH; i += teams * 32)
+        dot += y[i] * direction[i];
+    float subtotal = simd_sum(dot);
+    if (!lane) partial[team] = subtotal;
+    threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
+    float sum = 0;
+    for (ushort i = 0; i < teams; i++) sum += partial[i];
+    for (uint i = member; i < ROW_WIDTH; i += teams * 32)
+        y[i] -= as_type<float>(args.x) * sum * direction[i];
+}
+
 /* y += strength * (y . direction) direction, for a whole row */
 kernel void add_direction(constant float &strength [[buffer(0)]], device const float *direction [[buffer(1)]], device float *y [[buffer(2)]],
     threadgroup float *found [[threadgroup(0)]], THREAD)

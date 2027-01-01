@@ -15352,6 +15352,14 @@ static server_config parse_options(int argc, char **argv) {
                 server_log(DS4_LOG_DEFAULT, "ds4-server: --power must be between 1 and 100");
                 exit(2);
             }
+        } else if (!strcmp(arg, "--lessthink")) {
+            const char *value = need_arg(&i, argc, argv, arg);
+            if (!ds4_lessthink_parse(value, &c.engine.lessthink)) {
+                fprintf(stderr, "ds4-server: --lessthink requires a finite number from 0 to 1\n");
+                exit(2);
+            }
+        } else if (!strcmp(arg, "--lessthink-file")) {
+            c.engine.lessthink_file = need_arg(&i, argc, argv, arg);
         } else if (!strcmp(arg, "--dir-steering-file")) {
             c.engine.directional_steering_file = need_arg(&i, argc, argv, arg);
         } else if (!strcmp(arg, "--dir-steering-ffn")) {
