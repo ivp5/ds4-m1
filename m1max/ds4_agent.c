@@ -1768,7 +1768,7 @@ static void agent_format_datetime_context(char *msg, size_t size, time_t now) {
              "Current local date and time at session start: %s. "
              "Use this only when date or time matters.", when);
     char here[PATH_MAX]; const size_t n = strlen(msg);
-    if (getcwd(here, sizeof(here))) snprintf(msg + n, size - n, " The current directory is %s.", here);
+    if (getcwd(here, sizeof(here))) snprintf(msg + n, size - n, " The current directory is %s. Every bash command starts there.", here);
 }
 
 /* Mistral expects all initial system messages before AVAILABLE_TOOLS,

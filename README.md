@@ -107,10 +107,10 @@ To fit into 64 GB, the model had to be made smaller. We compared the small versi
 
 **1 January 2027**
 
+- **A new conversation in OpenCode starts about 30 seconds sooner.**
 - **The agent's first start takes about 3 seconds instead of 17.**
 - **Reads files and command output 25% faster:** about 320 instead of 255 tokens per second.
-- **Long conversations take 72% less memory:** 0.2 GB instead of 0.6 GB for 200,000 tokens.
-- **Writing is about 5% faster.**
+- **Long conversations take 72% less memory.**
 
 **31 December 2026**
 

@@ -668,6 +668,13 @@ typedef struct {
 } Conversation;
 static Conversation first_conversation, *conversations[CONVERSATION_LIMIT] = {&first_conversation};
 static Conversation *active_conversation = &first_conversation;
+/* What stood in front of the first user message of the conversation that had the only session, kept while a short other request has it.
+   Two rooms: the state that comes back stays whole while the one that leaves is written beside it. */
+enum { ASIDE_ROOM = 16 << 20 };
+static uint8_t aside_room[2][ASIDE_ROOM + 1];
+static uint64_t aside_bytes;
+static int aside_side;
+static Conversation *aside_owner;
 enum { LONG_MEMORY_PARTS = 2 * LONG_MEMORIES + 2, LONG_MEMORY_STEP = 8192 };   /* 7 MB a step: never more than one expert's room lies idle */
 static const int long_memory_bytes_per_token[LONG_MEMORY_PARTS] = {MEMORY_VALUE_BYTES / 2, MEMORY_VALUE_BYTES / 2, MEMORY_VALUE_BYTES / 2, MEMORY_VALUE_BYTES,
     MEMORY_KEY_BYTES / 2, MEMORY_KEY_BYTES / 2, MEMORY_KEY_BYTES / 2, MEMORY_KEY_BYTES, 4, 4};   /* values, keys, hidden positions */
@@ -6839,25 +6846,32 @@ static void append_page_experts(int layer, int first_row, int count)
 
 /* Where the last message of the user begins, or the end of the text when a tool speaks there. The mark of a
    tool is compared letter by letter, for it may end inside a token. */
-static int find_start_of_user_message(int end)
+static bool starts_tool_result(int start, int end)
 {
     const char *mark = "<tool_result>";
+    for (int position = start + 1; position < end; position++) {
+        const int token = text_tokens[position];
+        for (uint32_t i = 0; i < token_length[token]; i++) {
+            if (token_text[token][i] != *mark)
+                return false;
+            if (!*++mark)
+                return true;
+        }
+    }
+    return false;
+}
+
+static int find_start_of_user_message(int end)
+{
     int start = end - 1;
     tool_message_start = end;
     while (start >= 0 && text_tokens[start] != USER)
         start--;
     if (start < 0)
         return end;
-    for (int position = start + 1; position < end; position++) {
-        const int token = text_tokens[position];
-        for (uint32_t i = 0; i < token_length[token]; i++) {
-            if (token_text[token][i] != *mark)
-                return start > end - USER_MESSAGE_ROWS ? start : end - USER_MESSAGE_ROWS;
-            if (!*++mark) {
-                tool_message_start = start;
-                return end;
-            }
-        }
+    if (starts_tool_result(start, end)) {
+        tool_message_start = start;
+        return end;
     }
     return start > end - USER_MESSAGE_ROWS ? start : end - USER_MESSAGE_ROWS;
 }
@@ -7920,8 +7934,9 @@ static void keep_interrupted_text(int start, int end, bool was_resumed, bool may
 
 /* Reads the tokens from 'start' to 'end'. Long texts go in chapters, and the last tokens in rows, so that there are scores. Returns false
    when it was stopped. */
-static bool ingest_tokens(int start, int end, bool is_resumed, bool may_pause)
+static bool ingest_tokens(int start, int end, bool is_resumed, bool may_pause, bool prefix_only)
 {
+    const int page_end = prefix_only ? end : end - 2;
     int position = start;
     bool goes_on = is_resumed;
     if (may_pause && !is_resumed && start) {   /* a new message begins here, and may be replaced by another one */
@@ -7943,20 +7958,20 @@ static bool ingest_tokens(int start, int end, bool is_resumed, bool may_pause)
         while (ds4_whole && exact_ingestion_end < end && text_tokens[exact_ingestion_end] != USER)
             exact_ingestion_end++;
         is_tool_output = tool_message_start <= position + 3 && !ds4_aside && !picture_count && position >= exact_ingestion_end && !ingest_with_every_expert;
-        position = ingest_chapters(position, end - position - 2, end, goes_on, may_pause);
+        position = ingest_chapters(position, page_end - position, end, goes_on, may_pause);
         is_tool_output = false;
         if (position < 0) {
             keep_interrupted_text(start, end, is_resumed, may_pause);
             return false;
         }
-        if (position == end - 2)
+        if (position == page_end)
             break;
         session_state.live = false;
         let_others_generate(&session_state, current_milliseconds() - begun);
         goes_on = true;
     }
-    if (end - start > HALF_PAGE_ROWS + 2)
-        oldest_rewind_position = end - 2;
+    if (page_end - start > HALF_PAGE_ROWS)
+        oldest_rewind_position = page_end;
     price_factor = .03f;
     for (int count; position < end; position += count) {
         const int left = end - position;
@@ -7973,9 +7988,9 @@ static bool ingest_tokens(int start, int end, bool is_resumed, bool may_pause)
     logical_rows += (uint64_t)(end - start);
     text_length = end;
     interrupted_position = 0;
-    session_state.seen = end + 1;
+    session_state.seen = end + !prefix_only;
     remember_overwritten_rows(session_state.seen);
-    session_state.live = true;
+    session_state.live = !prefix_only;
     certain_next_token = -1;
     return true;
 }
@@ -7984,7 +7999,7 @@ static bool ingest_last_tokens(int start, int end)
 {
     if (start && interrupted_position)
         start = rewind_to_position(start);
-    return ingest_tokens(start, end, false, false);
+    return ingest_tokens(start, end, false, false, false);
 }
 
 /* ---- who has the engine: whoever computes has it for himself, and the next one in line waits for his end. Whoever only looks or sets
@@ -8173,7 +8188,7 @@ void ds4_session_rewind(ds4_session *session, int length)
                 synchronize_token_list(from);   /* the caller has to bring it once more */
                 return;
             }
-        if (!ingest_tokens(from, length, is_resumed, false)) {
+        if (!ingest_tokens(from, length, is_resumed, false, false)) {
             rebuild_token_memory(text_length);
             synchronize_token_list(0);
             return;
@@ -8523,12 +8538,24 @@ static int synchronize_text(ds4_session *session, const ds4_tokens *tokens, char
     if (ingest_listener)
         ingest_listener(ingest_listener_context, "prefill_chunk", from, length);
     synchronize_token_list(from);
-    const int stop = moved ? moved : is_cut && is_message_replaced && !picture_count ? find_branch(from, common, length) : 0;
-    bool is_read = from >= (stop ? stop : length) || ingest_tokens(from, stop ? stop : length, page_end != 0, true);
+    int stop = moved ? moved : is_cut && is_message_replaced && !picture_count ? find_branch(from, common, length) : 0;
+    /* Read a new header on its own. The second read saves its starting state
+       before any user text is ingested, even if that text is many pages long. */
+    bool prefix_only = false;
+    if (!from && !stop && !picture_count && !ds4_whole && !ds4_aside) {
+        int end = 0;
+        while (end < length && text_tokens[end] != USER && text_tokens[end] != ASSISTANT)
+            end++;
+        if (end >= RECENT_ROWS && end < length && text_tokens[end] == USER && !starts_tool_result(end, length)) {
+            stop = end;
+            prefix_only = true;
+        }
+    }
+    bool is_read = from >= (stop ? stop : length) || ingest_tokens(from, stop ? stop : length, page_end != 0, true, prefix_only);
     if (is_read && moved)
         relocate_rows();
     if (is_read && stop && text_length < length)
-        is_read = ingest_tokens(text_length, length, false, true);
+        is_read = ingest_tokens(text_length, length, false, true, false);
     if (!is_read) {
         if (relocation_owner == active_conversation)
             discard_moved_rows();
@@ -9158,6 +9185,63 @@ int ds4_session_load_payload(ds4_session *session, FILE *file, uint64_t bytes, c
     return 0;
 }
 
+/* A short, unrelated request can take over the only session. On eviction keep
+   the checkpoint before the first user, and only that checkpoint. The next
+   handover can exchange it with the one that is about to leave. */
+bool ds4_session_exchange_system(ds4_session *session, const ds4_tokens *request)
+{
+    OWN_GPU(session);
+    if (picture_count || interrupted_position || steering_strength || curved_strength ||
+        user_attention_strength || user_expert_strength)
+        return false;
+    if (aside_owner != active_conversation)
+        aside_bytes = 0;
+    aside_owner = active_conversation;
+    uint8_t *last = aside_room[aside_side];
+    const uint64_t held = aside_bytes;
+    uint32_t length = 0;
+    if (held)
+        memcpy(&length, last + SAVED_LENGTH * sizeof length, sizeof length);
+    const int n = (int)length;
+    const bool hit = n && n < request->len && request->v[n] == USER &&
+                     !memcmp(last + 32, request->v, 4ull * n);
+    int end = 0;
+    while (end < text_length && text_tokens[end] != USER && text_tokens[end] != ASSISTANT)
+        end++;
+    if (hit)
+        aside_bytes = 0;
+    if (end >= RECENT_ROWS && end < text_length && text_tokens[end] == USER) {
+        for (int i = 0; i < BOOKMARK_TOTAL - 1; i++) {
+            if (bookmarks[i].at != end)
+                continue;
+            const uint64_t bytes = compute_saved_size(end, false, MEMORY_VALUE_BYTES + MEMORY_KEY_BYTES);
+            if (bytes > ASIDE_ROOM)
+                break;
+            FILE *file = fmemopen(aside_room[!aside_side], bytes + 1, "wb");
+            if (file) {
+                uint32_t header[8] = {SAVED_FILE_SIGNATURE, PACKED_VERSION, (uint32_t)end,
+                                      VOCABULARY_SIZE, 0, 0, (uint32_t)end, 0};
+                double exit = 0;
+                bool saved = transfer(file, header, sizeof header, false) &&
+                        transfer_conversation(file, i, end, NULL, false, true, &exit) &&
+                        ftello(file) == (off_t)bytes;
+                if (!fclose(file) && saved) {
+                    aside_side = !aside_side;
+                    aside_bytes = bytes;
+                }
+            }
+            break;
+        }
+    }
+    if (!hit)
+        return false;
+    FILE *file = fmemopen(last, held, "rb");
+    char why[128];
+    bool loaded = file && !ds4_session_load_payload(session, file, held, why, sizeof why);
+    if (file) fclose(file);
+    if (!loaded) ds4_session_invalidate(session);
+    return loaded;
+}
 /* Optional, system-only post-prefill states from this pack. The payload is the usual session payload.
    A different prompt, effort, or mode falls through to the normal read. Never take a user's turn from disk here. */
 bool ds4_session_restore_system(ds4_session *session, const ds4_tokens *tokens, bool exact)
@@ -9401,6 +9485,8 @@ void ds4_session_free(ds4_session *session)
         return;
     OWN_GPU(session);
     ds4_session_invalidate(session);
+    if (aside_owner == active_conversation)
+        aside_bytes = 0;
     open_conversation_count--;
     active_conversation->is_open = false;
 }

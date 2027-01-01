@@ -13272,6 +13272,16 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
             prompt_for_sync = &effective_prompt;
         }
     }
+    if (!cached && !multimodal && !old_pos && !live_materialized &&
+        ds4_session_restore_system(slot->session, prompt_for_sync, false)) {
+        cached = ds4_session_pos(slot->session);
+        cache_source = "system";
+    }
+    if (s->slot_count == 1 && !s->kv.enabled && old_pos > 0 && !cached && !multimodal && !live_materialized &&
+        ds4_session_exchange_system(slot->session, prompt_for_sync)) {
+        cached = ds4_session_pos(slot->session);
+        cache_source = "previous-system";
+    }
     const bool responses_reasoning_state_preserved =
         cached > 0 &&
         ((!strcmp(cache_source, "responses-visible") ||

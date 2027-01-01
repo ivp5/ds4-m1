@@ -2,6 +2,12 @@
 
 To update: `git pull`, then `make deepseek-setup`. Only new or changed model files are downloaded.
 
+## 1 January 2027: new conversations start faster in the server
+
+- **`ds4-server`: a new conversation no longer reads the client's instructions again.** OpenCode, Claude Code and Codex send several thousand tokens of instructions and tool descriptions at the start of every conversation. The engine now reads these instructions separately from the user's first message and keeps its memory of the instructions. OpenCode, a second conversation in one project, on an M1 Max with 64 GB: under 100 tokens read before the model starts instead of 7,737, and a small change to a CSS file took about 20 seconds instead of 51.
+- **`ds4-agent` writes shorter commands.** The agent now tells the model that every command starts in the current directory. Before this change the model began 18 of 60 first commands with `cd` and the full path; now 1 of 60. In 20 recorded bug fixes these beginnings were 5% of everything the model wrote.
+- **No new model file.**
+
 ## 1 January 2027: the agent starts faster
 
 - **First start in about 3 seconds instead of 17.** Until now ds4-agent read its own instructions (about 2,000 tokens) when it started for the first time and after every update. The model's memory of these instructions now comes with the model files: one new file of 39 MB, which `make deepseek-setup` downloads.
