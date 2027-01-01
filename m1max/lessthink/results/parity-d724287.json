@@ -1,0 +1,200 @@
+{
+  "pass_disabled": true,
+  "token_match": true,
+  "prompt_tokens": 288,
+  "suffix_tokens": [
+    35,
+    9305,
+    45449,
+    8499
+  ],
+  "generated": {
+    "stock-0": [
+      270,
+      1522,
+      294,
+      270,
+      2562,
+      16,
+      223,
+      334
+    ],
+    "stock-1": [
+      270,
+      1522,
+      294,
+      270,
+      2562,
+      16,
+      223,
+      334
+    ],
+    "disabled-0": [
+      270,
+      1522,
+      294,
+      270,
+      2562,
+      16,
+      223,
+      334
+    ],
+    "disabled-1": [
+      270,
+      1522,
+      294,
+      270,
+      2562,
+      16,
+      223,
+      334
+    ],
+    "enabled-0": [
+      270,
+      1522,
+      16,
+      223,
+      334,
+      9305,
+      45449,
+      8499
+    ],
+    "enabled-1": [
+      270,
+      1522,
+      16,
+      223,
+      334,
+      9305,
+      45449,
+      8499
+    ]
+  },
+  "stock_repeat": {
+    "prefill": {
+      "max_abs": 0.0,
+      "rms": 0.0
+    },
+    "incremental": {
+      "max_abs": 0.0,
+      "rms": 0.0
+    },
+    "full_prefill": {
+      "max_abs": 0.0,
+      "rms": 0.0
+    }
+  },
+  "disabled_repeat": {
+    "prefill": {
+      "max_abs": 0.0,
+      "rms": 0.0
+    },
+    "incremental": {
+      "max_abs": 0.0,
+      "rms": 0.0
+    },
+    "full_prefill": {
+      "max_abs": 0.0,
+      "rms": 0.0
+    }
+  },
+  "stock_to_disabled": {
+    "prefill": {
+      "max_abs": 0.0,
+      "rms": 0.0
+    },
+    "incremental": {
+      "max_abs": 0.0,
+      "rms": 0.0
+    },
+    "full_prefill": {
+      "max_abs": 0.0,
+      "rms": 0.0
+    }
+  },
+  "disabled_acceptance": {
+    "prefill": {
+      "maximum_cross_run_abs": 0.0,
+      "allowance": 1e-06
+    },
+    "incremental": {
+      "maximum_cross_run_abs": 0.0,
+      "allowance": 1e-06
+    },
+    "full_prefill": {
+      "maximum_cross_run_abs": 0.0,
+      "allowance": 1e-06
+    }
+  },
+  "prefill_vs_incremental": {
+    "stock": [
+      {
+        "max_abs": 4.034942626953125,
+        "rms": 0.7365237963322024
+      },
+      {
+        "max_abs": 4.034942626953125,
+        "rms": 0.7365237963322024
+      }
+    ],
+    "disabled": [
+      {
+        "max_abs": 4.034942626953125,
+        "rms": 0.7365237963322024
+      },
+      {
+        "max_abs": 4.034942626953125,
+        "rms": 0.7365237963322024
+      }
+    ],
+    "enabled": [
+      {
+        "max_abs": 0.9525456428527832,
+        "rms": 0.1933901274593603
+      },
+      {
+        "max_abs": 0.9525456428527832,
+        "rms": 0.1933901274593603
+      }
+    ]
+  },
+  "prefill_vs_incremental_review_required": true,
+  "vector_sha256": "2ecd58d699e0e1aea722c255f5b88dc525bc165bb0d39b31151595e3dccbcf4c",
+  "fixture_source_sha256": "65fd38e5e866f0a4b6dca1b2627218ed85e4303ca5dee7bf124582dafea3f464",
+  "builds": {
+    "stock": {
+      "commit": "d7242879a81f0947ab35b7275ddf2179dc1ddf7f",
+      "dirty": false,
+      "fixture_sha256": "f4a0e3d2fdf4ff7eef780ea96ce6e0ccfc3d2de599f2c1537ae6d4c870cc2388",
+      "kernel_sha256": "d1cf88f34aba04dbfd6c7d4f5ae098c99069fa649fbf57f8bc146ef94da7375e",
+      "objects_sha256": {
+        "ds4_help.o": "e4dfa55c69e8a89a5695143cf13069a053c7ee699326ec2c0cd7248530ffadad",
+        "ds4_kvstore.o": "f2792ef62d8fb15523ad6f777373bf651772d88122321c3fe4d953bb3db837aa",
+        "ds4_prompt_prefix.o": "eaafae21a36ef75b753115a2c93c46fbbc21c2e2d536d0e66a3ea4778d30bf49",
+        "linenoise.o": "a3ba717adb44e4dfea8ab771503610ae3e985d939cc02f07fa5d5f1d31c6f7cb",
+        "ds4_image.o": "9eec9cd8e3be910996cf7756660f6f6f712e69aa44a2a6dbb73181c26a25d8e7",
+        "ds4_gpu_args.o": "79a4bd31f88028fbb0fd6d844144b4c4b2cb724a465d9e55d61ecb34ff668021",
+        "ds4_ssd.o": "6e37a7b5fe42f0c04be547385953090af7c3ffcca68d30d7e1b9ac2d539eb408",
+        "engine.o": "fa821c27f73f97612771bb671a0ce9d029259d4fd6d6e229882d120ce72b4c5b",
+        "one_thread.o": "f0f5c2cd0e6e5a27d90245b70a46a107bf08e9458f6159936793904e52ad6b04"
+      }
+    },
+    "edited": {
+      "commit": "31440d5c536a28f91530cca22514b753f6d6d6b2",
+      "dirty": false,
+      "fixture_sha256": "aa8197eb2f52acde2b434957d51b3e31433c4c97b8c80620b8ccf1e947fe5a3a",
+      "kernel_sha256": "8f1220ab68b3e5cc85047939632709f6d82a3c2c8bb48b9060a58b6f33e0b1a3",
+      "objects_sha256": {
+        "ds4_help.o": "cdfc16d05878a709c3a96e5075d586dfcb5f9394c01f68e28bc1f166cfe79451",
+        "ds4_kvstore.o": "f2792ef62d8fb15523ad6f777373bf651772d88122321c3fe4d953bb3db837aa",
+        "ds4_prompt_prefix.o": "eaafae21a36ef75b753115a2c93c46fbbc21c2e2d536d0e66a3ea4778d30bf49",
+        "linenoise.o": "a3ba717adb44e4dfea8ab771503610ae3e985d939cc02f07fa5d5f1d31c6f7cb",
+        "ds4_image.o": "9eec9cd8e3be910996cf7756660f6f6f712e69aa44a2a6dbb73181c26a25d8e7",
+        "ds4_gpu_args.o": "79a4bd31f88028fbb0fd6d844144b4c4b2cb724a465d9e55d61ecb34ff668021",
+        "ds4_ssd.o": "6e37a7b5fe42f0c04be547385953090af7c3ffcca68d30d7e1b9ac2d539eb408",
+        "engine.o": "43fb70f36f4af0fb0bca0cbc58e4ca2959645b18281fc2d0244149c31c40f5be",
+        "one_thread.o": "f0f5c2cd0e6e5a27d90245b70a46a107bf08e9458f6159936793904e52ad6b04"
+      }
+    }
+  }
+}

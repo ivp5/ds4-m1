@@ -1,0 +1,27 @@
+{
+  "id": "sqlglot-02",
+  "project": "sqlglot",
+  "repository_url": "https://github.com/tobymao/sqlglot.git",
+  "broken_commit": "834240f6fe9fc467dbdec69fe63031c9dff41c0a",
+  "reference_commit": "fd4810018e2ea602e1c59994ebe517b1c06d7f49",
+  "prompt": "prompt.txt",
+  "allowed_files": [
+    "sqlglot/generators/presto.py"
+  ],
+  "visible_tests": [
+    [
+      "python3",
+      "-m",
+      "unittest",
+      "tests.dialects.test_presto.TestPresto.test_cast"
+    ]
+  ],
+  "hidden_tests": [
+    "test_hidden.py"
+  ],
+  "dependency_lock": {
+    "python": "3.14.7",
+    "requirements": []
+  },
+  "difficulty": "easy"
+}

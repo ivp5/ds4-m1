@@ -1,0 +1,3 @@
+Applying a zero-context diff can put inserted lines in the wrong position. Insertions at the start, middle and end should all appear at the positions specified by the diff.
+
+Change only the production source needed for this fix. Leave tests and other files unchanged. Remove any temporary files before finishing.

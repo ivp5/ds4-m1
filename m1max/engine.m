@@ -16,6 +16,7 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #include <Accelerate/Accelerate.h>
+#include <CommonCrypto/CommonDigest.h>
 #include <aio.h>
 #include <arm_neon.h>
 #include <errno.h>
@@ -158,6 +159,11 @@ typedef struct {   /* a place in the memory of the GPU; no buffer: in the work b
     uint64_t at;
 } GpuLocation;
 static id<MTLDevice> gpu_device;
+static id<MTLBuffer> lt_buffer;
+static float lt_strength;
+static uint8_t lt_identity[32];
+static char lt_tag[80];
+static uint32_t lt_threads = 1024;
 static id<MTLCommandQueue> gpu_task_queue;
 static id<MTLCommandBuffer> gpu_task;                       /* the one that is being written, */
 static id<MTLComputeCommandEncoder> gpu_operations;         /* and its operations */
@@ -193,7 +199,7 @@ static uint64_t work_size;
     K(PAGE_GATES_1) K(PAGE_GATES_2) K(PAGE_GATES_4) K(CUT_MIDDLE_INTO_PLANES) K(PAGE_EXPERTS_DOWN) K(ADD_PAGE_EXPERTS) K(APPLY_GATE) \
     K(KEEP_FOR_SMALL_MODEL) K(SMALL_CHOOSE_EXPERTS) K(SMALL_EXPERT_GATES) K(SMALL_EXPERTS_DOWN) K(ADD_SMALL_EXPERTS) K(SMALL_VOCABULARY) \
     K(DECODE_PHRASES) FOR_2_TO_6_ROWS(K, PHRASE_MATRIX) K(PAGE_PHRASE_MATRIX) K(ADD_PHRASES) \
-    K(MEASURE_DIRECTIONS) K(ADD_CORRECTIONS) K(ADD_DIRECTION) K(SUBTRACT_CURVED_DIRECTION) \
+    K(MEASURE_DIRECTIONS) K(ADD_CORRECTIONS) K(ADD_DIRECTION) K(LT_PROJECT) K(SUBTRACT_CURVED_DIRECTION) \
     K(PICTURE_MATRIX) K(PICTURE_NORMALIZE) K(PICTURE_SPLIT_THREE) K(PICTURE_ATTEND) K(PICTURE_ROUND) K(PICTURE_ADD_BIAS) \
     K(PICTURE_BIAS_AND_ADD) K(PICTURE_ADD) K(PICTURE_GATE) K(PICTURE_ACTIVATION) K(PICTURE_MERGE_NINE)
 #define AS_ENUMERATOR(name) name,
@@ -885,6 +891,7 @@ static struct {
 static const uint32_t picture_buffer_sizes[13] = {
     588, 1024, 1024, 3072, 1024, 1024, 1024, 1024, 5632, 2816, 9216, ROW_WIDTH, ROW_WIDTH};
 static char vision_file_path[1200];
+static NSString *lt_vision_path;
 enum { PICTURE_WORD = 129264 };
 
 /* ======== SEVERAL CONVERSATIONS ======== whoever computes has the engine for himself; the others wait in line */
@@ -2103,6 +2110,8 @@ static void apply_corrections(int layer, int which, GpuLocation y, uint32_t rows
     execute_threads(shape[1], rows, 256);
 }
 
+#include "lessthink/projection.inc"
+
 /* ---- steering: what an answer says along the direction of its layer is taken out */
 static void subtract_direction(GpuLocation directions, int layer, uint32_t rows, float strength)
 {
@@ -2296,6 +2305,7 @@ static void append_expert_operations(int layer, uint32_t rows, uint32_t ticket)
     ATTACH(0, chosen_experts, inside(down_addresses, addresses), expert_outputs_b, combined_row, layer_output);
     execute_groups(ROW_WIDTH / 128, rows, 1, 32, 6);
     subtract_direction(user_directions, layer, rows, user_expert_strength);
+    if (lt_strength) lt_write(layer_output, rows - second_row_is_padding, LT_FFN, layer, false);
 }
 
 /* ======== SHELVES AND DELIVERIES ======== */
@@ -3931,6 +3941,7 @@ static void append_phrase_operations(int layer, uint32_t rows)
     ATTACH(1, compressed_phrase_projection[table], inside(compressed_phrase_projection[table], PHRASE_MATRIX_BYTES),
         inside(phrase_vectors, (uint64_t)table * PAGE_ROWS * PHRASE_COLUMNS * PHRASE_WIDTH * 4), query_rows);
     execute_groups(1600, 1, 1, 32, 4);
+    if (lt_strength) lt_short_values(query_rows, rows - second_row_is_padding, layer);
     add_phrases_to_streams(layer, stream_rows[0], rows);
 }
 
@@ -4294,6 +4305,14 @@ static void append_attention_output(int layer, uint32_t rows)
     multiply_output_matrices(attention_output_a[layer], attention_output_b[layer], rows);
     compute_correction_amounts(layer, L_OUT, 1, head_outputs, rows);
     end_overlap();
+    // Materialize the same correction as page prefill before projecting.
+    // The fused mixer must not apply it again.
+    if (lt_strength && layer < LAYERS) {
+        apply_corrections(layer, L_OUT, layer_output, rows);
+        lt_write(layer_output, rows - second_row_is_padding, LT_ATTENTION, layer, false);
+        output_needs_correction = false;
+        return;
+    }
     if (layer >= LAYERS || (user_attention_strength == 0 && !has_steering(layer))) {
         output_needs_correction = is_corrected(layer);
         return;
@@ -4871,6 +4890,8 @@ static const char *compile_kernels(const char *path)
                                                                         options:MTLPipelineOptionBindingInfo
                                                                      reflection:&reflection
                                                                           error:&problem];
+        if (kernel == LT_PROJECT && pipelines[kernel])
+            while (lt_threads > pipelines[kernel].maxTotalThreadsPerThreadgroup) lt_threads /= 2;
         if (!pipelines[kernel])
             return describe_problem("the kernel %s: %s", kernel_names[kernel],
                 problem.localizedDescription.UTF8String ?: "is not there");
@@ -5869,10 +5890,16 @@ static void reduce_gpu_power(double since)
 }
 
 /* The rows of evaluated_parts. */
+static void insert_row_vector(float *streams, int position);
+
 static void evaluate_prepared_rows(void)
 {
     Conversation *const previous = active_conversation;
     const uint32_t rows = (uint32_t)evaluated_row_count;
+    lt_visual_mask = 0;
+#ifdef DS4_LT_DIAGNOSTICS
+    lt_padded += second_row_is_padding;
+#endif
     const double begun = current_milliseconds();
     adapt_to_available_memory(-1);
     FOR_EACH_PART
@@ -5880,7 +5907,13 @@ static void evaluate_prepared_rows(void)
     for (int row = 0; row < rows; row++) {
         enter_row(row);
         const int position = evaluated_rows[row].position;
-        insert_token_vector((float *)cpu_address(stream_rows[0]) + (size_t)row * STREAMS_WIDTH, text_tokens[position]);
+        float *streams = (float *)cpu_address(stream_rows[0]) + (size_t)row * STREAMS_WIDTH;
+        if (!lt_strength || row >= rows - second_row_is_padding) {
+            insert_token_vector(streams, text_tokens[position]);
+        } else {
+            if (picture_count && picture_containing(position) >= 0) lt_visual_mask |= 1u << row;
+            insert_row_vector(streams, position);
+        }
         cpu_address(position_of_row)[row] = (uint32_t)position;
     }
     active_conversation = previous;
@@ -6554,6 +6587,7 @@ static void append_page_phrases(int layer, int first_row, GpuLocation streams, u
         execute_groups(400, 1, 1, 128, 1);
     }
     end_overlap();
+    if (lt_strength) lt_write(query_rows, rows, LT_VALUE, layer, true);
     add_phrases_to_streams(layer, streams, rows);
 }
 
@@ -6722,6 +6756,7 @@ static void append_page_output(int layer, uint32_t rows)
     }
     compute_correction_amounts(layer, L_OUT, 1, head_outputs, rows);
     apply_corrections(layer, L_OUT, layer_output, rows);
+    if (lt_strength) lt_write(layer_output, rows, LT_ATTENTION, layer, true);
     steer_answers(layer, rows, true);
     subtract_direction(user_directions, layer, rows, user_attention_strength);
 }
@@ -6738,6 +6773,9 @@ static void append_page_attention(int layer, int position, int first_row, int co
     if ((layer == 1 || layer == 14) && !page_is_picture)
         append_page_phrases(layer, first_row, streams, rows);
     if (only_long_memory) {
+#ifdef DS4_LT_DIAGNOSTICS
+        lt_kv_only += rows;
+#endif
         combine_streams(streams, shares, 24, rows);
         normalize_rows(NORMALIZE, combined_row, ROW_WIDTH, attention_norm[layer], normalized_row, NOWHERE, rows);
         append_page_to_long_memory(layer, memory, position, count);
@@ -6831,6 +6869,7 @@ static void append_page_experts(int layer, int first_row, int count)
     ATTACH(0, chosen_experts, inside(down_addresses, (uint64_t)layer * EXPERTS_PER_LAYER * 8), expert_outputs, shared_middle, layer_output);
     execute_threads(ROW_WIDTH / 4, rows, 256);
     subtract_direction(user_directions, layer, rows, user_expert_strength);
+    if (lt_strength) lt_write(layer_output, rows, LT_FFN, layer, true);
     distribute_to_streams(rows, stream_rows[1], inside(chapter_splits, (uint64_t)first_row * SPLIT_BYTES),
         inside(chapter_rows, (uint64_t)first_row * STREAMS_WIDTH * 4));
 }
@@ -7122,10 +7161,17 @@ static void select_page_buffers(int side)
 static void insert_row_vector(float *streams, int position)
 {
     const int picture = picture_containing(position);
+    if (lt_strength && picture < 0) {
+        target_word(text_tokens[position], streams);
+        return;
+    }
     if (picture < 0 || !pictures_in_text[picture].rows) {
         insert_token_vector(streams, text_tokens[position]);
         return;
     }
+#ifdef DS4_LT_DIAGNOSTICS
+    lt_visual++;
+#endif
     const float *row = pictures_in_text[picture].rows + (size_t)(position - pictures_in_text[picture].at) * ROW_WIDTH;
     for (int stream = 0; stream < STREAMS; stream++)
         memcpy(streams + stream * ROW_WIDTH, row, ROW_WIDTH * 4);
@@ -7475,6 +7521,7 @@ static const char *open_picture_encoder(const char *path)
         munmap(address, (size_t)facts.st_size);
         return "the image encoder is no model file";
     }
+    lt_vision_path = @(path);   /* identity of the mapped file survives a toggle */
     picture_encoder.at = address;
     picture_encoder.bytes = (uint64_t)facts.st_size;
     picture_encoder.many = parse_header_number(8);
@@ -7630,6 +7677,7 @@ const char *ds4_pack_vision_file(void)
 const char *ds4_engine_set_vision(ds4_engine *engine, const char *path)
 {
     const bool is_wanted = path && *path;
+    if (lt_strength) return "disable LessThink before changing vision";
     const char *problem = is_wanted && !picture_encoder.at ? open_picture_encoder(path) : NULL;
     picture_encoder.open = is_wanted && !problem;
     return problem;
@@ -8166,6 +8214,9 @@ void ds4_session_rewind(ds4_session *session, int length)
         from = page_end;
     }
     if (from < length) {
+#ifdef DS4_LT_DIAGNOSTICS
+        lt_replays += length - from;
+#endif
         rebuild_token_memory(from);
         text_length = from;
         for (int i = 0; i < picture_count; i++)
@@ -8463,6 +8514,8 @@ static int find_branch(int from, int common, int length)
 enum { PLACE_OF_THINKING_LEVEL = 8 };
 static void take_known_beginning(int from)
 {
+    // The pack's stock prefix would overwrite the memory computed with LessThink.
+    if (lt_strength) return;
     const int32_t *known = (const int32_t *)model_files[BEGINNING].at + 2;
     const int length = known[-2], level_count = known[-1];
     int level = 0;
@@ -8992,7 +9045,7 @@ enum { SAVED_LENGTH = 2, SAVED_VOCABULARY, SAVED_LIVE, SAVED_NEXT_TOKEN, SAVED_O
 static uint64_t compute_saved_size(int length, bool is_live, uint64_t bytes_per_place)
 {
     const uint64_t tokens = (uint64_t)length, places = 3 * (tokens / 2) + tokens;
-    return 32 + 8 + 20 * tokens + ALL_LAYERS * (uint64_t)recent_row_count(length) * KEY_VALUE_WIDTH * 2 + sizeof bookmarks[0].pool +
+    return (lt_strength ? sizeof lt_identity : 0) + 32 + 8 + 20 * tokens + ALL_LAYERS * (uint64_t)recent_row_count(length) * KEY_VALUE_WIDTH * 2 + sizeof bookmarks[0].pool +
            bytes_per_place * places + (is_live ? 4ull * VOCABULARY_SIZE : 0);
 }
 
@@ -9070,7 +9123,9 @@ int ds4_session_save_payload(ds4_session *session, FILE *file, char *message, si
     double exit = has_exit ? pending_exit_probability : 0;
     uint32_t header[8] = {SAVED_FILE_SIGNATURE, next ? SAVED_FILE_VERSION : PACKED_VERSION, (uint32_t)text_length, VOCABULARY_SIZE, session->live, (uint32_t)next,
         (uint32_t)own_text_start, has_exit ? (uint32_t)pending_exit_start + 1 : 0};
+    if (lt_strength) header[1] |= 0x80000000u;
     if (transfer(file, header, sizeof header, false) &&
+        (!lt_strength || transfer(file, lt_identity, sizeof lt_identity, false)) &&
         transfer_conversation(file, bookmark, text_length, session->live ? (float *)scores_of_row(session->row) : NULL, false, true, &exit) &&
         (!next || transfer(file, &rule_of_next_token, sizeof rule_of_next_token, false)))
         return 0;
@@ -9122,6 +9177,17 @@ int ds4_session_load_payload(ds4_session *session, FILE *file, uint64_t bytes, c
     ds4_session_invalidate(session);
     if (bytes < 32 || !transfer(file, header, 32, true))
         return explain_failure(message, message_room, "missing saved session header");
+    if (header[0] == SAVED_FILE_SIGNATURE && (header[1] & 0x80000000u)) {
+        uint8_t identity[sizeof lt_identity];
+        if (!lt_strength || bytes < 32 + sizeof identity || !transfer(file, identity, sizeof identity, true) ||
+            memcmp(identity, lt_identity, sizeof identity))
+            return explain_failure(message, message_room, "LessThink cache identity mismatch");
+        header[1] &= 0x7fffffffu;
+        if (header[1] != PACKED_VERSION && header[1] != SAVED_FILE_VERSION)
+            return explain_failure(message, message_room, "unknown LessThink payload version");
+    } else if (lt_strength) {
+        return explain_failure(message, message_room, "unidentified KV cannot be loaded with LessThink");
+    }
     if ((header[0] == SAVED_FILE_SIGNATURE && header[1] < OLDEST_SAVED_VERSION) || (header[0] == DS4_SESSION_PAYLOAD_MAGIC && header[1] == DS4_SESSION_PAYLOAD_VERSION))
         return ingest_old_file(session, file, header, bytes, message, message_room);
     const uint32_t length = header[SAVED_LENGTH];
@@ -9292,8 +9358,13 @@ static const char *open_user_directions(const ds4_engine_options *options)
     return NULL;
 }
 
+#include "lessthink/runtime.inc"
+
 int ds4_engine_open(ds4_engine **engine, const ds4_engine_options *options)
 {
+    lt_path = options->lessthink_file ? @(options->lessthink_file) : nil;
+    if (options->lessthink != 0 && (options->directional_steering_attn != 0 || options->directional_steering_ffn != 0))
+        return report_failure("LessThink and directional steering are incompatible");
     const int most_experts = options->ssd_streaming_cache_experts ? (int)options->ssd_streaming_cache_experts
         : options->ssd_streaming_cache_bytes ? (int)(options->ssd_streaming_cache_bytes / EXPERT_BYTES) : EXPERT_TOTAL;
     char kernels[2400];
@@ -9317,6 +9388,7 @@ int ds4_engine_open(ds4_engine **engine, const ds4_engine_options *options)
     problem = ds4_engine_set_vision(&engine_instance, is_vision_named ? options->vision_path : ds4_pack_vision_file());
     if (problem && is_vision_named)
         return report_failure(problem);
+    if ((problem = ds4_lessthink_set(options->lessthink))) return report_failure(problem);
     return 0;
 }
 
@@ -9403,7 +9475,7 @@ float ds4_session_directional_steering_ffn(ds4_session *session)
 
 int ds4_session_set_directional_steering_ffn(ds4_session *session, float strength)
 {
-    if (!isfinite(strength) || fabsf(strength) > 100)
+    if ((lt_strength && strength != 0) || !isfinite(strength) || fabsf(strength) > 100)
         return 1;
     if (strength != 0 && !user_directions_loaded)
         return report_failure("live FFN steering needs a directional steering vector loaded at startup");
@@ -9584,6 +9656,7 @@ static const char *set_steering_strength(const char *text, float *strength, floa
     const float wanted = !strcmp(text, "on") ? usual_strength : !strcmp(text, "off") ? 0 : strtof(text, &end);
     if (errno || (end && (end == text || *end)) || (float_as_bits(wanted) & 0x7f800000u) == 0x7f800000u)   /* isfinite() is always true here */
         return "Expected off, on or a finite number.";
+    if (lt_strength && wanted != 0) return "Disable LessThink before enabling other steering.";
     if (*strength == wanted)
         return NULL;
     *strength = wanted == 0 ? 0 : wanted;
@@ -9623,7 +9696,7 @@ const char *ds4_bf_set(const char *text)
 
 const char *ds4_e5b_cache_tag(void)
 {
-    return steering_label;
+    return lt_strength ? lt_tag : steering_label;
 }
 
 float ds4_e5b_strength(void)

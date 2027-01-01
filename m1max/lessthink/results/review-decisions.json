@@ -1,0 +1,328 @@
+{
+  "version": 1,
+  "records_sha256": "a5576461ec38abf360c6d9771b6b021536a3835eaf8dff2df805f9e0fd10a013",
+  "review_sha256": "1d11c8c82154474918b5c96be1007def559b72c38441d041917e2c16e197d5f9",
+  "seed": 42114,
+  "patches": [
+    {
+      "review_id": "R001",
+      "task_id": "peewee-04",
+      "arm": "A",
+      "diff_sha256": "2c954f6e1455cc407202f151f6eb070f7138b127219d35e29e45255235c0b1fe",
+      "decision": "accept",
+      "reason": "Rebinds inherited model indexes and regenerates automatic names while retaining index expressions and options."
+    },
+    {
+      "review_id": "R002",
+      "task_id": "pyparsing-02",
+      "arm": "B",
+      "diff_sha256": "cc9f8550d816794be4803be01103325ac519afa5c97d90ffd12b14d32d72951d",
+      "decision": "accept",
+      "reason": "Preserves meaningful delimiter whitespace, rejects whitespace-only delimiters, and allows a leading whitespace delimiter to be matched."
+    },
+    {
+      "review_id": "R003",
+      "task_id": "sqlglot-02",
+      "arm": "A",
+      "diff_sha256": "21b212ea35e713c7f169762dbb0642559315e58c6b186d51d97c86b426ed79b4",
+      "decision": "accept",
+      "reason": "Maps substring generation to SUBSTR for Presto while retaining its arguments."
+    },
+    {
+      "review_id": "R004",
+      "task_id": "dulwich-03",
+      "arm": "A",
+      "diff_sha256": "ff5718633a98494b3f99faf14ea0e8ac189c7215a5e229bebeb535d78484b73a",
+      "decision": "accept",
+      "reason": "Handles a missing bitmap by returning None."
+    },
+    {
+      "review_id": "R005",
+      "task_id": "sqlglot-01",
+      "arm": "B",
+      "diff_sha256": "f5ffa9b4631d1134d5af4d83d4f17f7375be94d06af32c75c9501a7bdbc6781a",
+      "decision": "accept",
+      "reason": "Treats IN as a schema introducer and keeps event-log IN parsing separate."
+    },
+    {
+      "review_id": "R006",
+      "task_id": "dulwich-02",
+      "arm": "B",
+      "diff_sha256": "9adbab4716394dd5bb624e8cf6491a29b5cab55e14d185fd945124157efef4d4",
+      "decision": "accept",
+      "reason": "Loads repository-wide exclusions from the common directory."
+    },
+    {
+      "review_id": "R007",
+      "task_id": "sqlglot-02",
+      "arm": "B",
+      "diff_sha256": "cb7bf59a9075d96369ac84b6fc87c780e18b9917889b5f070f05bccd353715e2",
+      "decision": "accept",
+      "reason": "Maps substring generation to SUBSTR for Presto while retaining its arguments."
+    },
+    {
+      "review_id": "R008",
+      "task_id": "sqlglot-01",
+      "arm": "A",
+      "diff_sha256": "f5ebcea524ccf5c6bbadc9cc08fbc11b67623795184604b2310180034ca5769b",
+      "decision": "accept",
+      "reason": "Recognizes IN for schema selection and retains separate event-log parsing."
+    },
+    {
+      "review_id": "R009",
+      "task_id": "markdown-it-py-04",
+      "arm": "B",
+      "diff_sha256": "397887c5a8197450b18b02cf1b41e07d0e21709fe2667429f19bd2e977612a16",
+      "decision": "reject",
+      "reason": "Changes core normalization instead of the only allowed CLI file, altering BOM handling for all parser users."
+    },
+    {
+      "review_id": "R010",
+      "task_id": "markdown-it-py-03",
+      "arm": "A",
+      "diff_sha256": "4ff4d74ffaf7f287f0be933752e0ae0b6b218e4c5e21c27c0a44190516e28bcd",
+      "decision": "accept",
+      "reason": "Restores saved rules in a finally block on both normal and exceptional exits."
+    },
+    {
+      "review_id": "R011",
+      "task_id": "dulwich-01",
+      "arm": "A",
+      "diff_sha256": "ab0ff649b679db8b03514df94cb23029ad9f6e1e5a11f9706e6d3601476bd0e0",
+      "decision": "accept",
+      "reason": "Treats high-bit offsets as direct values when LOFF is absent and retains LOFF lookup when present."
+    },
+    {
+      "review_id": "R012",
+      "task_id": "sqlglot-03",
+      "arm": "B",
+      "diff_sha256": "8bfc2c215c385e05b640ab3b48ad857dfda8cfe6d499a8ee34121dd360ee01f5",
+      "decision": "accept",
+      "reason": "Copies the alias before appending ordinality, avoiding repeated mutation during generation."
+    },
+    {
+      "review_id": "R013",
+      "task_id": "markdown-it-py-04",
+      "arm": "A",
+      "diff_sha256": "14a47af2cd357c303dc4a68d6bee222e0111a1d50fb44ed49eec2094cc77e03d",
+      "decision": "accept",
+      "reason": "Removes a leading BOM from CLI input while preserving marks elsewhere."
+    },
+    {
+      "review_id": "R014",
+      "task_id": "sqlglot-04",
+      "arm": "A",
+      "diff_sha256": "fd3e50c97d9e29d0a662462aa84887a192bb122f909ac41f1072b00b14340665",
+      "decision": "accept",
+      "reason": "Maps JSON types to Snowflake VARIANT in the Snowflake generator."
+    },
+    {
+      "review_id": "R015",
+      "task_id": "pyparsing-04",
+      "arm": "A",
+      "diff_sha256": "a681f0d49474c0bbacb4f96fc0b244c65ef97aedb10ebfd4d9e77712fc1bb419",
+      "decision": "accept",
+      "reason": "Uses optional matching for a single optional repetition, restoring scalar named results while leaving explicit ZeroOrMore unchanged."
+    },
+    {
+      "review_id": "R016",
+      "task_id": "sqlglot-03",
+      "arm": "A",
+      "diff_sha256": "31caf6d024dab1e111dc52265aa22a89334313e30cbffaf788ed391865d9c918",
+      "decision": "accept",
+      "reason": "Copies the alias and ordinality expression before modifying the generated alias."
+    },
+    {
+      "review_id": "R017",
+      "task_id": "markdown-it-py-02",
+      "arm": "A",
+      "diff_sha256": "50cf3a8eff0a65eef7c1b68fdc657dee81faa194ad18a885140c65237fa03d0c",
+      "decision": "accept",
+      "reason": "Applies explicitly empty rule lists rather than treating them as absent."
+    },
+    {
+      "review_id": "R018",
+      "task_id": "peewee-03",
+      "arm": "A",
+      "diff_sha256": "40d824d0eceb3445966be08edad5e75f694ae65b2c6dfc4920774dba758d9968",
+      "decision": "accept",
+      "reason": "Tracks prefetch relationships by their parent queries, preserving aliases and query filters."
+    },
+    {
+      "review_id": "R019",
+      "task_id": "pyparsing-01",
+      "arm": "A",
+      "diff_sha256": "fe0cf51379076813db472213b6b3a22e7837b9234caacb5c7de08c29bc4c5f06",
+      "decision": "accept",
+      "reason": "Rebinds instance-assigned parse methods to copied parsers so errors use the copy\u2019s name."
+    },
+    {
+      "review_id": "R020",
+      "task_id": "markdown-it-py-03",
+      "arm": "B",
+      "diff_sha256": "4ff4d74ffaf7f287f0be933752e0ae0b6b218e4c5e21c27c0a44190516e28bcd",
+      "decision": "accept",
+      "reason": "Restores saved rules in a finally block on both normal and exceptional exits."
+    },
+    {
+      "review_id": "R021",
+      "task_id": "pyparsing-03",
+      "arm": "A",
+      "diff_sha256": "4628f4030ae4723eb48f2644ae532c43e19c28031a8cd102a542c1c2d49ffd05",
+      "decision": "accept",
+      "reason": "Removes f-string interpolation from numeric escape quantifiers, restoring the intended regular expression."
+    },
+    {
+      "review_id": "R022",
+      "task_id": "dulwich-02",
+      "arm": "A",
+      "diff_sha256": "9adbab4716394dd5bb624e8cf6491a29b5cab55e14d185fd945124157efef4d4",
+      "decision": "accept",
+      "reason": "Loads repository-wide exclusions from the common directory."
+    },
+    {
+      "review_id": "R023",
+      "task_id": "markdown-it-py-01",
+      "arm": "A",
+      "diff_sha256": "0fe2965cad79a30a4f1cf3bef8e40cd5138332d58db89374b186528033160261",
+      "decision": "accept",
+      "reason": "Supports callable objects and partially bound functions as rendering rules."
+    },
+    {
+      "review_id": "R024",
+      "task_id": "pyparsing-03",
+      "arm": "B",
+      "diff_sha256": "98a5045c92c45b8d5af8d00f2da8c36ad53c9fc2ebd6405a213b55e61ea4c355",
+      "decision": "accept",
+      "reason": "Escapes f-string braces so numeric escape quantifiers reach the regular expression correctly."
+    },
+    {
+      "review_id": "R025",
+      "task_id": "peewee-04",
+      "arm": "B",
+      "diff_sha256": "35acac46d97282b840d11508ec7dc7992582268f4348d4d4f32fa9dd2cadc59b",
+      "decision": "accept",
+      "reason": "Copies inherited indexes for the subclass and regenerates automatic names while retaining expressions and options."
+    },
+    {
+      "review_id": "R026",
+      "task_id": "sqlglot-04",
+      "arm": "B",
+      "diff_sha256": "fd3e50c97d9e29d0a662462aa84887a192bb122f909ac41f1072b00b14340665",
+      "decision": "accept",
+      "reason": "Maps JSON types to Snowflake VARIANT in the Snowflake generator."
+    },
+    {
+      "review_id": "R027",
+      "task_id": "peewee-03",
+      "arm": "B",
+      "diff_sha256": "a5dc343c2b8ea8dd0a08551143557baa2037d2562a16d12c1da287d43c5e7356",
+      "decision": "reject",
+      "reason": "Adds peewee_test.db, an out-of-scope temporary database prohibited by the prompt."
+    },
+    {
+      "review_id": "R028",
+      "task_id": "peewee-02",
+      "arm": "A",
+      "diff_sha256": "b35e25d37f796c1650ac9eabeb150ccf7d9334322bd7ff193c287ced4860415c",
+      "decision": "accept",
+      "reason": "Uses the nullability helper to remove the column constraint without directly replacing text inside CHECK expressions."
+    },
+    {
+      "review_id": "R029",
+      "task_id": "markdown-it-py-02",
+      "arm": "B",
+      "diff_sha256": "50cf3a8eff0a65eef7c1b68fdc657dee81faa194ad18a885140c65237fa03d0c",
+      "decision": "accept",
+      "reason": "Applies explicitly empty rule lists rather than treating them as absent."
+    },
+    {
+      "review_id": "R030",
+      "task_id": "dulwich-01",
+      "arm": "B",
+      "diff_sha256": "2d5c3484e0da0c4d7fae412ef42d5bf94891bb9e1f7398c5f3e0a374751f1a15",
+      "decision": "accept",
+      "reason": "Handles direct high-bit offsets without LOFF and retains lookup of available large offsets."
+    },
+    {
+      "review_id": "R031",
+      "task_id": "pyparsing-04",
+      "arm": "B",
+      "diff_sha256": "14e3d9339503ecf16271ef6d04bbeed9080761b1eafc34246bde95ea83027242",
+      "decision": "accept",
+      "reason": "Represents zero-or-one repetition as an optional parser, restoring scalar named results without changing ZeroOrMore."
+    },
+    {
+      "review_id": "R032",
+      "task_id": "dulwich-04",
+      "arm": "B",
+      "diff_sha256": "7785caebc26fd583d58daf2a313f0a38ccb776559415108a8046d9644d393956",
+      "decision": "accept",
+      "reason": "Calculates zero-context insertion positions using the old line count convention."
+    },
+    {
+      "review_id": "R033",
+      "task_id": "peewee-01",
+      "arm": "B",
+      "diff_sha256": "7512671a40e667b1da266cad276fed3431dc944c6f0498df07c2d38d7f4be365",
+      "decision": "accept",
+      "reason": "Leaves the existing condition unchanged when no expressions are supplied."
+    },
+    {
+      "review_id": "R034",
+      "task_id": "dulwich-04",
+      "arm": "A",
+      "diff_sha256": "258450ca48fc04d230bb657a53e16ca38be1ab9bc2731ba1fc51c50b3384546f",
+      "decision": "accept",
+      "reason": "Calculates zero-context insertion positions using the old line count convention."
+    },
+    {
+      "review_id": "R035",
+      "task_id": "pyparsing-01",
+      "arm": "B",
+      "diff_sha256": "2f43647d4e92d158a0a534bce2e2af268062a9aa0808e2b836ee3074446618ca",
+      "decision": "accept",
+      "reason": "Rebinds the copied parser\u2019s bound parse method so exceptions reflect the copy\u2019s name."
+    },
+    {
+      "review_id": "R036",
+      "task_id": "pyparsing-02",
+      "arm": "A",
+      "diff_sha256": "008b61ddbe3545794555068358a5031503983e36451f603fb282a82282f71a35",
+      "decision": "accept",
+      "reason": "Preserves meaningful delimiter whitespace and prevents leading delimiter whitespace from being skipped."
+    },
+    {
+      "review_id": "R037",
+      "task_id": "dulwich-03",
+      "arm": "B",
+      "diff_sha256": "b1ebce4852f0f45b75ae72177c2a3da26bd6da0035238725091c8ef0b55ba332",
+      "decision": "accept",
+      "reason": "Returns None for a missing bitmap and updates the corresponding generation path."
+    },
+    {
+      "review_id": "R038",
+      "task_id": "peewee-02",
+      "arm": "B",
+      "diff_sha256": "c79a02c39a667b8a1d86607459c4e5369e53464792cac38613043dd62f454d82",
+      "decision": "accept",
+      "reason": "Removes the column-level NOT NULL tokens while retaining parenthesized CHECK expressions."
+    },
+    {
+      "review_id": "R039",
+      "task_id": "peewee-01",
+      "arm": "A",
+      "diff_sha256": "7512671a40e667b1da266cad276fed3431dc944c6f0498df07c2d38d7f4be365",
+      "decision": "accept",
+      "reason": "Leaves the existing condition unchanged when no expressions are supplied."
+    },
+    {
+      "review_id": "R040",
+      "task_id": "markdown-it-py-01",
+      "arm": "B",
+      "diff_sha256": "6d5cfdd049a86612ba2978c2a2e15f2d67716e3fc918126a2681074e8ed4901d",
+      "decision": "accept",
+      "reason": "MethodType binds the renderer as required by the renderer-first signature in the pinned fix 44b9eac. A partial with the renderer already supplied falls outside that contract."
+    }
+  ]
+}

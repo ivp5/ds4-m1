@@ -1,0 +1,3 @@
+Queries that call where(), orwhere(), or having() without arguments raise an error. An empty call should leave the query unchanged, including any existing condition. Fix this behavior.
+
+Change only the production source needed for this fix. Leave tests and other files unchanged. Remove any temporary files before finishing.

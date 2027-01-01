@@ -667,6 +667,7 @@ static bool agent_slash_command_known(const char *cmd) {
            agent_slash_command_with_args(cmd, "/power") ||
            agent_slash_command_with_args(cmd, "/think") ||
            agent_slash_command_with_args(cmd, "/steer") ||
+           agent_slash_command_with_args(cmd, "/lessthink") ||
            agent_slash_command_with_args(cmd, "/blackfrost") ||
            agent_slash_command_with_args(cmd, "/defused") ||
            agent_slash_command_with_args(cmd, "/e5b") ||
@@ -1033,6 +1034,14 @@ static agent_config parse_options(int argc, char **argv) {
             c.engine.wait_for_every_expert = !on_off_arg(need_arg(&i, argc, argv, arg), arg);
         } else if (!strcmp(arg, "--warm-weights")) {
             c.engine.warm_weights = true;
+        } else if (!strcmp(arg, "--lessthink")) {
+            const char *value = need_arg(&i, argc, argv, arg);
+            if (!ds4_lessthink_parse(value, &c.engine.lessthink)) {
+                fprintf(stderr, "ds4-agent: --lessthink requires a finite number from 0 to 1\n");
+                exit(2);
+            }
+        } else if (!strcmp(arg, "--lessthink-file")) {
+            c.engine.lessthink_file = need_arg(&i, argc, argv, arg);
         } else if (!strcmp(arg, "--dir-steering-file")) {
             c.engine.directional_steering_file = need_arg(&i, argc, argv, arg);
         } else if (!strcmp(arg, "--dir-steering-ffn")) {
@@ -9714,7 +9723,7 @@ static void agent_vision_apply(agent_worker *w) {
     if (!requested || on == ds4_engine_has_vision(w->engine)) return;
     const char *error = ds4_engine_set_vision(w->engine, on ? agent_vision_file(w) : NULL);
     if (error) {
-        agent_publishf(w, "\nvision stays off: %s\n", error);
+        agent_publishf(w, "\nvision unchanged: %s\n", error);
         return;
     }
     free(w->sysprompt_path);
@@ -14062,6 +14071,7 @@ static void runtime_help(void) {
     puts("  /hints on|off Enable or disable brief programming hints; starts off.");
     puts("  /loop-escaping [on|off]  Show or change automatic escape from thinking loops.");
     puts("  /steer [F]   Show or set FFN steering for subsequent tokens.");
+    puts("  /lessthink [off|N]  Show or change LessThink; replay the transcript on the next turn.");
     puts("  /defused [off|on|N] [text|tools]     Experimental. Alias /e5b. Default off.");
     puts("  /blackfrost [off|on|N] [text|tools]  Experimental. 1 is the v2 edit. Default off.");
     puts("  /vision [on|off]  Whether the model can look at pictures; on when the encoder is there.");
@@ -14860,6 +14870,34 @@ static int run_agent(ds4_engine *engine, agent_config *cfg) {
                             }
                         }
                     }
+                } else if (agent_slash_command_with_args(cmd, "/lessthink")) {
+                    if (busy || had_output_line_open) putchar('\n');
+                    char *arg = cmd + strlen("/lessthink");
+                    while (isspace((unsigned char)*arg)) arg++;
+                    float strength;
+                    if (!*arg) {
+                        printf("LessThink: %.6g.\n", (double)ds4_lessthink_strength());
+                    } else if (!ds4_lessthink_parse(!strcmp(arg, "off") ? "0" : arg, &strength)) {
+                        puts("usage: /lessthink [off|0..1]");
+                    } else if (strength == ds4_lessthink_strength()) {
+                        printf("LessThink: %.6g.\n", (double)strength);
+                    } else if (busy || queue.len || initial_pending || !worker.session) {
+                        puts("Wait for all queued turns to finish before changing LessThink.");
+                    } else {
+                        const char *error = ds4_lessthink_change(strength, worker.session,
+                                &worker.transcript, worker.images.spans, worker.images.count);
+                        if (error) printf("LessThink unchanged. %s\n", error);
+                        else {
+                            worker.mixed_weights = true;
+                            free(worker.sysprompt_path);
+                            worker.sysprompt_path = agent_sysprompt_path(&worker);
+                            agent_wake(&worker);
+                            printf("LessThink: %.6g. The transcript will be replayed on the next turn.\n", (double)strength);
+                        }
+                    }
+                    fflush(stdout);
+                    editor_save_output_cursor(&editor);
+                    was_below_output = false;
                 } else if (agent_slash_command_with_args(cmd, "/blackfrost") ||
                            agent_slash_command_with_args(cmd, "/defused") ||
                            agent_slash_command_with_args(cmd, "/e5b")) {

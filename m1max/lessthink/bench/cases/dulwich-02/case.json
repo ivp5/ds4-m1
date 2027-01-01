@@ -1,0 +1,27 @@
+{
+  "id": "dulwich-02",
+  "project": "dulwich",
+  "repository_url": "https://github.com/jelmer/dulwich.git",
+  "broken_commit": "ebb45134934fc3fb48f35203573fbdb76d85c025",
+  "reference_commit": "e4e0f352ee04db7ab4e5d145a18e4a9e2eeab07e",
+  "prompt": "prompt.txt",
+  "allowed_files": [
+    "dulwich/ignore.py"
+  ],
+  "visible_tests": [
+    [
+      "python3",
+      "-m",
+      "unittest",
+      "tests.test_ignore.IgnoreFilterManagerTests.test_load_ignore"
+    ]
+  ],
+  "hidden_tests": [
+    "test_hidden.py"
+  ],
+  "dependency_lock": {
+    "python": "3.14.7",
+    "requirements": []
+  },
+  "difficulty": "easy"
+}

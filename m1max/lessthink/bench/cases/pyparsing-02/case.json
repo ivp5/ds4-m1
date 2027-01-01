@@ -1,0 +1,27 @@
+{
+  "id": "pyparsing-02",
+  "project": "pyparsing",
+  "repository_url": "https://github.com/pyparsing/pyparsing.git",
+  "broken_commit": "d3388aaf5c60d1069b7294a743ccd0e7c87a1d1d",
+  "reference_commit": "59b167db1ba364422e1505e8e112f8447764cd22",
+  "prompt": "prompt.txt",
+  "allowed_files": [
+    "pyparsing/core.py"
+  ],
+  "visible_tests": [
+    [
+      "python",
+      "-m",
+      "unittest",
+      "tests.test_unit.Test02_WithoutPackrat.testWordBoundaryExpressions"
+    ]
+  ],
+  "hidden_tests": [
+    "test_hidden.py"
+  ],
+  "dependency_lock": {
+    "python": "3.14.7",
+    "requirements": []
+  },
+  "difficulty": "easy"
+}

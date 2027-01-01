@@ -1,0 +1,3 @@
+QuotedString should support multi-character delimiters containing meaningful whitespace. A delimiter of "\\n;" should begin and end at the newline followed by a semicolon, and semicolons inside the quoted text should remain text. Empty or entirely whitespace delimiters should still be rejected.
+
+Change only the production source needed for this fix. Leave tests and other files unchanged. Remove any temporary files before finishing.

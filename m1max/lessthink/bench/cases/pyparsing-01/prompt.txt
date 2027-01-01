@@ -1,0 +1,3 @@
+A copied Word parser reports the original parser name in parse errors after I rename the copy. For example, create Word(alphas), copy it, set the copy's name to "custom identifier", and parse "1". The error should say "Expected custom identifier".
+
+Change only the production source needed for this fix. Leave tests and other files unchanged. Remove any temporary files before finishing.

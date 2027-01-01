@@ -25,7 +25,9 @@ ds4-agent: LDLIBS += -lcurl
 ds4_agent.o ds4_web.o ds4_server.o ds4_cli.o linenoise.o: CFLAGS += -include one_thread.h
 %.o: %.c $(NEEDS)
 	$(CC) $(CFLAGS) -c -o $@ $<
-engine.o: engine.m $(NEEDS)
+engine.o: engine.m $(wildcard lessthink/*.inc) $(NEEDS)
 	$(CC) -O3 -mcpu=native -w -ffast-math -fobjc-arc -c -o $@ $<
+test-math test-engine: test-%: lessthink/test_%.m engine.m $(wildcard lessthink/*.inc) $(NEEDS) $(filter-out engine.o,$(FRONT))
+	$(CC) -O3 -mcpu=native -w -ffast-math -fobjc-arc -Wl,-dead_strip -o $@ $< $(filter-out engine.o,$(FRONT)) $(LDLIBS)
 clean:
-	rm -f *.o *.d ds4-agent ds4-server ds4 trash/rm hands
+	rm -f *.o *.d ds4-agent ds4-server ds4 trash/rm hands test-math test-engine

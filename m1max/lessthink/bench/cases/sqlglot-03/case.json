@@ -1,0 +1,28 @@
+{
+  "id": "sqlglot-03",
+  "project": "sqlglot",
+  "repository_url": "https://github.com/tobymao/sqlglot.git",
+  "broken_commit": "e4a2fdcdaf3e8ac423884e482191e002ab677235",
+  "reference_commit": "e078e5db72a7ee5fd6011e1e21285e4692befdbd",
+  "prompt": "prompt.txt",
+  "allowed_files": [
+    "sqlglot/dialects/dialect.py",
+    "sqlglot/generator.py"
+  ],
+  "visible_tests": [
+    [
+      "python3",
+      "-m",
+      "unittest",
+      "tests.dialects.test_postgres.TestPostgres.test_unnest"
+    ]
+  ],
+  "hidden_tests": [
+    "test_hidden.py"
+  ],
+  "dependency_lock": {
+    "python": "3.14.7",
+    "requirements": []
+  },
+  "difficulty": "hard"
+}

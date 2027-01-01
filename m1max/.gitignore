@@ -4,3 +4,8 @@
 /trash/
 *.d
 /hands
+
+/test-math
+/test-engine
+/lessthink/direction.f32*
+__pycache__/

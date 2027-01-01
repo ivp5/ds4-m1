@@ -1,0 +1,27 @@
+{
+  "id": "peewee-01",
+  "project": "peewee",
+  "broken_commit": "c6efca1de42e6099c35acfe9b44f7f5195bbba40",
+  "reference_commit": "7d6cf9bc8131c03c0bdf951a4a028d9ee6fe7ada",
+  "prompt": "prompt.txt",
+  "allowed_files": [
+    "peewee.py"
+  ],
+  "visible_tests": [
+    [
+      "python",
+      "-m",
+      "unittest",
+      "tests.sql.TestSelectQuery.test_select"
+    ]
+  ],
+  "hidden_tests": [
+    "hidden.py"
+  ],
+  "dependency_lock": {
+    "python": "3.14.7",
+    "requirements": []
+  },
+  "repository_url": "https://github.com/coleifer/peewee.git",
+  "difficulty": "easy"
+}

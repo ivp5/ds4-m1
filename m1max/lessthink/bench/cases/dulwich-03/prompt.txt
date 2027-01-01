@@ -1,0 +1,3 @@
+Looking up bitmap information for a pack without a bitmap file raises an exception. It should indicate that no bitmap exists so repositories with mixed packs remain usable.
+
+Change only the production source needed for this fix. Leave tests and other files unchanged. Remove any temporary files before finishing.

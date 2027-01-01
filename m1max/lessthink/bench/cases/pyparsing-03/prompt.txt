@@ -1,0 +1,3 @@
+QuotedString with backslash escaping leaves numeric octal, hex and Unicode escapes untranslated. For example, parsing the raw quoted string containing \x41 should return A. Restore translation while keeping ordinary escapes working.
+
+Change only the production source needed for this fix. Leave tests and other files unchanged. Remove any temporary files before finishing.

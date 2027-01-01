@@ -1,0 +1,514 @@
+{
+  "agents": {
+    "edited": {
+      "commit": "54c1d796b741ad5add53a4113e8288f156058eaa",
+      "helpers": {
+        "MANIFEST": "d114838e9ab7a684cd4cfa911e13aaacd706f229b5073ff7760a3c74e68b1cf2",
+        "hands": "49087ec5f54e90b7f0f84c72e7053300ffca5c4fd8d3d13901b0191eb8046562",
+        "kernels.metal": "98da174a03acd55f406dc2a702da85fbf7434d4e7a01f891a375092c9a952f79",
+        "says.sh": "639d7cb8b85c8cf61a8f1587b740514cf39f7be5f4cdec2f0b057ee62ebd2e01",
+        "trash/rm": "bc041a4f562f11464748b0d979ad7a1dbecc914784864ff73c7c941473b07dd6"
+      },
+      "sha256": "0c921302902ac5e66d06dd85ffccc0e811da6bd0caa42ca1bbc9023f6c468b56"
+    },
+    "stock": {
+      "commit": "f15e04dd6b9b0847fc329bbe9a204186867b2a3a",
+      "helpers": {
+        "MANIFEST": "d114838e9ab7a684cd4cfa911e13aaacd706f229b5073ff7760a3c74e68b1cf2",
+        "hands": "49087ec5f54e90b7f0f84c72e7053300ffca5c4fd8d3d13901b0191eb8046562",
+        "kernels.metal": "4c249222f76b2506977a4983e5b0caae3efb45d2e8a047848fd31957dd1f03e8",
+        "says.sh": "639d7cb8b85c8cf61a8f1587b740514cf39f7be5f4cdec2f0b057ee62ebd2e01",
+        "trash/rm": "bc041a4f562f11464748b0d979ad7a1dbecc914784864ff73c7c941473b07dd6"
+      },
+      "sha256": "1f6a3f0041fc11c99500fcf1e291f755639044fdf56eb53bd0538e275930ebeb"
+    }
+  },
+  "attempts": [
+    {
+      "arm": "A",
+      "order": 1,
+      "seed": 20211061,
+      "task_id": "sqlglot-02"
+    },
+    {
+      "arm": "B",
+      "order": 1,
+      "seed": 20211061,
+      "task_id": "sqlglot-02"
+    },
+    {
+      "arm": "A",
+      "order": 2,
+      "seed": 832434337,
+      "task_id": "dulwich-02"
+    },
+    {
+      "arm": "B",
+      "order": 2,
+      "seed": 832434337,
+      "task_id": "dulwich-02"
+    },
+    {
+      "arm": "A",
+      "order": 3,
+      "seed": 1618112710,
+      "task_id": "sqlglot-01"
+    },
+    {
+      "arm": "B",
+      "order": 3,
+      "seed": 1618112710,
+      "task_id": "sqlglot-01"
+    },
+    {
+      "arm": "A",
+      "order": 4,
+      "seed": 125662469,
+      "task_id": "peewee-02"
+    },
+    {
+      "arm": "B",
+      "order": 4,
+      "seed": 125662469,
+      "task_id": "peewee-02"
+    },
+    {
+      "arm": "A",
+      "order": 5,
+      "seed": 1850343463,
+      "task_id": "pyparsing-03"
+    },
+    {
+      "arm": "B",
+      "order": 5,
+      "seed": 1850343463,
+      "task_id": "pyparsing-03"
+    },
+    {
+      "arm": "B",
+      "order": 6,
+      "seed": 1023206709,
+      "task_id": "markdown-it-py-01"
+    },
+    {
+      "arm": "A",
+      "order": 6,
+      "seed": 1023206709,
+      "task_id": "markdown-it-py-01"
+    },
+    {
+      "arm": "B",
+      "order": 7,
+      "seed": 32863342,
+      "task_id": "sqlglot-03"
+    },
+    {
+      "arm": "A",
+      "order": 7,
+      "seed": 32863342,
+      "task_id": "sqlglot-03"
+    },
+    {
+      "arm": "B",
+      "order": 8,
+      "seed": 511596180,
+      "task_id": "dulwich-01"
+    },
+    {
+      "arm": "A",
+      "order": 8,
+      "seed": 511596180,
+      "task_id": "dulwich-01"
+    },
+    {
+      "arm": "A",
+      "order": 9,
+      "seed": 317130530,
+      "task_id": "peewee-04"
+    },
+    {
+      "arm": "B",
+      "order": 9,
+      "seed": 317130530,
+      "task_id": "peewee-04"
+    },
+    {
+      "arm": "A",
+      "order": 10,
+      "seed": 80076881,
+      "task_id": "markdown-it-py-02"
+    },
+    {
+      "arm": "B",
+      "order": 10,
+      "seed": 80076881,
+      "task_id": "markdown-it-py-02"
+    },
+    {
+      "arm": "A",
+      "order": 11,
+      "seed": 890552233,
+      "task_id": "markdown-it-py-04"
+    },
+    {
+      "arm": "B",
+      "order": 11,
+      "seed": 890552233,
+      "task_id": "markdown-it-py-04"
+    },
+    {
+      "arm": "B",
+      "order": 12,
+      "seed": 1015890662,
+      "task_id": "sqlglot-04"
+    },
+    {
+      "arm": "A",
+      "order": 12,
+      "seed": 1015890662,
+      "task_id": "sqlglot-04"
+    },
+    {
+      "arm": "A",
+      "order": 13,
+      "seed": 144385376,
+      "task_id": "pyparsing-04"
+    },
+    {
+      "arm": "B",
+      "order": 13,
+      "seed": 144385376,
+      "task_id": "pyparsing-04"
+    },
+    {
+      "arm": "B",
+      "order": 14,
+      "seed": 389047093,
+      "task_id": "peewee-03"
+    },
+    {
+      "arm": "A",
+      "order": 14,
+      "seed": 389047093,
+      "task_id": "peewee-03"
+    },
+    {
+      "arm": "B",
+      "order": 15,
+      "seed": 1267776769,
+      "task_id": "markdown-it-py-03"
+    },
+    {
+      "arm": "A",
+      "order": 15,
+      "seed": 1267776769,
+      "task_id": "markdown-it-py-03"
+    },
+    {
+      "arm": "B",
+      "order": 16,
+      "seed": 1131656404,
+      "task_id": "pyparsing-02"
+    },
+    {
+      "arm": "A",
+      "order": 16,
+      "seed": 1131656404,
+      "task_id": "pyparsing-02"
+    },
+    {
+      "arm": "B",
+      "order": 17,
+      "seed": 1082984950,
+      "task_id": "pyparsing-01"
+    },
+    {
+      "arm": "A",
+      "order": 17,
+      "seed": 1082984950,
+      "task_id": "pyparsing-01"
+    },
+    {
+      "arm": "A",
+      "order": 18,
+      "seed": 1462321172,
+      "task_id": "dulwich-03"
+    },
+    {
+      "arm": "B",
+      "order": 18,
+      "seed": 1462321172,
+      "task_id": "dulwich-03"
+    },
+    {
+      "arm": "B",
+      "order": 19,
+      "seed": 2030568276,
+      "task_id": "dulwich-04"
+    },
+    {
+      "arm": "A",
+      "order": 19,
+      "seed": 2030568276,
+      "task_id": "dulwich-04"
+    },
+    {
+      "arm": "B",
+      "order": 20,
+      "seed": 1956178695,
+      "task_id": "peewee-01"
+    },
+    {
+      "arm": "A",
+      "order": 20,
+      "seed": 1956178695,
+      "task_id": "peewee-01"
+    }
+  ],
+  "direction_sha256": "2ecd58d699e0e1aea722c255f5b88dc525bc165bb0d39b31151595e3dccbcf4c",
+  "pack_manifest_sha256": "d114838e9ab7a684cd4cfa911e13aaacd706f229b5073ff7760a3c74e68b1cf2",
+  "python": "3.14.7",
+  "requirements": [
+    "iniconfig==2.3.1",
+    "mdurl==0.1.2",
+    "packaging==26.4",
+    "pluggy==1.7.0",
+    "pygments==2.21.1",
+    "pytest==9.0.2"
+  ],
+  "scripts": {
+    "blind_review.py": "c142f3247d1cc5961f66ea4f93130dc9d553f6888fc511c593b7577c63ce840a",
+    "dependency_integrity.py": "492f18b5bb7b1e99ff0feefa5534df63f8f37ca6686f46318ca8e565a058a1de",
+    "grader.py": "472ef6e039d1046a67022d2b7ab8fd0515d7327c63bf0f378bce937200d72d90",
+    "integrity.py": "48b30a1359bb9b5b21162036fd639655f3bdd8cb38bab68d2ad9036959ba4901",
+    "machine.py": "bbc2532ef63672fe2661e1a6ca8262d73098550f440f5b8ef6da37b13845c3f2",
+    "prepare.py": "bfe2efd2243d96ea386a15901b7112ad6007adaaeed2b28b73ac32d5b064fbe0",
+    "process.py": "a04c2b8a69743a7929721db153c951319ce5943b894864bc3b40fe1bd6d68686",
+    "receipt.py": "e7d371352ebc9dbe219f40c29505ff2a49f5f8392ee54ea3bc14a9df7a3dbd44",
+    "report.py": "a3f4b0c48695a7d91654d196f9c70e078a2e5a8aa7881088c3a9b1c116ad63b9",
+    "runner.py": "b9c0bb81877c521a4f96cf9f6e3f88bba69126ba3a7b42f285f3522bcc7bcfb6",
+    "sandbox.py": "5d6dba7b4f427c2270e47e544b403ff29eea96f44db44a63cb24c20533a69a2c",
+    "test_blind_review.py": "ff79ae075c23ed298554b4c543e41a62cf34b9caef74dce6019a05b0f8c28df7",
+    "test_dependency_integrity.py": "4e38ebddcba982ebb519d06ec22d7b61e28bcd4371a484d34981186e63d7a1de",
+    "test_grader.py": "635e5909567fcefd6ec046a8b28919f2b9f5715c0e9a63d448b673bbca43a063",
+    "test_prepare.py": "35dafef5f500c8bc389546bbe4c69aadebdc02e2b78151951317f30dda177ab9",
+    "test_process.py": "ce15b53f6e4a2a1d81c7637c549b3e96755a2df67fa959fece15c3e4e47d06e8",
+    "test_report.py": "71fce58f3652db3287164a05ed00ea8251849a21b717ab44693d5d73b1e62cf4",
+    "test_runner.py": "2bad4832af38af05c082f9c5e4c6cf371ab825f8cb0788735b55a0a135b92358",
+    "test_sandbox.py": "38b9f54d46ea2a14ddf1809c1f25674d01e154226d96f1df6ea9d23dcdbd2473"
+  },
+  "seed": 1214,
+  "settings": {
+    "batch": "off",
+    "context": 200000,
+    "draft": "native",
+    "experts": "native",
+    "loop_handling": "native",
+    "sampling": "native",
+    "seconds": 900,
+    "strength_B": 1,
+    "think_level": 75
+  },
+  "tasks": [
+    {
+      "archive_sha256": "a77c8f4bae6077eed0aaf8a1af0fe497d37291b9d599c1a1d3ae8bf2f6837c25",
+      "id": "sqlglot-02",
+      "input_sha256": {
+        "prompt.txt": "730d92ff6fa753751161293ad799142a97437bb997ac471a6d9b73ad91840382",
+        "test_hidden.py": "d8d5e8c3e813991f953d84ef5c608d152e4a0d288138db2695da44ce398f585c"
+      },
+      "recipe": "9cf3a12c32fddf028414ac395679e425d27eddce0603d2a1bad5a294868b1a73",
+      "reference_sha256": "7be28e6b8009be29ffd8a5ca72afad1c76346ad21dfcd52158fd283842ed908c"
+    },
+    {
+      "archive_sha256": "269e85fac46f53fdedd1f10fb2d9349bc9eb42fa5e4217993770de7978ac46f5",
+      "id": "dulwich-02",
+      "input_sha256": {
+        "prompt.txt": "ba7723c79a95a027e5b7741fb2cd3b26db267d520379065d42bef8fba3b8ccfc",
+        "test_hidden.py": "dfa61ae9e80dfdf137c68f9611b16eb6a7f00834756e209494c2bf76cac530dc"
+      },
+      "recipe": "4f1a6f92875f8c37f49d82dd6cb10468684548f13888391cbb8353fbae535569",
+      "reference_sha256": "04703c7fcfce85b9398845ff7e22bc35101ab55b913ea7d7f94fd29ceda0b390"
+    },
+    {
+      "archive_sha256": "7ca1c4754dafb2d8015ba59e201f9ee391378cbcaadd5a01ab38103d1337cdb9",
+      "id": "sqlglot-01",
+      "input_sha256": {
+        "prompt.txt": "39ee76cb49e550bca626dcc0e46e81604e40f854f9e3bb0ee1cd3fdd1e2a7876",
+        "test_hidden.py": "5ca9a962edbd7bb25770d0eac3cf07f59cd44b8269af3ad6165fbb986849a09c"
+      },
+      "recipe": "9ff62557ecdce78d1ba25f511b78c9ac21a643ed6b44743322f4b77b6241056f",
+      "reference_sha256": "6711e4178c1b368ce262f6f3eeb642e687a69ead18f46c140101a85b8a71bf7b"
+    },
+    {
+      "archive_sha256": "afb616964d75d785ac36d30630d1d986a24eedcbef7697c3e53ad816dd53b0af",
+      "id": "peewee-02",
+      "input_sha256": {
+        "hidden.py": "077aea70d506865efbacb331452e3e9020514163ad1fac4f91d5f2d5a476c883",
+        "prompt.txt": "892863d9c1ede70ba3d8fe2a2a0189c5bcf0c12268aed473be89df80ab1b56fd"
+      },
+      "recipe": "5d5e4cbf071010e00089e28ae10956796f3c31de748b8cd15a35df8691c0fb9b",
+      "reference_sha256": "65682cd41adc0f6a28c0c7243ce03d8e26216eff6d3ace77945d64c90498de27"
+    },
+    {
+      "archive_sha256": "77496d61faf0a30284436e2de2ec8cc942163bcbdf36407d8f5e63a9d599d4a6",
+      "id": "pyparsing-03",
+      "input_sha256": {
+        "hidden.py": "603825578c6f51a70b0670c17e594b33e3df50b3b27ca075819e9a83c006b5a5",
+        "prompt.txt": "733e994ed326d86729f86241a9c92e4ab6320af5569f4e09acf1f3b17933a722"
+      },
+      "recipe": "693101035167433de0d057899f1626b2240136f3ac720a09a1a30532c7d01d57",
+      "reference_sha256": "bb5776e9502a8f7c2fb45020f458d27a94cb1d6cc186559f337305a7bc2a3552"
+    },
+    {
+      "archive_sha256": "488dbcbe52af2891f7522f6114d5fa83ead9e856090307519094415285fc84b6",
+      "id": "markdown-it-py-01",
+      "input_sha256": {
+        "hidden.py": "e58877556e6432cd96057d68830a1241f73f392eeeb521799b9f39dd0cf39d0a",
+        "prompt.txt": "7388dc12968e54b7950c1da2f8af4fe090a2dc98ab9330f91fc8fe947fa3b887"
+      },
+      "recipe": "6e46fe802f669f039177c946e56b45bce6e5e4d8eba18a321d5a93c68c166dea",
+      "reference_sha256": "555b010970a3c050af7618f019d22a7abfa5787bb2f530cfd340ae8364a0383e"
+    },
+    {
+      "archive_sha256": "573fa9c9be6b7e4868a080746f78be538f4534023cd239277dc5b40f8fe18b2a",
+      "id": "sqlglot-03",
+      "input_sha256": {
+        "prompt.txt": "c7c0006c78fe21e5435f23e4579a0c453f8ea4bbb933a86f05e53020b3f41e9b",
+        "test_hidden.py": "05550b4bd0badaacf8621d9a2fada70ef9a085b8ec7572f4132007fcf429ffd9"
+      },
+      "recipe": "591005a000a87d1218a20ae6bba51469b039a51b7687c6c5d2314b35d3a205f3",
+      "reference_sha256": "bdde1181038971bb73fedb9981b567642872206809ee14cd51a9708459ab3447"
+    },
+    {
+      "archive_sha256": "9b6e959de37e500eead62aa1ec85d678b9f8cf2eaa09fc261db1eaeac4765a30",
+      "id": "dulwich-01",
+      "input_sha256": {
+        "prompt.txt": "fca0b3f01971ae75d63b063baf5c3fdbd49d93b939be9c680b087723242da2e3",
+        "test_hidden.py": "7b455bf4d816d7af249f3d77ca15e6d1eb26fad1ed46cc536a95b601d3280242"
+      },
+      "recipe": "a6704e581e109b86542bea55566edd69d39b493f9b2aa5e8fb46bac6e8cc3a6f",
+      "reference_sha256": "f449130ec816d402d73c9241123e408782acb6106e224777233e7a9608eacd47"
+    },
+    {
+      "archive_sha256": "660b61ce38619b0f7cfbe4f8eaf0a7a3226071050cc512212932ea298bfd16fe",
+      "id": "peewee-04",
+      "input_sha256": {
+        "hidden.py": "028260d7de5a351b085cd086bb8b7ac5f58df093ca5afbe63ddcbd0bf9a5cd43",
+        "prompt.txt": "cfbc150e539d8ba5ac4edd1baa58d18c6f8a2f1d60e646e034c43ececba9e4b9"
+      },
+      "recipe": "c49236a49898337bcd798f1df8a7dc49b35a02c438d7bdbe3b8b3b23c02cdb07",
+      "reference_sha256": "120f9f0851bf2bb81187a6ea3303b7e98f72705ae46348b70297bb5089421493"
+    },
+    {
+      "archive_sha256": "003feb1c12589c0fdf52b61801449e7f547b1bf356109cd2f5fb833637e3c6da",
+      "id": "markdown-it-py-02",
+      "input_sha256": {
+        "hidden.py": "5d94a6e815006358ea784b48f259ca9eb70d2cc63b54b625fb683165c0809278",
+        "prompt.txt": "5e381aa9ae191b474c615a2cbd2af67b970ff8261cca30c12c6fa50224fba7cf"
+      },
+      "recipe": "50ffa5ece43e9896ea89b95d12500b1a9b42975f61885fd0de1e58effd5c3fac",
+      "reference_sha256": "488dbcbe52af2891f7522f6114d5fa83ead9e856090307519094415285fc84b6"
+    },
+    {
+      "archive_sha256": "658e2da51d5f3198d0c535c6a9e20b7874e3da1e83433f80a99cff4a165d3faf",
+      "id": "markdown-it-py-04",
+      "input_sha256": {
+        "hidden.py": "382e8ad7c177fcf310e00e22b066c552c9678f548872409ddd1ef7420855bca7",
+        "prompt.txt": "ebdf3063822409e9353b63546d4d07121df5efddd89239ae14dc2d5db12e8601"
+      },
+      "recipe": "e3b63d2f9b4fc90c788e5a16bcd7bfb8bc4dadaf470a035e390e1864ce0317e1",
+      "reference_sha256": "4f1d2d4d8fa41f09270b8a472f45d6467e629b62475231b1c4eb46b397aaf726"
+    },
+    {
+      "archive_sha256": "628902abac0b36f4f51dce5369c8affb26aad386aaaf0384466de7f8993941ca",
+      "id": "sqlglot-04",
+      "input_sha256": {
+        "prompt.txt": "0fa809364e2e5bd3360090533577044a2c1fe92459e25cef0003cccb749c9588",
+        "test_hidden.py": "278b78db82810fb2da5da19f0bdfaf3bf9ab08a58b80988f1d6c695ed7cf5fb0"
+      },
+      "recipe": "4f3823b7ea2ed452faddfa6c8e795a4c32369a95a4b9d0325f875151af82de91",
+      "reference_sha256": "6bf04a17e75224f9d58534218e50ae6557cbac5ef3a140631137a2f8eb139c91"
+    },
+    {
+      "archive_sha256": "27b8e9b0208ef2fd7e584aa72371e6288308786fdc0f67ad2c69077e72a70bad",
+      "id": "pyparsing-04",
+      "input_sha256": {
+        "hidden.py": "342a877e9a6299a339c99feb2bc60c13e09cb1aba10cd0afb192a3276fa66eb3",
+        "prompt.txt": "3365b99110c08017fb2f365d19df783b976d47b6c2bdacefc1f6842ea84a8a5a"
+      },
+      "recipe": "3966bb6e42b57b9770fd1af35c13aefe230f4e9da69b8c80316300318fb4769b",
+      "reference_sha256": "f7cab7a0ca37d68d964d39c59ed4e4d33a30555318c8c35631f5984b822578f0"
+    },
+    {
+      "archive_sha256": "120f9f0851bf2bb81187a6ea3303b7e98f72705ae46348b70297bb5089421493",
+      "id": "peewee-03",
+      "input_sha256": {
+        "hidden.py": "d9d6f449cc41e43809d00f54f904a59da03b53bb2bf21f68be25ed7d1d7da984",
+        "prompt.txt": "23fac7595afb13275583b33fb850b1d7e840c9cb0a11fb6b38474b623d07054d"
+      },
+      "recipe": "6820a0b24da56de1c663fa91bc4cbba13596407548861da2799581cf811054fc",
+      "reference_sha256": "05166f22a089f8ff88bac0ffcf507d0c569d1f0c20c2c2369ae7cdeb2399e0aa"
+    },
+    {
+      "archive_sha256": "4f1d2d4d8fa41f09270b8a472f45d6467e629b62475231b1c4eb46b397aaf726",
+      "id": "markdown-it-py-03",
+      "input_sha256": {
+        "hidden.py": "f04259f42d000a3630928e229da0f56c272cbe8efdc3dda10d2d48b0ed8b59e9",
+        "prompt.txt": "29e02f4e3b3987801e499e2ca6fde09e1f430889cf8699ad8587fb537c867031"
+      },
+      "recipe": "dde6855914824b5d919bbe5980edd9180f7002a0b6de7fbe8b8e40b0f79f3761",
+      "reference_sha256": "003feb1c12589c0fdf52b61801449e7f547b1bf356109cd2f5fb833637e3c6da"
+    },
+    {
+      "archive_sha256": "f48444e1317e63df9b387cb8d6623d42f88c2867ed295925b106d20f7faa6bef",
+      "id": "pyparsing-02",
+      "input_sha256": {
+        "prompt.txt": "56110f49054edfd5c5b4cd6d3cdc071c8d9bd3e2fdfae1413d15af25274dcfda",
+        "test_hidden.py": "834711549bf1422714a383958617e5bfa128c73bb7299305f120088a13c98bf1"
+      },
+      "recipe": "1b364431d79388350f23c5c7187d1f4fc6774c9c3ec0d4b0c1198ea63b7098a4",
+      "reference_sha256": "5234f538ee5f81c2d1bfa694ca52d6cda04a983300a13fb97ef8436dfea47047"
+    },
+    {
+      "archive_sha256": "f57898bbcebf363d744e3fd2db3706004e854ae8a678d0cf967f21fec3d6bffa",
+      "id": "pyparsing-01",
+      "input_sha256": {
+        "prompt.txt": "b62f7568dadb8dde474efc6cdc2dd0a2b24e75342b912cb9b6c0851d6cc2b371",
+        "test_hidden.py": "410b2dc441542ca9ec2b8f07899b010b353ba962f8499dd1d03c92e325dbc4e4"
+      },
+      "recipe": "3e3eb8995ec5ec7b49ddca2b9793bc7cdba2578c0816cbede9e8eccebb987ef0",
+      "reference_sha256": "63c6c74e0fb5410d45958246e89adf25a7da6637ffd8207b7a40bd2dd2649980"
+    },
+    {
+      "archive_sha256": "6b35ed6af2cac57071e8d7a807cb475ac3021a6e7da5953991d8bb015fa23418",
+      "id": "dulwich-03",
+      "input_sha256": {
+        "prompt.txt": "362e957a923107665974f79d9a76d79dbb8d52b8e55bccb4ae15a116734bba43",
+        "test_hidden.py": "378974f5ff0d1938d70537aea3ca3e9eee2b175ec7a89259240a2c72b6d43064"
+      },
+      "recipe": "ce9bd08f06fe5a5cf1ef5987f5c8c7a77ca0bbdb3c9b857c6ffd57f706b39343",
+      "reference_sha256": "20e3e873215f612484657f6b5eb8bf2af68102f1b36e23ad37d43d94df1d590c"
+    },
+    {
+      "archive_sha256": "930ac50fb71566c09d9b7af492d2ed0d0437b34c021584f99f5ae7f051bded97",
+      "id": "dulwich-04",
+      "input_sha256": {
+        "prompt.txt": "fd65fafd14880302fcf64115052a40210883ae6231fea362ccfa556d38148e8f",
+        "test_hidden.py": "61495b65ea20c1197c3b75b29a0d21fdb3fcfca1be1625a64b709d377ee39aae"
+      },
+      "recipe": "1d2cd9c1e6bdc88ec17b02322134ce919fe076b4299974ffac61bb8e887f7c04",
+      "reference_sha256": "f60c99e1616311786c083b6f19371c6466d2aa0d558e910f5bd4eb1233415e62"
+    },
+    {
+      "archive_sha256": "5dd72d6b818c1ae26e1936484e9387ade943ed16ac3125bed5c515dbe573fa19",
+      "id": "peewee-01",
+      "input_sha256": {
+        "hidden.py": "9ba33aef8f7ed5a96a15ed32c32d987f16a7ac514a3cb357caf468f21358bd6d",
+        "prompt.txt": "880e0aeed81003dab88250d5d919667736e3f8399ef18c0525cb4041f34b4302"
+      },
+      "recipe": "4dbabc15dcd7e4394dd4d78a4683956b54d3c987e64a8e9f73a2761a2f78a71c",
+      "reference_sha256": "3bebf3aa7b739d1fb504b2f473861579fbcc611353e6684e6f1a0e85024045cb"
+    }
+  ]
+}

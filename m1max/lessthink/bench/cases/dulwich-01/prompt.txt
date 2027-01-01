@@ -1,0 +1,3 @@
+A multi-pack index can return the wrong object offset or fail when a pack offset is between 2 GiB and 4 GiB. Fix lookup for this situation while preserving support for larger offsets.
+
+Change only the production source needed for this fix. Leave tests and other files unchanged. Remove any temporary files before finishing.

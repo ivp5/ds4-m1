@@ -1,0 +1,3 @@
+Naming an optional single repetition of a parser returns a list instead of the scalar matched value. Restore scalar results for zero-or-one repetition, while keeping normal ZeroOrMore results as lists.
+
+Change only the production source needed for this fix. Leave tests and other files unchanged. Remove any temporary files before finishing.

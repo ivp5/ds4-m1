@@ -1,0 +1,3 @@
+When a custom preset declares an empty list of inline rules, formatting is still parsed. An empty rule list should disable those rules so inline content remains literal.
+
+Change only the production source needed for this fix. Leave tests and other files unchanged. Remove any temporary files before finishing.

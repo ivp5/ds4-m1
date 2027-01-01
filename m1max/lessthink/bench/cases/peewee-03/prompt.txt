@@ -1,0 +1,3 @@
+Prefetching a tree using model aliases fails to associate child and grandchild rows when the root query is also an alias. Make multi-level prefetch work with aliased models and preserve query filters.
+
+Change only the production source needed for this fix. Leave tests and other files unchanged. Remove any temporary files before finishing.

@@ -1385,6 +1385,7 @@ static void print_repl_help(void) {
     puts("  /think [N]     Use normal thinking, or V4.1 effort 0..100 (0 disables thinking).");
     puts("  /think-max     Use maximum thinking (V4.1: 100; V4: requires ctx >= 393216).");
     puts("  /nothink       Disable thinking mode.");
+    puts("  /lessthink [off|N]  Show or change LessThink; replay the transcript on the next turn.");
     puts("  /ctx N         Set context size for following prompts.");
     puts("  /power N       Set GPU duty cycle percentage, 1..100.");
     puts("  /steer F       Set FFN steering for subsequent tokens; no value shows it.");
@@ -1929,6 +1930,24 @@ static int run_repl(ds4_engine *engine, cli_config *cfg) {
                     printf("Steering FFN: %g.\n", (double)scale);
                 }
             }
+        } else if (!strncmp(cmd, "/lessthink", 10) &&
+                   (cmd[10] == '\0' || isspace((unsigned char)cmd[10]))) {
+            char *arg = trim_inplace(cmd + 10);
+            float strength;
+            if (!*arg) {
+                printf("LessThink: %.6g.\n", (double)ds4_lessthink_strength());
+            } else if (!ds4_lessthink_parse(!strcmp(arg, "off") ? "0" : arg, &strength)) {
+                fprintf(stderr, "ds4: /lessthink requires off or a number from 0 to 1\n");
+            } else if (strength == ds4_lessthink_strength()) {
+                printf("LessThink: %.6g.\n", (double)strength);
+            } else {
+                const char *error = ds4_lessthink_change(strength, chat.session,
+                        &chat.transcript, chat.images, chat.image_count);
+                if (error) fprintf(stderr, "ds4: LessThink unchanged: %s\n", error);
+                else {
+                    printf("LessThink: %.6g. The transcript will be replayed on the next turn.\n", (double)strength);
+                }
+            }
         } else if (!strncmp(cmd, "/ctx", 4) && (cmd[4] == '\0' || isspace((unsigned char)cmd[4]))) {
             char *arg = trim_inplace(cmd + 4);
             if (!arg[0]) {
@@ -2251,6 +2270,14 @@ static cli_config parse_options(int argc, char **argv) {
                 fprintf(stderr, "ds4: --power must be between 1 and 100\n");
                 exit(2);
             }
+        } else if (!strcmp(arg, "--lessthink")) {
+            const char *value = need_arg(&i, argc, argv, arg);
+            if (!ds4_lessthink_parse(value, &c.engine.lessthink)) {
+                fprintf(stderr, "ds4: --lessthink requires a finite number from 0 to 1\n");
+                exit(2);
+            }
+        } else if (!strcmp(arg, "--lessthink-file")) {
+            c.engine.lessthink_file = need_arg(&i, argc, argv, arg);
         } else if (!strcmp(arg, "--dir-steering-file")) {
             c.engine.directional_steering_file = need_arg(&i, argc, argv, arg);
         } else if (!strcmp(arg, "--expert-profile")) {

@@ -1,0 +1,37 @@
+{
+  "id": "markdown-it-py-03",
+  "project": "markdown-it-py",
+  "broken_commit": "75ff679b88320cf172c65ce172888abe3d6e9ff3",
+  "reference_commit": "92826b97b170b70fb8002d4b6e726bc8afe65cd3",
+  "prompt": "prompt.txt",
+  "allowed_files": [
+    "markdown_it/main.py"
+  ],
+  "visible_tests": [
+    [
+      "python",
+      "-m",
+      "pytest",
+      "tests/test_api/test_main.py::test_get_rules",
+      "-q"
+    ]
+  ],
+  "hidden_tests": [
+    "hidden.py"
+  ],
+  "dependency_lock": {
+    "python": "3.14.7",
+    "requirements": [
+      "mdurl==0.1.2",
+      "pytest==9.0.2",
+      "iniconfig==2.3.1",
+      "packaging==26.4",
+      "pluggy==1.7.0",
+      "pygments==2.21.1"
+    ],
+    "lock_file": "../markdown-lock/requirements.lock",
+    "wheel_hashes": "../markdown-lock/wheels.json"
+  },
+  "repository_url": "https://github.com/executablebooks/markdown-it-py.git",
+  "difficulty": "easy"
+}

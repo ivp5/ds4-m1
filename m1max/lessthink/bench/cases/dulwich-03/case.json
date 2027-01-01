@@ -1,0 +1,28 @@
+{
+  "id": "dulwich-03",
+  "project": "dulwich",
+  "repository_url": "https://github.com/jelmer/dulwich.git",
+  "broken_commit": "b05c724ee87c8d182ff0b9506264d84e1ceab80f",
+  "reference_commit": "be3fc62549d05276679d734020c9a3d70dde40ea",
+  "prompt": "prompt.txt",
+  "allowed_files": [
+    "dulwich/pack.py",
+    "dulwich/object_store.py"
+  ],
+  "visible_tests": [
+    [
+      "python3",
+      "-m",
+      "unittest",
+      "tests.test_bitmap.PackEnsureBitmapTests.test_ensure_bitmap_creates_bitmap"
+    ]
+  ],
+  "hidden_tests": [
+    "test_hidden.py"
+  ],
+  "dependency_lock": {
+    "python": "3.14.7",
+    "requirements": []
+  },
+  "difficulty": "hard"
+}
