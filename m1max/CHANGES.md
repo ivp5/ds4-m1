@@ -2,6 +2,12 @@
 
 To update: `git pull`, then `make deepseek-setup`. Only new or changed model files are downloaded.
 
+## 1 January 2027: JSON answers on request
+
+- **`ds4-server` follows `response_format`.** A program that asks the chat interface for `json_object` or for a `json_schema` now gets JSON. The server writes the requested form into the model's instructions in the words the model was trained with. In our test 8 of 8 answers were plain JSON, and 4 of 4 had exactly the fields of the schema; before this change 0 of 8 answers were JSON. The server does not force the form with a grammar, so a program should still check the answer.
+- **The last tokens of a context can be used.** Before this change the model could not write into the last 2 to 8 places of a context, and a saved conversation that filled its context could not be opened again. A `--ctx` above 1,048,512 is now refused with a message; before, the engine lowered the number without saying so.
+- **No new model file.**
+
 ## 1 January 2027: new conversations start faster in the server
 
 - **`ds4-server`: a new conversation no longer reads the client's instructions again.** OpenCode, Claude Code and Codex send several thousand tokens of instructions and tool descriptions at the start of every conversation. The engine now reads these instructions separately from the user's first message and keeps its memory of the instructions. OpenCode, a second conversation in one project, on an M1 Max with 64 GB: under 100 tokens read before the model starts instead of 7,737, and a small change to a CSS file took about 20 seconds instead of 51.

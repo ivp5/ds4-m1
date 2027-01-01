@@ -4248,6 +4248,50 @@ static bool request_parse_sampling_or_skip(const char **p, const char *key,
     return true;
 }
 
+static char *response_format_schema(const char *format) {
+    json_args outer = {0}, inner = {0};
+    char *schema = NULL;
+    const char *type = NULL, *named = NULL;
+    if (!json_args_parse(format, &outer)) return NULL;
+    for (int i = 0; i < outer.len; i++) {
+        if (!strcmp(outer.v[i].key, "type") && outer.v[i].is_string) type = outer.v[i].value;
+        if (!strcmp(outer.v[i].key, "json_schema") && !outer.v[i].is_string) named = outer.v[i].value;
+    }
+    if (type && !strcmp(type, "json_object")) {
+        schema = xstrdup("{\"type\": \"json_object\"}");
+    } else if (type && !strcmp(type, "json_schema") && json_args_parse(named, &inner)) {
+        for (int i = 0; i < inner.len; i++) {
+            if (strcmp(inner.v[i].key, "schema") || inner.v[i].is_string) continue;
+            buf text = {0};
+            qwen4_json(&text, inner.v[i].value);
+            free(schema);
+            schema = text.ptr;
+        }
+    }
+    json_args_free(&outer);
+    json_args_free(&inner);
+    return schema;
+}
+
+static void append_response_format(chat_msgs *msgs, const char *schema) {
+    buf text = {0};
+    const bool has_system = msgs->len && role_is_system(msgs->v[0].role);
+    if (has_system && msgs->v[0].content) buf_puts(&text, msgs->v[0].content);
+    buf_puts(&text, "\n\n## Response Format:\n\nYou MUST strictly adhere to the following schema to reply:\n");
+    buf_puts(&text, schema);
+    if (has_system) {
+        free(msgs->v[0].content);
+        msgs->v[0].content = text.ptr;
+        return;
+    }
+    chat_msg first = {0};
+    first.role = xstrdup("system");
+    first.content = text.ptr;
+    chat_msgs_push(msgs, first);
+    memmove(msgs->v + 1, msgs->v, (size_t)(msgs->len - 1) * sizeof(msgs->v[0]));
+    msgs->v[0] = first;
+}
+
 /* The API parsers are intentionally selective JSON parsers: they keep only
  * fields that affect model semantics, rendering, streaming, or cache keys, and
  * skip extension fields.  The output is always a rendered DS4 chat/completion
@@ -4264,6 +4308,7 @@ static bool parse_chat_request(ds4_engine *e, server *s, const char *body, int d
     ds4_think_mode reasoning_effort = DS4_USUAL_THINK_MODE;
     chat_msgs msgs = {0};
     char *tool_schemas = NULL;
+    char *answer_schema = NULL;
 
     json_ws(&p);
     if (*p != '{') goto bad;
@@ -4292,6 +4337,15 @@ static bool parse_chat_request(ds4_engine *e, server *s, const char *body, int d
                 free(key);
                 goto bad;
             }
+        } else if (!strcmp(key, "response_format")) {
+            char *format = NULL;
+            if (!json_raw_value_replace(&p, &format)) {
+                free(key);
+                goto bad;
+            }
+            free(answer_schema);
+            answer_schema = response_format_schema(format);
+            free(format);
         } else if (!strcmp(key, "tool_choice")) {
             json_ws(&p);
             if (*p == '"') {
@@ -4377,6 +4431,9 @@ static bool parse_chat_request(ds4_engine *e, server *s, const char *body, int d
         json_ws(&p);
     }
     if (*p != '}') goto bad;
+    if (answer_schema && got_messages) append_response_format(&msgs, answer_schema);
+    free(answer_schema);
+    answer_schema = NULL;
     if (!got_messages) {
         snprintf(err, errlen, "missing messages");
         chat_msgs_free(&msgs);
@@ -4414,6 +4471,7 @@ static bool parse_chat_request(ds4_engine *e, server *s, const char *body, int d
 bad:
     chat_msgs_free(&msgs);
     free(tool_schemas);
+    free(answer_schema);
     snprintf(err, errlen, "invalid JSON request");
     request_free(r);
     return false;

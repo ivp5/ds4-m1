@@ -78,7 +78,8 @@ enum {
     PHRASE_BYTES = 144,
 
     ROWS_PER_EVALUATION = 6,
-    LONGEST_TEXT = 1 << 20
+    LONGEST_TEXT = 1 << 20,
+    CONTEXT_CAPACITY = LONGEST_TEXT - DS4_VERIFY_CAP  /* one physical tail for the draft and its padding */
 };
 
 /* ======== TOKENS ======== */
@@ -8684,7 +8685,7 @@ int ds4_session_sample(ds4_session *session, float new_temperature, int new_top_
 int ds4_session_eval(ds4_session *session, int token, char *message, size_t message_room)
 {
     OWN_GPU(session);
-    if (text_length + 2 >= session->ctx)
+    if (text_length >= session->ctx)
         return explain_failure(message, message_room, "the context is full");
     if (text_length >= scored_position && text_length < scored_position + scored_row_count && text_tokens[text_length] == token) {
         memorize_token(text_length, token_cost[text_length]);   /* it was taken back and is given again */
@@ -8786,7 +8787,7 @@ static void deliver_tokens(ds4_round *round, int position, int count, int rows)
 /* Returns how many tokens may still come, or 0 when the context is full. */
 static int begin_round(ds4_round *round, char *message, size_t message_room)
 {
-    int room = round->session->ctx - text_length - 8;
+    int room = round->session->ctx - text_length;
     room = round->most < room ? round->most : room;
     room = round->cap < room ? round->cap : room;
     if (room < 1) {
@@ -9120,7 +9121,7 @@ static int ingest_old_file(ds4_session *session, FILE *file, uint32_t *header, u
         return explain_failure(message, message_room, "different session vocabulary");
     }
     const uint64_t used = 4 * (header_length + (uint64_t)length);
-    if (!length || length >= (uint32_t)session->ctx || bytes <= used || bytes > INT64_MAX || !transfer(file, text_tokens, 4ull * length, true) ||
+    if (!length || length > (uint32_t)session->ctx || bytes <= used || bytes > INT64_MAX || !transfer(file, text_tokens, 4ull * length, true) ||
         fseeko(file, (off_t)(bytes - used - 1), SEEK_CUR) || fgetc(file) == EOF)
         return explain_failure(message, message_room, "cannot read the saved token history");
     for (uint32_t i = 0; i < length; i++)
@@ -9156,7 +9157,7 @@ int ds4_session_load_payload(ds4_session *session, FILE *file, uint64_t bytes, c
     const uint32_t length = header[SAVED_LENGTH];
     const bool is_live = header[SAVED_LIVE] == 1, has_rule = header[1] % 2 && header[SAVED_NEXT_TOKEN], is_packed = header[1] >= PACKED_VERSION;
     if (header[0] != SAVED_FILE_SIGNATURE || header[1] > SAVED_FILE_VERSION || header[SAVED_VOCABULARY] != VOCABULARY_SIZE ||
-        !length || length >= (uint32_t)session->ctx || header[SAVED_LIVE] > 1 || header[SAVED_NEXT_TOKEN] > VOCABULARY_SIZE ||
+        !length || length > (uint32_t)session->ctx || header[SAVED_LIVE] > 1 || header[SAVED_NEXT_TOKEN] > VOCABULARY_SIZE ||
         header[SAVED_OWN_START] > length || header[SAVED_EXIT_START] > length ||
         compute_saved_size((int)length, is_live, is_packed ? MEMORY_VALUE_BYTES + MEMORY_KEY_BYTES : 2 * (KEY_VALUE_WIDTH + SEARCH_WIDTH)) + (has_rule ? sizeof rule_of_next_token : 0) != bytes)
         return explain_failure(message, message_room, "this conversation was saved by another engine");
@@ -9419,8 +9420,16 @@ static const char *open_user_directions(const ds4_engine_options *options)
     return NULL;
 }
 
+static int report_context_limit(void)
+{
+    fprintf(stderr, "ds4: requested context exceeds the capacity of %d tokens\n", CONTEXT_CAPACITY);
+    return 1;
+}
+
 int ds4_engine_open(ds4_engine **engine, const ds4_engine_options *options)
 {
+    if (options->context_size > CONTEXT_CAPACITY)
+        return report_context_limit();
     const int most_experts = options->ssd_streaming_cache_experts ? (int)options->ssd_streaming_cache_experts
         : options->ssd_streaming_cache_bytes ? (int)(options->ssd_streaming_cache_bytes / EXPERT_BYTES) : EXPERT_TOTAL;
     char kernels[2400];
@@ -9459,6 +9468,8 @@ void ds4_engine_close(ds4_engine *engine)
 /* ---- conversations */
 int ds4_session_create(ds4_session **session, ds4_engine *engine, int context)
 {
+    if (context > CONTEXT_CAPACITY)
+        return report_context_limit();
     int number = 0;
     while (number < CONVERSATION_LIMIT && conversations[number] && conversations[number]->is_open)
         number++;
@@ -9471,7 +9482,7 @@ int ds4_session_create(ds4_session **session, ds4_engine *engine, int context)
     if (!conversations[number] || (!conversations[number]->has_memory && !allocate_conversation(number)))
         return report_failure("no memory for one more conversation");
     OWN_GPU((ds4_session *)conversations[number]);
-    session_state = (ds4_session){.ctx = context < LONGEST_TEXT - 64 ? context : LONGEST_TEXT - 64};
+    session_state = (ds4_session){.ctx = context};
     ds4_session_invalidate(&session_state);
     open_conversation_count += !active_conversation->is_open;
     active_conversation->is_open = true;
