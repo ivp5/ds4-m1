@@ -134,6 +134,70 @@ class AttemptTests(unittest.TestCase):
         self.assertEqual(saved['startup_seconds'], 4)
         self.assertEqual(saved['actual_seconds'], 0)
         self.assertEqual(saved['charged_seconds'], 900)
+        self.assertTrue((self.state / 'blocked.json').exists())
+
+    def check_startup_pair(self, arms, status, failed_arm='A'):
+        manifest = self.root / 'manifest.json'
+        manifest.write_text('{}')
+        for phase in ('preflight', 'warmup'):
+            runner.atomic_json(self.state / (phase + '.json'),
+                               {'manifest_sha256': runner.integrity.digest(manifest)})
+        attempts = [dict(self.attempt, arm=arm) for arm in arms]
+        self.data.update(tasks=[self.task], attempts=attempts, python_environment={},
+                         pack_verification={'pack': 'model'})
+        calls = []
+
+        def agent(data, task, attempt, tree, scratch, prompt):
+            calls.append(attempt['arm'])
+            if attempt['arm'] == failed_arm:
+                return {'status': status, 'startup_seconds': 7.0}
+            (tree / 'code.py').write_text('fixed\n')
+            return {'status': 'exited', 'startup_seconds': 2.0, 'exit_code': 0,
+                    'submitted_monotonic': self.clock.now - 12, 'agent_seconds': 12}
+
+        with patch.object(runner.integrity, 'load_frozen', return_value=self.data), \
+             patch.object(runner.dependency_integrity, 'verify'), \
+             patch.object(runner.machine, 'require_benchmark_hardware'), \
+             patch.object(runner, 'initialise_git'), patch.object(runner, 'execute_agent', side_effect=agent), \
+             patch.object(runner, 'test_tree', return_value=['passed', 'passed']) as grade, \
+             patch.object(runner.time, 'monotonic', self.clock.monotonic):
+            if failed_arm == 'B':
+                with self.assertRaisesRegex(RuntimeError, status):
+                    runner.run_pairs(self.root, self.state)
+                with self.assertRaisesRegex(RuntimeError, 'blocks this comparison'):
+                    runner.run_pairs(self.root, self.state, recover='cannot clear a blocked freeze')
+                self.assertEqual(calls, ['B'])
+                self.assertFalse((self.state / 'attempts.jsonl').exists())
+                grade.assert_not_called()
+                return
+            runner.run_pairs(self.root, self.state)
+            runner.run_pairs(self.root, self.state)  # A normal resume cannot replay the failure.
+            self.assertEqual(calls, list(arms))
+            grade.assert_called_once()
+
+        rows = runner.read_rows(self.state / 'attempts.jsonl')
+        self.assertEqual([r['arm'] for r in rows], list(arms))
+        stock, edited = sorted(rows, key=lambda row: row['arm'])
+        self.assertEqual(stock, json.loads((self.state / 'attempts/01-case-A/result.json').read_text()))
+        self.assertFalse(stock['passed'])
+        self.assertEqual(stock['reason'], status)
+        self.assertEqual(stock['startup_seconds'], 7.0)
+        self.assertEqual(stock['charged_seconds'], 900)
+        for field in ('agent_seconds', 'verification_seconds', 'actual_seconds'):
+            self.assertEqual(stock[field], 0)
+        self.assertTrue(edited['passed'])
+        self.assertEqual(edited['charged_seconds'], 12)
+        for name in ('blocked.json', 'running.json', 'interruptions'):
+            self.assertFalse((self.state / name).exists())
+
+    def test_stock_startup_failure_first_counts_once(self):
+        self.check_startup_pair('AB', 'startup_failure')
+
+    def test_stock_startup_timeout_second_keeps_edited_result(self):
+        self.check_startup_pair('BA', 'startup_timeout')
+
+    def test_edited_startup_failure_blocks_recovery(self):
+        self.check_startup_pair('BA', 'startup_failure', failed_arm='B')
 
 
 class IdentityProtocolTests(unittest.TestCase):
@@ -200,8 +264,25 @@ class PairTests(unittest.TestCase):
             (self.state / (name + '.json')).write_text(json.dumps({'manifest_sha256': sha}))
         self.attempts = [{'task_id': 'case', 'arm': arm, 'order': 1, 'seed': 1214}
                          for arm in ('A', 'B')]
-        self.data = {'attempts': self.attempts, 'tasks': [{'id': 'case'}],
+        self.data = {'attempts': self.attempts, 'tasks': [{'id': 'case'}], 'pack_verification': {'pack': 'model'},
                      'python_environment': {}}
+
+    def test_hardware_failure_precedes_fixtures_warmup_and_scoring(self):
+        fresh = self.base / 'new-state'
+        with patch.object(runner.integrity, 'load_frozen', return_value=self.data), \
+             patch.object(runner.machine, 'require_benchmark_hardware',
+                          side_effect=RuntimeError('bad hardware')) as gate, \
+             patch.object(runner, 'execute_agent') as launch:
+            for phase, state, volume in ((runner.preflight, fresh, fresh.parent),
+                                         (runner.warmup, self.state, self.state),
+                                         (runner.run_pairs, self.state, self.state)):
+                with self.subTest(phase=phase.__name__), self.assertRaisesRegex(RuntimeError, 'bad hardware'):
+                    phase(self.root, state)
+                gate.assert_called_with('model', volume)
+            launch.assert_not_called()
+        self.assertFalse(fresh.exists())
+        self.assertFalse((self.state / 'warmup').exists())
+        self.assertFalse((self.state / 'running.json').exists())
 
     def test_interrupted_pair_is_preserved_and_repeated_together(self):
         calls = []
@@ -216,6 +297,7 @@ class PairTests(unittest.TestCase):
                     'actual_seconds': 10, 'charged_seconds': 10}
 
         with patch.object(runner.integrity, 'load_frozen', return_value=self.data), \
+             patch.object(runner.machine, 'require_benchmark_hardware'), \
              patch.object(runner.dependency_integrity, 'verify'), patch.object(runner, 'attempt_one', side_effect=attempt):
             with self.assertRaisesRegex(RuntimeError, 'external interruption'):
                 runner.run_pairs(self.root, self.state)

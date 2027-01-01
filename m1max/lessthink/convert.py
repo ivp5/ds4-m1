@@ -5,6 +5,7 @@
 """Convert the pinned LessThink direction to checked little-endian FP32."""
 import argparse
 import hashlib
+import io
 import json
 from pathlib import Path
 import urllib.request
@@ -17,8 +18,15 @@ SOURCE_SHA = '7c1eda9c3ec432778ca471be690b036a769a768778899c52da3fa46a75227473'
 
 
 def convert(source: Path, output: Path):
-    digest = hashlib.sha256(source.read_bytes()).hexdigest()
-    data = np.load(source, allow_pickle=False)
+    return _convert_bytes(source.read_bytes(), output, require_pinned=False)
+
+
+def _convert_bytes(payload: bytes, output: Path, *, require_pinned: bool):
+    # Hash and decode the same bytes, including for a local file.
+    digest = hashlib.sha256(payload).hexdigest()
+    if require_pinned and digest != SOURCE_SHA:
+        raise ValueError('pinned source checksum mismatch')
+    data = np.load(io.BytesIO(payload), allow_pickle=False)
     if not isinstance(data, np.ndarray) or data.dtype.kind != 'f':
         raise ValueError('direction must be a real floating array')
     if data.size != 5120 or data.squeeze().shape != (5120,):
@@ -33,7 +41,11 @@ def convert(source: Path, output: Path):
     if not np.isfinite(output_norm) or abs(output_norm - 1) >= 1e-4:
         raise ValueError('direction is not a unit vector after FP32 conversion')
     raw = vector.tobytes(order='C')
-    metadata = {'source_url': REPO, 'source_revision': REVISION,
+    if digest == SOURCE_SHA:
+        provenance = {'source_url': REPO, 'source_revision': REVISION}
+    else:
+        provenance = {'source_kind': 'local', 'source_url': None, 'source_revision': None}
+    metadata = {**provenance,
                 'source_sha256': digest, 'output_sha256': hashlib.sha256(raw).hexdigest(),
                 'shape': [5120], 'original_shape': list(data.shape),
                 'original_norm': original_norm, 'output_norm': output_norm,
@@ -52,14 +64,9 @@ def main():
     if a.input:
         metadata = convert(a.input, a.output)
     else:
-        import tempfile
-        with tempfile.TemporaryDirectory() as temp:
-            source = Path(temp) / 'direction_r.npy'
-            with urllib.request.urlopen(f'{REPO}/resolve/{REVISION}/direction_r.npy', timeout=60) as response:
-                source.write_bytes(response.read())
-            if hashlib.sha256(source.read_bytes()).hexdigest() != SOURCE_SHA:
-                raise ValueError('pinned source checksum mismatch')
-            metadata = convert(source, a.output)
+        with urllib.request.urlopen(f'{REPO}/resolve/{REVISION}/direction_r.npy', timeout=60) as response:
+            payload = response.read()
+        metadata = _convert_bytes(payload, a.output, require_pinned=True)
     print(json.dumps(metadata, indent=2, sort_keys=True))
 
 

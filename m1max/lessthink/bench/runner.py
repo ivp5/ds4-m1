@@ -139,6 +139,11 @@ def check_dependencies(data):
 
 def preflight(root, state):
     data = integrity.load_frozen(root)
+    if state.exists():
+        raise ValueError('preflight state already exists')
+    # Check the destination volume before creating any benchmark state.
+    state.parent.mkdir(parents=True, exist_ok=True)
+    machine.require_benchmark_hardware(data['pack_verification']['pack'], state.parent)
     dependency_integrity.verify(data['python_environment'])
     check_dependencies(data)
     # A scoring run cannot start unless process, reconstruction, reports,
@@ -146,9 +151,7 @@ def preflight(root, state):
     test_dir = Path(__file__).parent
     subprocess.run([data['python']['path'], '-B', '-m', 'unittest', 'discover',
                     '-s', str(test_dir), '-p', 'test_*.py'], check=True)
-    if state.exists():
-        raise ValueError('preflight state already exists')
-    state.mkdir(parents=True)
+    state.mkdir()
     for task in data['tasks']:
         for name in ('broken', 'reference'):
             temp = state / 'cases' / task['id'] / name
@@ -247,10 +250,7 @@ def warmup(root, state):
     data = integrity.load_frozen(root)
     if json.loads((state/'preflight.json').read_text())['manifest_sha256'] != integrity.digest(root/'manifest.json'):
         raise ValueError('preflight used a different manifest')
-    platform = machine.hardware(data['pack_verification']['pack'])
-    if platform['cpu'] != 'Apple M1 Max' or not platform['state']['ac'] or not all(
-            platform['storage'][k] for k in ('Internal', 'SolidState')):
-        raise RuntimeError('benchmark requires an M1 Max, AC and the internal SSD')
+    platform = machine.require_benchmark_hardware(data['pack_verification']['pack'], state)
     target = state/'warmup'
     target.mkdir(exist_ok=False)
     atomic_json(target/'hardware.json', platform)
@@ -326,8 +326,14 @@ def attempt_one(root, state, data, task, attempt):
                    'seed': attempt['seed'], 'status': 'fail', 'reason': result['status'],
                    'startup_seconds': startup, 'agent_seconds': 0.0, 'verification_seconds': 0.0,
                    'actual_seconds': 0.0, 'charged_seconds': 900.0, 'passed': False,
-                   'diagnostics': {'lessthink_identities': result.get('lessthink_identities', [])}}
+                   'changed_files': [],
+                   'diagnostics': {'exit_code': result.get('exit_code'), 'post_deadline_seconds': 0.0,
+                                   'lessthink_identities': result.get('lessthink_identities', [])}}
         atomic_json(run_dir/'result.json', failure)
+        # A stock startup failure is a scored outcome. Finish the pair so
+        # recovery cannot mistake the failure for an external interruption.
+        if attempt['arm'] == 'A' and result['status'] != 'identity_failure':
+            return failure
         if attempt['arm'] == 'B':
             atomic_json(state/'blocked.json', {'reason': 'B startup failure requires investigation and a new freeze',
                                                 'attempt': name})
@@ -456,6 +462,9 @@ def run_pairs(root, state, recover=None):
     if any((r['task_id'], r['arm'], r['order'], r['seed']) !=
            (a['task_id'], a['arm'], a['order'], a['seed']) for r,a in zip(rows, expected)):
         raise ValueError('records diverge from frozen order')
+    if len(rows) < len(expected):
+        # A resume can follow a move to a different volume or machine.
+        machine.require_benchmark_hardware(data['pack_verification']['pack'], state)
     marker = state/'running.json'
     if marker.exists():
         old = json.loads(marker.read_text())

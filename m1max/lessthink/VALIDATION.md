@@ -39,9 +39,10 @@ fixtures. This only checks path consistency. It says nothing about task quality.
   produced zero logit RMS difference. One of three speculative proposals
   was accepted. After rewind, RMS difference was 0.279849, within the
   fixture's numerical tolerance. A nonresident rewind replayed seven rows.
-- CLI and interactive agent recalled a word across changes. A generated blue
-  PNG passed through the native vision encoder and the CLI answered correctly.
-  No natural photograph or multimodal replay was tested.
+- CLI and interactive agent recalled a word across changes. The CLI encoded
+  a generated blue PNG and acknowledged it without naming its color. It
+  identified the color after enabling LessThink and again after disabling it.
+  No natural photograph was tested.
 - A repeat of the initial server smoke check hit the 12-token limit without
   the expected word. The final check waits for every expert, asks explicitly
   for one word and allows 32 tokens. Both loopback requests and cache
@@ -51,9 +52,12 @@ fixtures. This only checks path consistency. It says nothing about task quality.
 - Both native agents reached the ready marker, opened the expected pack,
   used the shell in disposable sandboxes and exited cleanly. The edited
   release reported the expected version 2 identity and direction at strength 1.
-  All 38 harness tests, two converter tests and four historical record checks
-  passed. Preflight reproduced each of the 20 bugs and confirmed the expected
-  behavior on its reference fix. The selected regressions passed in both states.
+- All 47 harness tests, four converter tests and four historical record checks
+  passed. Preflight verified the hardware and both storage locations,
+  reproduced each of the 20 bugs and confirmed the expected behavior on its
+  reference fix. The selected regressions passed in both states. In a separate
+  simulation, stock startup failures in both run orders retained the full
+  penalty through resume, blind review and report generation.
 
 ### Reproduce the stock check
 

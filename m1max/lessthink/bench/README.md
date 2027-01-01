@@ -24,8 +24,9 @@ absolute paths, installed dependency digests and both archives for each task.
 
 ## Provision once
 
-Use an M1 Max with 64 GB on AC power, the internal SSD and no other inference
-processes. Keep normal macOS file caching. Use the repository root as the
+Use an M1 Max with 64 GiB on AC power. Keep both the model pack and the
+benchmark workspace on internal SSD storage. Stop competing inference
+processes and keep normal macOS file caching. Use the repository root as the
 starting directory and a new empty scratch location. The example below targets the current
 engine and checks the version 2 identity. For the historical comparison use
 `f15e04dd6b9b0847fc329bbe9a204186867b2a3a` and
@@ -94,6 +95,11 @@ S="$W/results"
 /usr/bin/caffeinate -i "$PY" -B "$B/runner.py" run --frozen "$F" --state "$S"
 ```
 
+Preflight checks the CPU, memory, AC power and the volumes holding the pack
+and the results directory. Warm-up records both storage checks in
+`warmup/hardware.json`. The runner repeats the checks before starting or
+resuming scoring.
+
 Preflight runs the harness tests and checks both states using the original
 regressions and hidden checks. Only allowed production files are taken from the
 reference. Inspect the broken-state logs to confirm the intended defect caused
@@ -130,8 +136,10 @@ with their original seed using the following command.
 ```
 
 Model errors, bad fixes and timeouts are outcomes. Never use recovery to retry
-them. A B startup failure blocks that freeze. Investigate it before preparing
-a new full comparison.
+them. If stock (A) exits or times out before readiness, the runner records
+startup separately, charges 900 seconds with zero post-ready time and finishes
+the pair in its frozen order. A LessThink (B) startup failure or identity
+mismatch blocks that freeze. Investigate it before preparing a new comparison.
 
 ```sh
 "$PY" -B "$B/runner.py" review-export --state "$S" --review-file "$S/review.json" \
