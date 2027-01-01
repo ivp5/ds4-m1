@@ -239,6 +239,13 @@ class AttemptTests(unittest.TestCase):
 
 
 class IdentityProtocolTests(unittest.TestCase):
+    def test_known_stock_revisions_select_expected_projection_version(self):
+        self.assertEqual(runner.prepare.PROJECTION_VERSIONS, {
+            'f15e04dd6b9b0847fc329bbe9a204186867b2a3a': 1,
+            'd7242879a81f0947ab35b7275ddf2179dc1ddf7f': 2,
+            '385d65d8fb727555f5eed0dea88f6eca150f43e0': 3,
+        })
+
     def test_wrong_identity_fails_before_prompt_is_sent(self):
         expected = {'strength': '1', 'sha256': 'a' * 64, 'version': 1}
         code = ("import sys; "
@@ -267,8 +274,21 @@ class IdentityProtocolTests(unittest.TestCase):
             self.assertEqual(result['status'], 'identity_failure')
             self.assertNotIn('submitted_monotonic', result)
 
+    def test_v3_rejects_v2_before_submission(self):
+        expected = {'strength': '1', 'sha256': 'a' * 64, 'version': 3}
+        code = ("import sys; "
+                "print('ds4: lessthink strength=1 sha256='+'a'*64+' version=2', file=sys.stderr, flush=True); "
+                "print('+DWARFSTAR_WAITING', file=sys.stderr, flush=True); "
+                "sys.stdin.buffer.read()")
+        with tempfile.TemporaryDirectory() as td:
+            result = runner.process.run_agent([sys.executable, '-c', code], b'prompt', cwd=td,
+                                              env={}, startup_timeout=3, deadline=3,
+                                              expected_identity=expected)
+            self.assertEqual(result['status'], 'identity_failure')
+            self.assertNotIn('submitted_monotonic', result)
+
     def test_correct_identity_submits_prompt(self):
-        for version in (1, 2):
+        for version in (1, 2, 3):
             with self.subTest(version=version):
                 self.check_identity(version)
 

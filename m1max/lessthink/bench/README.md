@@ -1,7 +1,7 @@
 # Paired 1214 coding benchmark
 
 The recorded comparison used stock `f15e04d` and edited `54c1d79`.
-The later port based on `d724287` has not been scored in this benchmark.
+Neither the `d724287` nor the `385d65d` port has been scored in this benchmark.
 
 This is a new set of 20 historical fixes, four each from Dulwich, markdown-it-py,
 Peewee, pyparsing and SQLGlot. The upstream aggregate does not specify enough
@@ -28,7 +28,7 @@ Use an M1 Max with 64 GiB on AC power. Keep both the model pack and the
 benchmark workspace on internal SSD storage. Stop competing inference
 processes and keep normal macOS file caching. Use the repository root as the
 starting directory and a new empty scratch location. The example below targets the current
-engine and checks the version 2 identity. For the historical comparison use
+engine and checks the version 3 identity. For the historical comparison use
 `f15e04dd6b9b0847fc329bbe9a204186867b2a3a` and
 `54c1d796b741ad5add53a4113e8288f156058eaa` as STOCK and EDITED. The latter
 is on the preserved `feature/lessthink-1214` branch. The exact version 1
@@ -36,8 +36,8 @@ benchmark scripts are also in commit `c71afd8`. Use a separate freeze and
 state directory per comparison. Never resume a different release's run.
 
 ```sh
-STOCK=d7242879a81f0947ab35b7275ddf2179dc1ddf7f
-EDITED=31440d5c536a28f91530cca22514b753f6d6d6b2
+STOCK=385d65d8fb727555f5eed0dea88f6eca150f43e0
+EDITED=$(git rev-parse HEAD)
 B="$PWD/m1max/lessthink/bench"
 T="$PWD/m1max/lessthink"
 W="$PWD/misc/lessthink/paired-$STOCK"
@@ -49,7 +49,7 @@ git worktree add --detach "$W/edited" "$EDITED"
 make -C "$W/stock/m1max" -j4
 make -C "$W/edited/m1max" -j4
 uv run "$T/convert.py" --output "$D"
-python3 -B "$T/verify_pack.py" "$P" "$W/verified.json"
+python3 -B "$W/edited/m1max/lessthink/verify_pack.py" "$P" "$W/verified.json"
 python3 -B "$T/test_disabled.py" --stock "$W/stock" --edited "$W/edited" \
     --pack "$P" --vector "$D" --work "$W/disabled-01"
 ```

@@ -2,6 +2,21 @@
 
 To update: `git pull`, then `make deepseek-setup`. Only new or changed model files are downloaded.
 
+## 1 January 2027: reads files and command output 30% faster
+
+- **Files, test results and other command output:** about 330 instead of 255 tokens per second. The model only looks up most of this text later. For such text the engine now leaves out more of the parts that hardly matter. In three recorded bug fixes with 4,963 generated tokens, the model's choice of words did not change measurably.
+- **Reading needs less energy.** The GPU may only draw a limited number of watts, and that limits its speed. The engine now adds up in half precision while it reads, which takes 15% less energy per multiplication.
+- **Fixed:** when the model wrote a longer passage a second time, it could still look at the first copy. That made endless loops more likely.
+- **One new model file of 121 MB,** which `make deepseek-setup` downloads.
+
+## 1 January 2027: long conversations need less memory
+
+- **Long conversations take 72% less memory.** 200,000 tokens take 0.2 GB instead of 0.6 GB, 1,000,000 tokens 0.9 GB instead of 3.2 GB. The numbers in this memory never needed more than 4 bits each, but the engine stored them in 16 bits. Now the engine stores them in 4 bits. The answers do not change by a single word. The model uses the free space.
+- **Writing is about 5% faster.** The GPU now does several small steps of the model at once.
+- **Less text in long thoughts.** When the end of a thought is the most likely next word, the model now stops thinking. Before, a random choice could carry on. In four recorded bug fixes, 7% of the thinking came after such a point.
+- **Saved conversations need a third of the space on disk.** Conversations from earlier versions open as before.
+- **Closer to the full model.** Every conversation in `ds4-agent` starts with the same 1,964 tokens of instructions. The memory of these tokens now comes from the full model. The probabilities of the next word come about 5% closer to the full model's. This adds one file of 7 MB. The first start after the update takes 15 seconds longer, once.
+
 ## 1 January 2027: faster server
 
 - **`ds4-server` and `ds4` start with thinking level 25,** like the agent. Before this change, both started with level 75. The new level applies when a program does not send `reasoning_effort`. In our tests with the full-size model, level 25 fixed as many bugs as level 75 (20 of 21 instead of 19 of 21) in about 45% less time and solved 32 of 32 hard calculation problems.

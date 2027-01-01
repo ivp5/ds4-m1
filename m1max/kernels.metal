@@ -80,23 +80,52 @@ static float next_power_of_two(float x)
     return as_type<float>((bits & 0x7f800000u) + ((bits & 0x7fffffu) ? 0x800000u : 0u));
 }
 
-/* A whole block of numbers has one scale. 1: 32 numbers of eight bits; 2: 32 of four; 3: 16 of four, whose scale has eight. */
+/* A block of 32 numbers has one scale, a power of two. 1: numbers of eight bits; 2: of four. */
+static float scale_of_keys(float highest) { return next_power_of_two(max(highest, 7.052966104933725e-38f) * (1.0f / 6.0f)); }
+
 kernel void reduce_precision(constant packed_uint3 &shape [[buffer(0)]], device float *x [[buffer(1)]], THREAD)
 {
-    const uint width = shape.x, format = shape.z, block = format == 3u ? 16u : 32u, column = group.x * block + lane;
-    const bool is_inside = lane < block && column < width;
+    const uint width = shape.x, column = group.x * 32 + lane;
+    const bool has_eight_bits = shape.z == 1u, is_inside = column < width;
     const float value = is_inside ? in_16_bits(x[group.y * width + column]) : 0.0f, highest = simd_max(abs(value));
-    float scale, size;
-    if (format == 1u) {
-        scale = next_power_of_two(max(highest, 1.0e-4f) * (1.0f / 448.0f));
-        size = in_8_bits(abs(value) / scale);
-    } else {
-        scale = format == 3u ? in_8_bits(max(highest, 0.01171875f) / 6.0f)
-                             : next_power_of_two(max(highest, 7.052966104933725e-38f) * (1.0f / 6.0f));
-        size = in_4_bits(abs(value) / scale);
-    }
+    const float scale = has_eight_bits ? next_power_of_two(max(highest, 1.0e-4f) * (1.0f / 448.0f)) : scale_of_keys(highest);
+    const float size = has_eight_bits ? in_8_bits(abs(value) / scale) : in_4_bits(abs(value) / scale);
     if (is_inside)
         x[group.y * width + column] = in_16_bits(copysign(size, value) * scale);
+}
+
+/* ---- a row of the long memory: in front the scales, one byte for every block of numbers, then the numbers, four bits each: a sign and
+   0, .5, 1, 1.5, 2, 3, 4 or 6. Values have blocks of 16 and scales of eight bits, search keys blocks of 32 and powers of two. */
+enum { VALUE_SCALES = KEY_VALUE_WIDTH / 16, VALUE_BYTES = VALUE_SCALES + KEY_VALUE_WIDTH / 2, KEY_SCALES = SEARCH_WIDTH / 32,
+       KEY_BYTES = KEY_SCALES + SEARCH_WIDTH / 2 };
+template <bool is_key>
+kernel void store_in_4_bits(device const float *x [[buffer(0)]], device uchar *memory [[buffer(1)]], THREAD)
+{
+    const uint width = is_key ? SEARCH_WIDTH : KEY_VALUE_WIDTH, block = is_key ? 32 : 16, scales = width / block, column = group.x * block + lane;
+    device uchar *row = memory + group.y * (scales + width / 2);
+    const float value = lane < block ? in_16_bits(x[group.y * width + column]) : 0.0f, highest = simd_max(abs(value));
+    const float scale = is_key ? scale_of_keys(highest) : in_8_bits(max(highest, 0.01171875f) / 6.0f), size = in_4_bits(abs(value) / scale);
+    const uint number = (size <= 2.0f ? uint(size * 2.0f) : size < 6.0f ? uint(size) + 2u : 7u) | as_type<uint>(value) >> 31 << 3;
+    const uint next = simd_shuffle_xor(number, 1), bits = as_type<uint>(scale);
+    if (lane < block && lane % 2 == 0)
+        row[scales + column / 2] = uchar(number | next << 4);
+    if (lane == 0)
+        row[group.x] = uchar(is_key ? bits >> 23 : scale < 0.015625f ? uint(scale * 512.0f) : (bits >> 20) - 960u);
+}
+KERNEL(store_values, store_in_4_bits<false>)
+KERNEL(store_search_keys, store_in_4_bits<true>)
+
+static half4 four_numbers(ushort four)
+{
+    const ushort4 numbers = ushort4(four, four >> 4, four >> 8, four >> 12), sizes = numbers & 7;
+    return as_type<half4>(select(as_type<ushort4>(half4(sizes) * 0.5h), (sizes << 9) + 0x3800, sizes > 1) | (numbers & 8) << 12);
+}
+
+static half4 recall(device const uchar *memories, uint place, uint four)   /* of a value */
+{
+    device const uchar *row = memories + ulong(place) * VALUE_BYTES;
+    const ushort scale = row[four / 4];
+    return four_numbers(((device const ushort *)(row + VALUE_SCALES))[four]) * (scale < 8 ? half(scale) * (1.0h / 512.0h) : as_type<half>(ushort((scale << 7) + 0x2000)));
 }
 
 kernel void convert_to_halves(device const float4 *x [[buffer(0)]], device half4 *y [[buffer(1)]], uint i [[thread_position_in_grid]])
@@ -266,6 +295,55 @@ KERNEL(vocabulary_matrix_4, multiply_rows<4, 8, 2, false>)
 KERNEL(vocabulary_matrix_5, multiply_rows<5, 4, 2, false>)
 KERNEL(vocabulary_matrix_6, multiply_rows<6, 4, 2, false>)
 
+/* Five and six rows in tiles of eight by eight. A group computes 32 outputs; each of its four teams takes every fourth block of the inputs, then they add up what
+   they have found. A lane holds two numbers of a tile: in this line, in this column and the next. */
+template <short ROWS>
+kernel void multiply_rows_in_tiles(constant uint *shape [[buffer(0)]], device const uchar *matrix [[buffer(1)]], device const half *x [[buffer(2)]],
+    device float *y [[buffer(3)]], threadgroup float2 *found [[threadgroup(0)]], THREAD)
+{
+    const uint inputs = shape[0], outputs = shape[1], line = (lane & 16) >> 2 | (lane & 6) >> 1, column = (lane & 8) >> 1 | (lane & 1) << 1;
+    const uint at = (line >> 1) * 8 + (line & 1) * 4, last_row = ROWS - 1;
+    device const uchar *first_line = matrix + (group.x * 32 + line) * FOUR_BIT_ROW(inputs);
+    simdgroup_half8x8 sums[4];   /* fewer joules than in floats, see multiply_panel */
+    EACH(i, 4) sums[i] = simdgroup_half8x8(0.0h);
+    _Pragma("clang loop unroll(disable)")
+    for (uint block = team; block < inputs / 32; block += 4) {
+        const half4 a = *(device const half4 *)(x + min(column, last_row) * inputs + 32 * block + at);
+        const half4 b = *(device const half4 *)(x + min(column + 1, last_row) * inputs + 32 * block + at);
+        uint codes[4];
+        half scales[4];
+        EACH(i, 4) {
+            device const uchar *numbers = first_line + i * 8 * FOUR_BIT_ROW(inputs);
+            codes[i] = ((device const uint *)numbers)[block * 4 + column / 2];
+            scales[i] = decode_scale(numbers[inputs / 2 + block]);
+        }
+        EACH(k, 4) {
+            simdgroup_half8x8 rows;
+            rows.thread_elements()[0] = a[k];
+            rows.thread_elements()[1] = b[k];
+            EACH(i, 4) {   /* four bits behind the bits of 1,024 are 1,024 to 1,039: less 1,032 they are -8 to 7 */
+                const half2 two = (as_type<half2>((codes[i] >> (4 * k) & 0x000f000fu) | 0x64006400u) - half2(1032.0h)) * scales[i];
+                simdgroup_half8x8 tile;
+                tile.thread_elements()[0] = two.x;
+                tile.thread_elements()[1] = two.y;
+                simdgroup_multiply_accumulate(sums[i], tile, rows, sums[i]);
+            }
+        }
+    }
+    EACH(i, 4) found[i * 128 + team * 32 + lane] = float2(float(sums[i].thread_elements()[0]), float(sums[i].thread_elements()[1]));
+    WAIT_FOR_GROUP;
+    if (column > last_row)
+        return;
+    threadgroup const float2 *by_team = found + team * 128 + lane;
+    const float2 sum = (by_team[0] + by_team[32]) + (by_team[64] + by_team[96]);
+    const uint output = group.x * 32 + team * 8 + line;
+    y[column * outputs + output] = shape[2] ? in_16_bits(sum.x) : sum.x;
+    if (column < last_row)
+        y[(column + 1) * outputs + output] = shape[2] ? in_16_bits(sum.y) : sum.y;
+}
+KERNEL(tiled_matrix_5, multiply_rows_in_tiles<5>)
+KERNEL(tiled_matrix_6, multiply_rows_in_tiles<6>)
+
 /* Eight matrices beside each other: each takes eight of the 64 heads, and what comes out has half precision. */
 template <short ROWS, short OUTPUTS>
 kernel void multiply_head_groups(device const uchar *matrices [[buffer(1)]], device const half *heads [[buffer(2)]], device half *y [[buffer(3)]],
@@ -302,10 +380,13 @@ struct SixteenBits {
     SixteenBits(device const uchar *matrix, uint inputs, uint row) : numbers((device const half4 *)(matrix + row * inputs * 2)) {}
     float4 four(uint block, uint i) const { return float4(numbers[block * 8 + i]); }
 };
+/* Further matrices of this shape may stand behind the first one and be asked with the same rows (group.y): every shape.z-th of them, and their results begin in
+   row shape.w, six rows for each. */
 template <typename Format, short ROWS, short OUTPUTS>
-kernel void multiply_plain_rows(constant uint2 &shape [[buffer(0)]], device const uchar *matrix [[buffer(1)]], device const float *x [[buffer(2)]],
+kernel void multiply_plain_rows(constant uint4 &shape [[buffer(0)]], device const uchar *matrix [[buffer(1)]], device const float *x [[buffer(2)]],
     device float *y [[buffer(3)]], threadgroup float *found [[threadgroup(0)]], THREAD)
 {
+    const uint which = group.y * shape.z, first_row = which ? shape.w + (which - 1) * 6 : 0;
     float sums[ROWS][OUTPUTS];
     EACH(row, ROWS) EACH(output, OUTPUTS) sums[row][output] = 0;
     for (uint block = team * 8 + lane / 4; block < shape.x / 32; block += teams * 8) {
@@ -316,7 +397,7 @@ kernel void multiply_plain_rows(constant uint2 &shape [[buffer(0)]], device cons
             right[row] = *(device const float4 *)(x + row * shape.x + at + 4);
         }
         EACH(output, OUTPUTS) {
-            const Format line(matrix, shape.x, group.x * OUTPUTS + output);
+            const Format line(matrix, shape.x, which * shape.y + group.x * OUTPUTS + output);
             const float4 a = line.four(block, lane % 4 * 2), b = line.four(block, lane % 4 * 2 + 1);
             EACH(row, ROWS) sums[row][output] += dot(a, left[row]) + dot(b, right[row]);
         }
@@ -332,7 +413,7 @@ kernel void multiply_plain_rows(constant uint2 &shape [[buffer(0)]], device cons
     EACH(row, ROWS) EACH(output, OUTPUTS) {
         const float sum = simd_sum(lane < teams ? found[(row * OUTPUTS + output) * teams + lane] : 0.0f);
         if (lane == 0)
-            y[row * shape.y + group.x * OUTPUTS + output] = sum;
+            y[(first_row + row) * shape.y + group.x * OUTPUTS + output] = sum;
     }
 }
 KERNEL(router_matrix_2, multiply_plain_rows<EightBits, 2, 4>)
@@ -363,9 +444,11 @@ kernel void pack_columns(constant uint2 &shape [[buffer(0)]], device const float
     to[1] = square[member / 8][member % 8 * 2 + 1];
 }
 
-/* 64 outputs for a panel of COLUMNS rows. The product is a part of the sum when the matrix is cut into slices; or the rounded result; or the
-   middle of the two output matrices, for one of eight groups of heads, as columns in half precision. group: the outputs, the slice and the
-   panel; for heads the outputs, the panel and the group of heads. */
+/* 128 outputs for a panel of COLUMNS rows: every thread unpacks one row of the matrix, every team adds up 32 of them for all rows. The product is a
+   part of the sum when the matrix is cut into slices; or the rounded result; or the middle of the two output matrices, for one of eight groups of
+   heads, as columns in half precision. group: the outputs, the slice and the panel; for heads the outputs, the panel and the group of heads.
+   THE SUMS STAND IN HALF PRECISION: .85 of the joules of sums in floats, and the GPU has so many watts and no more. They lose 1e-4 of the squares,
+   the four bits of the matrix a hundred times that. */
 struct PanelShape {
     int inputs, outputs, rows, is_rounded, slices;
 };
@@ -374,30 +457,28 @@ template <int COLUMNS, PanelResult RESULT>
 kernel void multiply_panel(constant PanelShape &shape [[buffer(0)]], device const uchar *matrix [[buffer(1)]], device const half *x [[buffer(2)]],
     device float *y [[buffer(3)]], threadgroup half *room [[threadgroup(0)]], THREAD)
 {
-    constexpr int SQUARES = COLUMNS / 16, WEIGHTS_ROW = 40;
+    constexpr int OUTPUTS = 128, SQUARES = COLUMNS / 8, WEIGHTS_ROW = 40;
     const int inputs = shape.inputs, outputs = shape.outputs, blocks = inputs / 32, slices = RESULT == PART ? shape.slices : 1;
     const int slice = RESULT == PART ? group.y : 0, panel = RESULT == HEAD_GROUP ? group.y : group.z;
-    const int first_block = blocks * slice / slices, end = blocks * (slice + 1) / slices;
-    const int first_output = group.x * 64, output = member / 2, word = member % 2 * 2, lower = team / 2, right = team % 2;
+    const int first_block = blocks * slice / slices, end = blocks * (slice + 1) / slices, first_output = group.x * OUTPUTS;
     const int number = member / 4, column = member % 4 * (COLUMNS / 4);
-    threadgroup half *weights = room, *columns = room + 64 * WEIGHTS_ROW;
+    threadgroup half *weights = room, *columns = room + OUTPUTS * WEIGHTS_ROW;
     if (RESULT == HEAD_GROUP) {
         matrix += group.z * 1024 * FOUR_BIT_ROW(4096);
         x += (panel * HEADS * HEAD_WIDTH + group.z * 4096) * 64;
     } else {
         x += panel * inputs * 64;
     }
-    device const uchar *line = matrix + (first_output + output) * FOUR_BIT_ROW(inputs);
-    simdgroup_float8x8 sums[4][SQUARES];
-    EACH(i, 4) EACH(j, SQUARES) sums[i][j] = simdgroup_float8x8(0.0f);
-    uint codes[2];
+    device const uchar *line = matrix + (first_output + member) * FOUR_BIT_ROW(inputs);
+    simdgroup_half8x8 sums[4][SQUARES];
+    EACH(i, 4) EACH(j, SQUARES) sums[i][j] = simdgroup_half8x8(0.0h);
+    uint4 codes = uint4(((device const packed_uint4 *)line)[first_block]);
     half scale = decode_scale(line[inputs / 2 + first_block]);
-    EACH(i, 2) codes[i] = ((device const uint *)line)[4 * first_block + word + i];
     for (int block = first_block; block < end; block++) {
-        EACH(i, 2) {
+        EACH(i, 4) {
             half2 pairs[4];
             EACH(k, 4) pairs[k] = (as_type<half2>((codes[i] >> (4 * k) & 0x000f000fu) | 0x64006400u) - half2(1032.h)) * scale;
-            threadgroup half4 *eight = (threadgroup half4 *)(weights + output * WEIGHTS_ROW + (word + i) * 8);
+            threadgroup half4 *eight = (threadgroup half4 *)(weights + member * WEIGHTS_ROW + i * 8);
             eight[0] = half4(pairs[0].x, pairs[1].x, pairs[2].x, pairs[3].x);
             eight[1] = half4(pairs[0].y, pairs[1].y, pairs[2].y, pairs[3].y);
         }
@@ -406,24 +487,27 @@ kernel void multiply_panel(constant PanelShape &shape [[buffer(0)]], device cons
                 *(device const half4 *)(x + (32 * block + number) * 64 + column + 4 * i);
         WAIT_FOR_GROUP;
         if (block + 1 < end) {   /* the next block is on its way while this one is multiplied */
-            EACH(i, 2) codes[i] = ((device const uint *)line)[4 * (block + 1) + word + i];
+            codes = uint4(((device const packed_uint4 *)line)[block + 1]);
             scale = decode_scale(line[inputs / 2 + block + 1]);
         }
         for (int k = 0; k < 32; k += 8) {
             simdgroup_half8x8 a[4], b[SQUARES];
-            EACH(i, 4) simdgroup_load(a[i], weights + (32 * lower + 8 * i) * WEIGHTS_ROW + k, WEIGHTS_ROW);
-            EACH(j, SQUARES) simdgroup_load(b[j], columns + k * COLUMNS + 8 * (right * SQUARES + j), COLUMNS);
+            EACH(i, 4) simdgroup_load(a[i], weights + (32 * team + 8 * i) * WEIGHTS_ROW + k, WEIGHTS_ROW);
+            EACH(j, SQUARES) simdgroup_load(b[j], columns + k * COLUMNS + 8 * j, COLUMNS);
             EACH(i, 4) EACH(j, SQUARES) simdgroup_multiply_accumulate(sums[i][j], a[i], b[j], sums[i][j]);
         }
         WAIT_FOR_GROUP;
     }
     EACH(i, 4) EACH(j, SQUARES) {
-        const int row = first_output + 32 * lower + 8 * i, to_column = 8 * (right * SQUARES + j);
-        const simdgroup_float8x8 square = RESULT == PART ? sums[i][j] : in_16_bits(sums[i][j]);
+        const int row = first_output + 32 * team + 8 * i;
+        simdgroup_float8x8 square;
+        EACH(k, 2) square.thread_elements()[k] = float(sums[i][j].thread_elements()[k]);
+        if (RESULT != PART)
+            square = in_16_bits(square);
         if (RESULT == HEAD_GROUP)
-            simdgroup_store(in_halves(square), (device half *)y + (panel * 8192 + group.z * 1024 + row) * 64 + to_column, 64);
+            simdgroup_store(in_halves(square), (device half *)y + (panel * 8192 + group.z * 1024 + row) * 64 + 8 * j, 64);
         else
-            simdgroup_store(square, y + ((panel * slices + slice) * 64 + to_column) * outputs + row, outputs, ulong2(0, 0), true);
+            simdgroup_store(square, y + ((panel * slices + slice) * 64 + 8 * j) * outputs + row, outputs, ulong2(0, 0), true);
     }
 }
 KERNEL(whole_matrix_16, multiply_panel<16, WHOLE>)
@@ -806,7 +890,7 @@ struct Sight {
 };
 enum { MOST_SLICES = 40 };
 kernel void attend(constant Sight *sights [[buffer(0)]], device const half *queries [[buffer(1)]], device const float4 *ring [[buffer(2)]],
-    device const half4 *memories [[buffer(3)]], device const int *selected [[buffer(4)]], device float *partial_heads [[buffer(5)]],
+    device const uchar *memories [[buffer(3)]], device const int *selected [[buffer(4)]], device float *partial_heads [[buffer(5)]],
     threadgroup half4 *room [[threadgroup(0)]], THREAD)
 {
     const uint slice = group.x, begin = 16 * slice, row = group.y / 2, half_of_group = member / 256, head = group.y % 2 * 32 + half_of_group * 16;
@@ -817,7 +901,7 @@ kernel void attend(constant Sight *sights [[buffer(0)]], device const half *quer
     for (uint i = member; i < 16 * 128; i += 512) {
         const uint place = begin + min(i / 128, count - 1), four = i % 128;
         room[i] = place < sight.recent ? half4(ring[(sight.first_recent + place) % RING_ROWS * 128 + four])
-                                       : memories[uint(selected[row * SELECTED_MEMORIES + place - sight.recent]) * 128 + four];
+                                       : recall(memories, uint(selected[row * SELECTED_MEMORIES + place - sight.recent]), four);
     }
     WAIT_FOR_GROUP;
     threadgroup half *values = (threadgroup half *)room;
@@ -898,7 +982,7 @@ struct PageSight {
     uint selected, rows_per_memory, has_list;
 };
 kernel void page_attend(constant PageSight &sight [[buffer(0)]], device const float4 *queries [[buffer(1)]], device const float4 *ring [[buffer(2)]],
-    device const half4 *memories [[buffer(3)]], device const int *lists [[buffer(4)]], device float4 *heads [[buffer(5)]],
+    device const uchar *memories [[buffer(3)]], device const int *lists [[buffer(4)]], device float4 *heads [[buffer(5)]],
     device const float *sinks [[buffer(6)]], threadgroup half4 *room [[threadgroup(0)]], THREAD)
 {
     constexpr uint WIDE = HEAD_WIDTH + 8;   /* a little wider than a head, or the threads meet at the same places */
@@ -936,7 +1020,7 @@ kernel void page_attend(constant PageSight &sight [[buffer(0)]], device const fl
         for (uint i = member; i < 16 * 128; i += 512) {
             const uint four = i % 128;
             const int place = sixteen + i / 128 < count ? places[sixteen + i / 128] : -1;
-            room[i / 128 * (WIDE / 4) + four] = place >= 0 ? memories[uint(place) * 128 + four]
+            room[i / 128 * (WIDE / 4) + four] = place >= 0 ? recall(memories, uint(place), four)
                                               : place < -1 ? half4(ring[uint(-2 - place) * 128 + four]) : half4(0.0h);
         }
         WAIT_FOR_GROUP;
@@ -1023,9 +1107,14 @@ static float add_heads(threadgroup const float *products, device const float *ra
     return score;
 }
 
-/* The products of 32 places, eight and eight of them behind each other, with all heads. */
-static void compare_places(device const half *queries, device const half *keys, const thread uint (&eights)[4], threadgroup float *products)
+/* The products of 32 places, eight and eight of them behind each other, with all heads. Every lane unpacks the two numbers of a key that it holds of an
+   8 x 8 matrix: this line of it, and this pair of columns. */
+static void compare_places(device const half *queries, device const uchar *keys, const thread uint (&eights)[4], threadgroup float *products, uint lane)
 {
+    const uint line = ((lane & 16) >> 2) | ((lane & 6) >> 1);
+    const uint pair = ((lane & 8) >> 1) | ((lane & 1) << 1);
+    device const uchar *keys_here[4];
+    EACH(i, 4) keys_here[i] = keys + ulong(eights[i]+line)*KEY_BYTES;
     simdgroup_float8x8 squares[4][4];
     EACH(i, 4) EACH(j, 4) squares[i][j] = make_filled_simdgroup_matrix<float, 8>(0.0f);
     for (short k = 0; k < SEARCH_WIDTH; k += 8) {
@@ -1033,7 +1122,11 @@ static void compare_places(device const half *queries, device const half *keys, 
         EACH(j, 4) simdgroup_load(b[j], queries + j * 8 * SEARCH_WIDTH + k, SEARCH_WIDTH, ulong2(0, 0), true);
         EACH(i, 4) {
             simdgroup_half8x8 a;
-            simdgroup_load(a, keys + ulong(eights[i]) * SEARCH_WIDTH + k, SEARCH_WIDTH);
+            const uint byte = keys_here[i][KEY_SCALES + (uint(k) + pair) / 2];
+            const float scale = as_type<float>(uint(keys_here[i][uint(k) / 32]) << 23);
+            const half4 codes = four_numbers(ushort(byte));
+            a.thread_elements()[0] = in_halves(float(codes.x) * scale);
+            a.thread_elements()[1] = in_halves(float(codes.y) * scale);
             EACH(j, 4) simdgroup_multiply_accumulate(squares[i][j], a, b[j], squares[i][j]);
         }
     }
@@ -1043,14 +1136,14 @@ static void compare_places(device const half *queries, device const half *keys, 
 
 /* All places. The last group begins 32 places before the end, and writes only what the others have not. */
 kernel void score_memories(constant Search *searches [[buffer(0)]], device const half *queries [[buffer(1)]], device const float *radii [[buffer(2)]],
-    device const half *keys [[buffer(3)]], device float *scores [[buffer(4)]], constant uint &score_stride [[buffer(5)]],
+    device const uchar *keys [[buffer(3)]], device float *scores [[buffer(4)]], constant uint &score_stride [[buffer(5)]],
     threadgroup float *products [[threadgroup(0)]], THREAD)
 {
     const uint row = group.y, places = searches[row].places, first = group.x * 32, begin = places < 32 ? 0 : min(first, places - 32);
     const uint eights[4] = {begin, begin + 8, begin + 16, begin + 24};
     if (first >= places)
         return;
-    compare_places(queries + row * SEARCH_HEADS * SEARCH_WIDTH, keys, eights, products);
+    compare_places(queries + row * SEARCH_HEADS * SEARCH_WIDTH, keys, eights, products, lane);
     if (begin + lane >= first && begin + lane < places)
         scores[row * score_stride + begin + lane] = add_heads(products + lane * 32, radii + row * SEARCH_HEADS);
 }
@@ -1065,10 +1158,10 @@ kernel void hide_later_places(constant uint2 &from [[buffer(0)]], device float *
 }
 
 kernel void hide_memories(constant uint &places [[buffer(0)]], device float *scores [[buffer(1)]], device const uint *hidden [[buffer(2)]],
-    uint i [[thread_position_in_grid]])
+    uint2 at [[thread_position_in_grid]])   /* for one row, or for the rows of a long quotation */
 {
-    if (hidden[i] < places)
-        scores[hidden[i]] = -INFINITY;
+    if (hidden[at.x] < places)
+        scores[at.y * places + hidden[at.x]] = -INFINITY;
 }
 
 /* ---- in a long conversation layer 20 keeps its 2,048 best blocks of eight places, and the layers above it search only in these. The
@@ -1104,14 +1197,14 @@ kernel void gather_block_scores(constant uint &stride [[buffer(0)]], device cons
 }
 
 kernel void score_inside_blocks(constant Search *searches [[buffer(0)]], device const half *queries [[buffer(1)]], device const float *radii [[buffer(2)]],
-    device const half *keys [[buffer(3)]], device uint *scores [[buffer(4)]], device const uint *blocks [[buffer(5)]],
+    device const uchar *keys [[buffer(3)]], device uint *scores [[buffer(4)]], device const uint *blocks [[buffer(5)]],
     threadgroup float *products [[threadgroup(0)]], THREAD)
 {
     const uint row = group.y;
     device const uint *four = blocks + row * BEST_BLOCKS + group.x * 4;
     device uint *to = scores + row * BLOCK_SCORES;
     const uint eights[4] = {four[0] * 8, four[1] * 8, four[2] * 8, four[3] * 8};
-    compare_places(queries + row * SEARCH_HEADS * SEARCH_WIDTH, keys, eights, products);
+    compare_places(queries + row * SEARCH_HEADS * SEARCH_WIDTH, keys, eights, products, lane);
     if (lane < 4)
         to[PLACES_IN_BLOCKS + group.x * 4 + lane] = four[lane];
     const float score = add_heads(products + lane * 32, radii + row * SEARCH_HEADS);
@@ -1119,9 +1212,11 @@ kernel void score_inside_blocks(constant Search *searches [[buffer(0)]], device 
 }
 
 kernel void hide_inside_blocks(device uint *scores [[buffer(0)]], device const uint *blocks [[buffer(1)]], device const uint *hidden [[buffer(2)]],
-    uint i [[thread_position_in_grid]])
+    uint2 at [[thread_position_in_grid]])
 {
-    const uint block = hidden[i] / 8;
+    const uint i = at.x, block = hidden[i] / 8;
+    blocks += at.y * BEST_BLOCKS;
+    scores += at.y * BLOCK_SCORES;
     uint low = 0, high = BEST_BLOCKS;
     while (low < high) {
         const uint middle = (low + high) / 2;
@@ -2167,21 +2262,25 @@ kernel void add_phrases(device float *streams [[buffer(0)]], device const float 
 /* ======== DIRECTIONS ======== An output is moved along one direction by as much as its input lies along another: this is how tuning has
    corrected the matrices, and how /defused, /blackfrost and --dir-steering-file work. */
 
-/* How far the rows lie along the directions of a matrix: there is one, or there are two for each of eight groups of heads. */
+/* How far the rows lie along the directions of a matrix: there is one, or there are two for each of eight groups of heads. Two matrices that look at the same
+   rows are asked at once: then the strides lead from one to the other. */
 struct Directions {
     uint inputs, outputs, count;
 };
-kernel void measure_directions(constant Directions &shape [[buffer(0)]], device const float *x [[buffer(1)]], device const float *directions [[buffer(2)]],
+struct Measurement {
+    uint inputs, count, direction_stride, amount_stride;
+};
+kernel void measure_directions(constant Measurement &shape [[buffer(0)]], device const float *x [[buffer(1)]], device const float *directions [[buffer(2)]],
     device float *amounts [[buffer(3)]], threadgroup float *found [[threadgroup(0)]], THREAD)
 {
     const uint which = group.x, row = group.y;
-    device const float *from = x + (row * max(shape.count / 2, 1u) + which / 2) * shape.inputs, *direction = directions + which * shape.inputs;
+    device const float *from = x + (row * max(shape.count / 2, 1u) + which / 2) * shape.inputs, *direction = directions + which * shape.direction_stride;
     float sum = 0;
     for (uint i = member; i < shape.inputs; i += teams * 32)
         sum += from[i] * direction[i];
     sum = add_up_teams(sum, found, team, teams);
     if (member == 0)
-        amounts[row * CORRECTIONS_PER_ROW + which] = sum;
+        amounts[row * CORRECTIONS_PER_ROW + which * shape.amount_stride] = sum;
 }
 
 kernel void add_corrections(constant Directions &shape [[buffer(0)]], device const float *amounts [[buffer(1)]], device const float *directions [[buffer(2)]],

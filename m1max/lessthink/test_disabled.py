@@ -164,9 +164,10 @@ def main() -> int:
     builds = {"stock": build(stock, work / "stock", False, args.stock_archive_revision),
               "edited": build(edited, work / "edited", True)}
     supported = {'f15e04dd6b9b0847fc329bbe9a204186867b2a3a',
-                 'd7242879a81f0947ab35b7275ddf2179dc1ddf7f'}
+                 'd7242879a81f0947ab35b7275ddf2179dc1ddf7f',
+                 '385d65d8fb727555f5eed0dea88f6eca150f43e0'}
     if builds["stock"]["dirty"] or builds["stock"]["commit"] not in supported:
-        raise ValueError("stock must be clean and pinned to f15e04d or d724287")
+        raise ValueError("stock must be clean and pinned to f15e04d, d724287 or 385d65d")
     fixture_source_sha256 = digest(HERE / "test_disabled.c")
     outputs = {}
     for mode, tree, selection in (("stock", stock, "-"), ("disabled", edited, "-"),

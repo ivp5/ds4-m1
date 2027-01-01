@@ -8,7 +8,7 @@ First visit? Start with the [front page](../README.md). All changes by date: [CH
 
 ## Speed
 
-Measured in whole coding sessions on an M1 Max with 64 GB, December 2026:
+Measured in whole coding sessions on an M1 Max with 64 GB, December 2026 and January 2027:
 
 | What the model does | Tokens per second |
 | --- | --- |
@@ -16,26 +16,26 @@ Measured in whole coding sessions on an M1 Max with 64 GB, December 2026:
 | writes its thoughts | 34–38 |
 | writes commands and code changes | 40–50 |
 | writes answers to you | 41–46 |
-| reads 1,000 tokens | 253–257 |
-| reads 12,500 tokens | 276 |
+| reads files and command output | about 330 |
+| reads other text, 12,500 tokens | about 285 |
 
 - **Long conversations:** after 90,000 tokens the model writes almost as fast as at the start of a conversation. 90,000 tokens is the longest conversation in which we measured the speed.
 - **One million tokens:** we filled the memory of a conversation with 980,000 tokens (one source file, repeated). The model still found six code words and named them in the right order, three of them from the first 2,000 tokens. The model wrote about 30% slower than with 20,000 tokens and needed 1.8 times as long to read.
-- **What is left out:** the model consists of 15,360 parts, called experts. The engine leaves out experts that hardly matter for the next word. The option `--skip-negligible off` uses every expert and halves the writing speed.
+- **What is left out:** the model consists of 15,360 parts, called experts. The engine leaves out experts that hardly matter for the next word. For files and command output the engine leaves out more, because most of that text is only looked up later. The option `--skip-negligible off` uses every expert and halves the writing speed.
 
 ## Quality
 
 ### Bug fixing
 
-Two models got 15 reports about real bugs in open-source projects. The authors fixed the bugs after the release of the model, so neither model could know the answers. Every report described the problem in a few sentences, for example: *"When a Markdown file was saved as UTF-8 with a byte order mark, the command line tool shows its first heading as a paragraph with an invisible character in front. […] The tool should drop one such mark at the very beginning."* Both models worked in the ds4 coding agent, each with its default settings, and had one attempt per report. A bug counts as fixed when the tests written by the project's authors pass. Neither model saw those tests.
+Two models got 32 reports about real bugs in open-source projects. The authors fixed the bugs after the release of the model, so neither model could know the answers. Every report described the problem in a few sentences, for example: *"When a Markdown file was saved as UTF-8 with a byte order mark, the command line tool shows its first heading as a paragraph with an invisible character in front. […] The tool should drop one such mark at the very beginning."* Both models worked in the ds4 coding agent, each with its default settings, and had one attempt per report. A bug counts as fixed when the tests written by the project's authors pass. Neither model saw those tests.
 
 | | This version on a 64 GB Mac | Full model through OpenCode Go |
 | --- | --- | --- |
-| Bugs fixed | **14 of 15** | **14 of 15** |
+| Bugs fixed | **27 of 32** | **29 of 32** |
 
-- **Time per report, on average:** this version on a Mac 2.7 minutes, the full model in the cloud 2.6 minutes. The limit was 10 minutes.
-- **Amount of text:** the full model wrote about 3 times as much as this version per report.
-- **How sure is the result?** 15 reports show large differences only. A repeated test could easily end with one or two bugs more or fewer for either model. We also used these reports to choose the starting level of thinking for this version (level 25), so new reports may give a slightly lower number.
+- **Time per report, on average:** this version on a Mac 3.4 minutes, the full model in the cloud 3.7 minutes. The limit was 10 minutes. This version ran out of time on three reports, the full model on one.
+- **Amount of text:** the full model wrote about 2.6 times as much as this version per report.
+- **How sure is the result?** 32 reports show large differences only. A repeated test could easily end with two bugs more or fewer for either model. We had used 15 of the 32 reports to choose the starting level of thinking for this version (level 25): 14 of these 15 were fixed, and 13 of the 17 reports that came later.
 
 ### Rules in a long conversation
 

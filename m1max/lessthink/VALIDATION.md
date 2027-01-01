@@ -1,6 +1,58 @@
 # LessThink validation on 1 January 2027
 
-## Current port on upstream `d724287`
+## Current port on upstream `385d65d`
+
+All 66 files in the updated 1214 pack passed length and SHA-256 verification.
+Cache identity version 3 separates LessThink sessions from the earlier
+ports. The [20-task benchmark](results/README.md) still applies only to the
+original engine.
+
+The two stock and two disabled runs produced byte-identical results at all
+three logit checkpoints and for the eight greedy tokens. All runs waited
+for every routed expert.
+
+| RMS difference between evaluation paths | Stock or disabled | Strength 1 |
+| --- | ---: | ---: |
+| 40 tokens, prefill versus incremental | 0.356318 | 0.320179 |
+| 288 tokens and a four-token suffix, full versus incremental | 0.306320 | 0.513755 |
+
+On the longer input the two evaluation paths differed more with LessThink
+enabled. Both paths chose the same next token in each mode. These figures
+measure numerical differences within a mode and cannot predict task quality.
+
+- Metal API and shader validation passed. The real engine restored packed
+  sessions with and without a saved next-token rule. Matching restore and
+  switching off, on and off again both gave zero logit RMS difference.
+- The 1,964-token agent prefix used upstream's precomputed memory only when
+  LessThink was off. With LessThink enabled, a tool result exercised 64
+  upper-layer rows and 66 rows that stopped after the key and value writes.
+- The engine rejected mixing LessThink with Blackfrost or DEFUSED in both
+  activation orders. It accepted Blackfrost and DEFUSED together when
+  LessThink was off.
+- CLI replay, interactive agent recall across both changes, two loopback
+  server requests, cache isolation and the generated image test passed.
+- All 52 harness tests, four converter tests and four historical record
+  checks passed. Preflight reproduced all 20 frozen bugs and verified their
+  reference fixes.
+
+### Reproduce the stock check
+
+Start from the repository root after [building and installing the direction](README.md).
+Use a fresh directory. The script verifies the archived build inputs against
+Git and links the fixture separately against each set of release objects.
+
+```sh
+T=m1max/lessthink
+mkdir -p misc
+W=$(mktemp -d "$PWD/misc/lessthink-compare.XXXXXX")
+mkdir "$W/stock"
+git archive 385d65d m1max | tar -xf - -C "$W/stock"
+make -C "$W/stock/m1max" -j4
+python3 -B "$T/test_disabled.py" --stock "$W/stock" --stock-archive-revision 385d65d \
+    --edited . --pack models/deepseek_1214 --vector "$T/direction.f32" --work "$W/parity"
+```
+
+## Previous port on upstream `d724287`
 
 The release under test was `31440d5`. The machine was an M1 Max with
 64 GiB of memory on macOS 27.3. Both builds used the same 1214 pack and
@@ -64,27 +116,9 @@ fixtures. This only checks path consistency. It says nothing about task quality.
   the failure record and earlier scores. Separate tests confirmed that
   genuine external interruptions still allow both arms to run again.
 
-### Reproduce the stock check
-
-Start from the repository root after [building and installing the direction](README.md).
-Use a fresh directory. The script verifies the archived build inputs against
-Git and links the fixture separately against each set of release objects.
-
-```sh
-T=m1max/lessthink
-mkdir -p misc
-W=$(mktemp -d "$PWD/misc/lessthink-compare.XXXXXX")
-mkdir "$W/stock"
-git archive d724287 m1max | tar -xf - -C "$W/stock"
-make -C "$W/stock/m1max" -j4
-python3 -B "$T/test_disabled.py" --stock "$W/stock" --stock-archive-revision d724287 \
-    --edited . --pack models/deepseek_1214 --vector "$T/direction.f32" --work "$W/parity"
-```
-
 ## Historical port validation
 
-These results apply to the original edited release `54c1d79`. They do not
-validate the later port based on upstream `d724287`.
+These results apply only to the original edited release `54c1d79`.
 
 Hardware was an Apple M1 Max with 64 GiB of unified memory and an internal
 SSD on AC power. The host ran macOS 27.3 (26C62) with Apple clang 21.0.0.

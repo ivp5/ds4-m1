@@ -1,6 +1,6 @@
 // This file is part of engine.m. All checks must work with -ffast-math.
 static NSString *lt_path;
-enum { LT_VERSION = 2 };
+enum { LT_VERSION = 3 };
 
 static bool lt_valid(float x) {
     return (float_as_bits(x) & 0x7f800000u) != 0x7f800000u && x >= 0 && x <= 1;

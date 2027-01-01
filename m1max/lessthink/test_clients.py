@@ -88,9 +88,9 @@ def http_smoke(binaries, options, env, tmp, vector):
                     p.wait()
                     raise
     check(p.returncode == 0, 'unclean server termination')
-    line = 'lessthink strength=1 sha256=' + hashlib.sha256(vector.read_bytes()).hexdigest()
-    check(log.read_bytes().count(line.encode()) == 1, 'missing or duplicate server identity')
-    check(any(tmp.glob('kv-lt2-*')) and not (tmp/'kv').exists(), 'server KV namespace')
+    line = 'ds4: lessthink strength=1 sha256=' + hashlib.sha256(vector.read_bytes()).hexdigest() + ' version=3'
+    check(log.read_bytes().splitlines().count(line.encode()) == 1, 'missing or duplicate server identity')
+    check(any(tmp.glob('kv-lt3-*')) and not (tmp/'kv').exists(), 'server KV namespace')
     print('Two loopback requests and cache isolation passed')
 
 

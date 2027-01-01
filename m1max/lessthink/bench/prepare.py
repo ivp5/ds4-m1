@@ -39,6 +39,7 @@ def release(binary):
 PROJECTION_VERSIONS = {
     'f15e04dd6b9b0847fc329bbe9a204186867b2a3a': 1,
     'd7242879a81f0947ab35b7275ddf2179dc1ddf7f': 2,
+    '385d65d8fb727555f5eed0dea88f6eca150f43e0': 3,
 }
 
 
@@ -46,7 +47,7 @@ def validate_releases(stock, edited, pack_record):
     stock_build, edited_build = release(stock), release(edited)
     expected_base = stock_build['commit']
     if expected_base not in PROJECTION_VERSIONS or edited_build['commit'] == expected_base:
-        raise ValueError('use distinct releases with stock at f15e04d or d724287')
+        raise ValueError('use distinct releases with stock at f15e04d, d724287 or 385d65d')
     subprocess.run(['git', '-C', str(edited.parent), 'merge-base', '--is-ancestor',
                     expected_base, edited_build['commit']], check=True)
     changed = subprocess.check_output(['git', '-C', str(edited.parent), 'diff', '--name-only',

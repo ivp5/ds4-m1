@@ -97,10 +97,15 @@ static float *incremental(ds4_session *s, const ds4_tokens *t) {
     return get_logits(s);
 }
 
-static uint64_t save_payload(ds4_session *s, const char *path) {
-    FILE *f = fopen(path, "wb"); need(f != NULL, "open payload for writing");
+static uint64_t save_payload(ds4_session *s, const char *path, uint32_t version) {
+    FILE *f = fopen(path, "w+b"); need(f != NULL, "open payload for writing");
     need(ds4_session_save_payload(s, f, problem, sizeof problem) == 0, "save payload");
-    off_t n = ftello(f); need(n > 0 && fclose(f) == 0, "finish payload");
+    off_t n = ftello(f);
+    uint32_t header[2];
+    rewind(f);
+    need(fread(header, sizeof header, 1, f) == 1 && header[0] == SAVED_FILE_SIGNATURE &&
+         header[1] == (version | (lt_strength ? 0x80000000u : 0)), "packed payload version");
+    need(n > 0 && fclose(f) == 0, "finish payload");
     need((uint64_t)n == ds4_session_payload_bytes(s), "payload byte count");
     return (uint64_t)n;
 }
@@ -110,6 +115,37 @@ static int load_payload(ds4_session *s, const char *path, uint64_t n) {
     int rc = ds4_session_load_payload(s, f, n, problem, sizeof problem);
     need(fclose(f) == 0, "close payload");
     return rc;
+}
+
+/* Use the first thinking level from the pack. Only stock should substitute
+ * the precomputed memory for the rows produced by prefill. */
+static void check_agent_prefix(ds4_engine *e, ds4_session *s) {
+    const int32_t *known = (const int32_t *)model_files[BEGINNING].at + 2;
+    const int length = known[-2], levels = known[-1];
+    ds4_tokens prompt = {0};
+    for (int i = 0; i < length; ++i)
+        ds4_tokens_push(&prompt, i == PLACE_OF_THINKING_LEVEL ? known[length] : known[i]);
+    ds4_session_invalidate(s);
+    sync_text(s, &prompt);
+    size_t bytes;
+    const uint8_t *values = address_of_memory(0, 0, &bytes);
+    bool stock = !memcmp(values, known + length + levels, (length / 2) * bytes);
+    need(stock == (lt_strength == 0), "stock agent prefix isolation");
+    fprintf(stderr, "agent prefix rows=%d stock_memory=%d\n", length, stock);
+
+    if (lt_strength) {
+        ds4_tokens_push(&prompt, USER);
+        ds4_tokenize_text(e, "<tool_result>", &prompt);
+        while (prompt.len < length + HALF_PAGE_ROWS) ds4_tokens_push(&prompt, known[2]);
+        ds4_tokenize_text(e, "</tool_result>", &prompt);
+        clear_diagnostics();
+        sync_text(s, &prompt);
+        need(lt_kv_only == prompt.len - length - 2 - tool_upper_rows &&
+             lt_counts[1][LT_ATTENTION][LOWER_LAYERS] == tool_upper_rows &&
+             lt_counts[1][LT_FFN][LOWER_LAYERS] == tool_upper_rows, "tool output projection window");
+        fprintf(stderr, "tool output upper rows=%d kv_only=%llu\n", tool_upper_rows, lt_kv_only);
+    }
+    ds4_tokens_free(&prompt);
 }
 
 int main(int argc, char **argv) {
@@ -145,7 +181,8 @@ int main(int argc, char **argv) {
         need(lt_embeddings == 0, "disabled embedding dispatch");
         for (int m = 0; m < 2; ++m) for (int t = 0; t < 3; ++t)
             for (int l = 0; l < LAYERS; ++l) need(lt_counts[m][t][l] == 0, "disabled projection dispatch");
-        uint64_t stock_bytes = save_payload(s, payload);
+        uint64_t stock_bytes = save_payload(s, payload, PACKED_VERSION);
+        need(load_payload(s, payload, stock_bytes) == 0, "restore stock payload when disabled");
         sync_text(other, &short_text); float *stock_repeat = get_logits(other);
         double stock_repeat_rms = logits_rms(stock_first, stock_repeat);
         fprintf(stderr, "disabled repeat logit RMS %.9g\n", stock_repeat_rms);
@@ -162,7 +199,7 @@ int main(int argc, char **argv) {
         }
         need(lt_counts[0][LT_VALUE][1] == short_text.len && lt_counts[0][LT_VALUE][14] == short_text.len, "short Engram coverage");
         need(check_samples(1.f, 0) >= 82, "short real-row projection samples");
-        uint64_t edited_bytes = save_payload(s, payload);
+        uint64_t edited_bytes = save_payload(s, payload, PACKED_VERSION);
         float *edited_first = get_logits(s);
         need(load_payload(other, payload, edited_bytes) == 0, "restore matching payload");
         float *restored = get_logits(other);
@@ -264,6 +301,9 @@ int main(int argc, char **argv) {
         }
         fprintf(stderr, "speculative proposed=%llu accepted=%llu\n", prediction_count - attempts, accepted_prediction_count - accepted);
         need(accepted_prediction_count > accepted && prediction_count - attempts > accepted_prediction_count - accepted, "accept and discard proposals");
+        uint64_t speculative_bytes = save_payload(s, payload, SAVED_FILE_VERSION);
+        need(load_payload(other, payload, speculative_bytes) == 0 &&
+             ds4_session_pos(other) == ds4_session_pos(s), "restore speculative payload with next-token rule");
         ds4_session_rewind(s, pos); sync_text(s, &long_text);
         float *rewound = get_logits(s);
         fprintf(stderr, "speculative rewind logit RMS %.9g\n", logits_rms(edited_prefill, rewound));
@@ -284,6 +324,16 @@ int main(int argc, char **argv) {
         ds4_session_rewind(s, 7);
         need(lt_replays > 0 && ds4_session_pos(s) == 7, "nonresident rewind replay");
         fprintf(stderr, "replayed rows=%llu\n", lt_replays);
+        check_agent_prefix(e, s);
+        need(ds4_lessthink_set(0) == NULL, "disable for stock agent prefix");
+        check_agent_prefix(e, s);
+        need(!ds4_e5b_set("on") && ds4_lessthink_set(1) && !ds4_lessthink_strength(),
+             "DEFUSED must block LessThink");
+        need(!ds4_bf_set("on") && ds4_e5b_strength() && ds4_bf_strength(),
+             "native steering combination when LessThink is off");
+        need(!ds4_e5b_set("off") && ds4_lessthink_set(1) && !ds4_lessthink_strength(),
+             "Blackfrost must block LessThink");
+        need(!ds4_bf_set("off"), "disable Blackfrost");
         free(rewound); free(edited_prefill); free(edited_incremental); free(stock_prefill);
         free(stock_incremental); free(edited_first); free(stock_first); free(stock_repeat);
         ds4_tokens_free(&short_text); ds4_tokens_free(&long_text);

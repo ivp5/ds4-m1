@@ -5935,7 +5935,7 @@ static int agent_worker_sync_tokens(agent_worker *w, const ds4_tokens *tokens,
  * by Flash and Pro; agent_kv_load_path() checks the model id, so switching
  * model families rebuilds this cache instead of restoring incompatible KV. */
 
-#define AGENT_READ_AS 3
+#define AGENT_READ_AS 4
 extern bool ds4_whole;
 static char *agent_sysprompt_stored(agent_worker *w, int read_as);
 static bool agent_worker_reset_to_sysprompt(agent_worker *w, char *err, size_t err_len) {

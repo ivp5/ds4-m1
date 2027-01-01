@@ -1,7 +1,7 @@
 # LessThink on 20 coding tasks
 
 This historical comparison used stock `f15e04d` and the first LessThink
-port `54c1d79`. The current port is based on `d724287` and has not been
+port `54c1d79`. The current port is based on `385d65d` and has not been
 benchmarked. The timings below do not measure that later engine.
 
 Both agents passed the frozen hidden and selected regression checks on all

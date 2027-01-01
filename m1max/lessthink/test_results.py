@@ -25,7 +25,7 @@ def sha256(path):
 class RecordedComparison(unittest.TestCase):
     def test_frozen_inputs(self):
         manifest = json.loads(MANIFEST.read_text())
-        # The current runner also handles v2. The inputs used to reconstruct,
+        # The current runner also handles v2 and v3. The inputs used to reconstruct,
         # grade and report the historical results have not changed.
         for script in ('grader.py', 'blind_review.py', 'report.py'):
             self.assertEqual(sha256(BENCH / script), manifest['scripts'][script], script)

@@ -8,12 +8,14 @@ In the [historical paired M1 Max run](results/README.md), both agents passed
 the frozen functional checks on all 20 tasks. LessThink produced 18
 scope-compliant submissions and used 28.24% less total attempt time before
 cleanup. The run used `f15e04d` and `54c1d79`. The current port, based on
-`d724287`, has not been benchmarked.
+`385d65d`, has not been benchmarked.
 
 ## Install and enable
 
 Run from the repository root on an Apple Silicon Mac with Metal, the command
-line developer tools and uv. The converter downloads just the pinned direction.
+line developer tools and uv. If upgrading an older 1214 pack, run
+`make deepseek-setup` to add upstream's `taught/beginning.bin` and
+`dense/upper_keys.bin`. The converter downloads just the pinned direction.
 For an offline conversion, add `--input /path/to/direction_r.npy`. See
 [provenance and normalization](SOURCE.md).
 
@@ -33,7 +35,8 @@ trusted source. The checksum detects mismatched files. A forged pair could pass 
 In either local interactive client, use `/lessthink` for status and
 `/lessthink 0.5` or `/lessthink off` between turns. The next turn replays
 the transcript. A session without a replayable transcript must be restarted.
-The server uses a fixed setting for its lifetime. Disable other steering first.
+The server uses a fixed setting for its lifetime. Disable Blackfrost, DEFUSED
+and any other steering before enabling LessThink.
 Select vision before turning on LessThink.
 
 ## Projection and rollback
@@ -55,6 +58,8 @@ exact FP32 strength, vector digest and local pack file identities. Replacing
 or touching those files can cause a conservative miss. Run the separate pack
 verifier for content verification. The agent can replay saved text instead of
 importing KV. Imports of incompatible native payloads are rejected.
+With LessThink enabled, the engine keeps the memory it computes for the
+agent prompt. With LessThink off, it uses upstream's precomputed prefix.
 
 To roll back, omit the option, set it to zero, or use `/lessthink off`.
 Restart the server without the flag. Stock-format caches are used again.

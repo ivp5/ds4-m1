@@ -72,7 +72,7 @@ def run_agent(command, prompt, *, cwd, env, startup_timeout=300, deadline=900, e
                 buf += chunk
                 while b'\n' in buf:
                     line, buf = buf.split(b'\n', 1)
-                    identity = re.fullmatch(rb'ds4: lessthink strength=(\S+) sha256=([0-9a-f]{64}) version=([12])', line.rstrip(b'\r'))
+                    identity = re.fullmatch(rb'ds4: lessthink strength=(\S+) sha256=([0-9a-f]{64}) version=([123])', line.rstrip(b'\r'))
                     if identity:
                         identities.append({'strength': identity[1].decode('ascii'),
                                            'sha256': identity[2].decode('ascii'), 'version': int(identity[3])})
