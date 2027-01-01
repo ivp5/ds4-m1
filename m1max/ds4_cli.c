@@ -2069,7 +2069,7 @@ static cli_config parse_options(int argc, char **argv) {
             .sampling.top_p = DS4_DEFAULT_TOP_P,
             .sampling.min_p = DS4_DEFAULT_MIN_P,
             .dump_logprobs_top_k = 20,
-            .think_mode = DS4_THINK_HIGH,
+            .think_mode = DS4_USUAL_THINK_MODE,
         },
     };
 

@@ -2,6 +2,13 @@
 
 To update: `git pull`, then `make deepseek-setup`. Only new or changed model files are downloaded.
 
+## 1 January 2027: faster server
+
+- **`ds4-server` and `ds4` start with thinking level 25,** like the agent. Before this change, both started with level 75. The new level applies when a program does not send `reasoning_effort`. In our tests with the full-size model, level 25 fixed as many bugs as level 75 (20 of 21 instead of 19 of 21) in about 45% less time and solved 32 of 32 hard calculation problems.
+- **1,000,000 tokens, tested.** We filled the memory of a conversation with 980,000 tokens (one source file, repeated). The model found six code words and named them in the right order, three of them from the first 2,000 tokens. At this length the model writes about 30% slower and needs 1.8 times as long to read.
+- **No memory lies idle.** The memory of a conversation now grows in steps of 26 MB. Before this change, the memory doubled whenever it was full, so up to half of it was empty. The engine also uses about 0.7 GB that it used to keep free for longer conversations. All of it goes to the model, which makes the model slightly faster and better.
+- **Fixed:** when a very long conversation contained a large text many times, the engine could stand still for more than a minute.
+
 ## 31 December 2026: faster at fixing bugs, longer conversations
 
 - **Faster by default.** The agent now starts with thinking level 25 instead of 50. In our test the model fixed 14 of 15 bugs instead of 13, in about 30% less time. `/think 50` or `--think-level 50` brings level 50 back. The first start after this update takes 15 seconds longer, once.

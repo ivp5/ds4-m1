@@ -351,7 +351,7 @@ static uint64_t experts_brought, bytes_brought, experts_wanted, experts_found;
 
 /* ---- The memory of this Mac. Everybody shares it; the engine takes what others leave and gives it back. */
 static const double GIBIBYTE = 1073741824.0;
-static const double ALWAYS_FREE_GIB = 4;
+static const double ALWAYS_FREE_GIB = 4, SHELF_GIB = (double)EXPERTS_PER_SHELF * EXPERT_BYTES / 1073741824.0;
 enum { MEMORY_CHECK_INTERVAL_MS = 250 };
 static struct {
     double all, wired, squeezed, swapped, anonymous, reusable, free, files;
@@ -658,7 +658,7 @@ typedef struct {
 } Conversation;
 static Conversation first_conversation, *conversations[CONVERSATION_LIMIT] = {&first_conversation};
 static Conversation *active_conversation = &first_conversation;
-enum { LONG_MEMORY_PARTS = 2 * LONG_MEMORIES + 2, FIRST_LONG_MEMORY_ROOM = 32768 };
+enum { LONG_MEMORY_PARTS = 2 * LONG_MEMORIES + 2, LONG_MEMORY_STEP = 8192 };   /* 26 MB a step: never more than three experts' room lies idle */
 static const int long_memory_bytes_per_token[LONG_MEMORY_PARTS] = {512, 512, 512, 1024, 128, 128, 128, 256, 4, 4};   /* values, keys, hidden positions */
 static const uint64_t ALL_LONG_MEMORY_BYTES_PER_TOKEN = 3208;
 static id<MTLBuffer> conversation_buffers[CONVERSATION_LIMIT], long_memory_buffers[CONVERSATION_LIMIT][LONG_MEMORY_PARTS];
@@ -2949,7 +2949,7 @@ static void add_shelf_if_affordable(double now)
         ((double)gpu_device.recommendedMaxWorkingSetSize - (double)gpu_device.currentAllocatedSize) / GIBIBYTE;
     if (slot_count >= slot_limit || vacant_slot_count > SLOTS_LEFT_VACANT || now - memory_calm_since < 30000)
         return;
-    if (room < 1.5 || gpu_room < 1.6 || memory_figures.wired + .6 > memory_figures.all - ALWAYS_FREE_GIB - 2)
+    if (room < 1.5 || gpu_room < SHELF_GIB + .35 || memory_figures.wired + .6 > memory_figures.all - ALWAYS_FREE_GIB - 2)
         return;
     if (!add_shelf())
         return;
@@ -4828,8 +4828,20 @@ static bool allocate_conversation(int number)
     return true;
 }
 
-/* The long memory gets room for so many tokens. What stands there stays, what is no longer covered goes back to macOS. Experts make room
-   where memory is short. Returns false when it cannot be: then everything is as before. */
+/* Experts leave until so many GiB more fit into the memory and into what the GPU may hold. The GPU's margin is smaller than what
+   add_shelf_if_affordable leaves, or a shelf would come and go. */
+static void make_room_for(double needed)
+{
+    observe_memory();
+    const double gpu_room = ((double)gpu_device.recommendedMaxWorkingSetSize - (double)gpu_device.currentAllocatedSize) / GIBIBYTE;
+    const double lacking = needed + fmax(.5 - compute_spare_memory(), .1 - gpu_room);
+    const int slots = slot_count - (1 + (int)(lacking / SHELF_GIB)) * EXPERTS_PER_SHELF;
+    if (needed > 0 && lacking > 0 && slot_count > FEWEST_SLOTS)
+        remove_shelves_down_to(slots > FEWEST_SLOTS ? slots : FEWEST_SLOTS);
+}
+
+/* The long memory gets room for so many tokens. What stands there stays, what is no longer covered goes back to macOS.
+   Returns false when it cannot be: then everything is as before. */
 static bool resize_long_memory(int room)
 {
     GpuLocation *const parts[LONG_MEMORY_PARTS] = {long_memory_values, long_memory_values + 1, long_memory_values + 2, long_memory_values + 3,
@@ -4838,13 +4850,7 @@ static bool resize_long_memory(int room)
     int number = 0;
     while (conversations[number] != active_conversation)
         number++;
-    observe_memory();
-    const double needed = (double)(room - long_memory_room) * (double)ALL_LONG_MEMORY_BYTES_PER_TOKEN / GIBIBYTE;
-    const double gpu_room = ((double)gpu_device.recommendedMaxWorkingSetSize - (double)gpu_device.currentAllocatedSize) / GIBIBYTE;
-    const double lacking = needed + .5 - fmin(compute_spare_memory(), gpu_room);
-    const int shelves = needed > 0 && lacking > 0 ? 1 + (int)(lacking * GIBIBYTE / EXPERT_BYTES) / EXPERTS_PER_SHELF : 0;
-    if (shelves && slot_count > FEWEST_SLOTS)
-        remove_shelves_down_to(slot_count - shelves * EXPERTS_PER_SHELF > FEWEST_SLOTS ? slot_count - shelves * EXPERTS_PER_SHELF : FEWEST_SLOTS);
+    make_room_for((double)(room - long_memory_room) * (double)ALL_LONG_MEMORY_BYTES_PER_TOKEN / GIBIBYTE);
     forget_finished_gpu_tasks();
     @autoreleasepool {
         uint8_t *address = long_memory_address;
@@ -4867,13 +4873,15 @@ static bool resize_long_memory(int room)
     return true;
 }
 
-/* Twice as much whenever it is full. */
+/* As much as the text needs, to the next step. Nothing is copied, so small steps cost nothing; what is not needed yet belongs to the experts. */
+static int compute_long_memory_room(int tokens)
+{
+    return (tokens / LONG_MEMORY_STEP + 1) * LONG_MEMORY_STEP;
+}
+
 static bool extend_long_memory(int tokens)
 {
-    int room = long_memory_room ? long_memory_room : FIRST_LONG_MEMORY_ROOM;
-    while (room < tokens)
-        room *= 2;
-    return room <= long_memory_room || resize_long_memory(room);
+    return tokens <= long_memory_room || resize_long_memory(compute_long_memory_room(tokens));
 }
 
 static void ensure_long_memory(int tokens)
@@ -4882,14 +4890,11 @@ static void ensure_long_memory(int tokens)
         abort_with_message("there is no memory for a text of %d tokens", tokens);
 }
 
-/* Half as much, and half again, while a quarter is enough: the text has been summed up, or a new one has begun. */
+/* The text has been summed up, or a new one has begun. */
 static void shorten_long_memory(void)
 {
-    int room = long_memory_room;
-    while (room > FIRST_LONG_MEMORY_ROOM && 4 * text_length <= room)
-        room /= 2;
-    if (room < long_memory_room)
-        resize_long_memory(room);
+    if (compute_long_memory_room(text_length) < long_memory_room)
+        resize_long_memory(compute_long_memory_room(text_length));
 }
 
 /* ---- numbers of the model that are made smaller, once */
@@ -5387,12 +5392,13 @@ static void judge_repetition(int position, int place)
     const bool is_same_place = position > 15 && quoted_from[position - 1] >= 0 && quoted_from[position - 1] + 1 == place;
     const int distance = position - place, lap = distance > 16 ? distance : 16;
     const uint8_t flags = token_flags[place] | (goes_on ? token_flags[position - 1] : 0);
+    const int farthest = position - (lap > 32 ? 2 * lap : 64);   /* nobody asks for more than two laps, or than 64 tokens */
     int start = position - 15;
     is_easily_forgotten[position % 64] = false;
     if (goes_on && is_same_place && quotation_start[position - 1] < position)
         start = quotation_start[position - 1];
     else
-        while (start > distance && text_tokens[start - 1] == text_tokens[start - 1 - distance])
+        while (start > distance && start > farthest && text_tokens[start - 1] == text_tokens[start - 1 - distance])
             start--;
     quotation_start[position] = start;
     quoted_from[position] = place;
@@ -7421,6 +7427,7 @@ static bool encode_picture(const ds4_image *image, ds4_vision_embedding *embeddi
     uint64_t used = 0;
     for (int i = 0; i < 13; i++)
         room[i] = take_room(nil, &used, (uint64_t)(i < 10 ? pieces : rows) * picture_buffer_sizes[i] * 4);
+    make_room_for((double)(used + picture_encoder.bytes) / GIBIBYTE);
     const id<MTLBuffer> work = [gpu_device newBufferWithLength:used options:MTLResourceStorageModeShared];
     picture_encoder.b = [gpu_device newBufferWithBytesNoCopy:picture_encoder.at
                                                       length:(picture_encoder.bytes + 16383) / 16384 * 16384
@@ -9449,7 +9456,7 @@ ds4_context_memory ds4_context_memory_estimate_with_prefill_mode(ds4_backend bac
 {
     ds4_context_memory memory = {.prefill_cap = CHAPTER_ROWS, .raw_cap = RING_ROWS, .comp_cap = (uint32_t)context};
     memory.raw_bytes = LAYERS * RING_ROWS * 2048ull;
-    memory.compressed_bytes = FIRST_LONG_MEMORY_ROOM * ALL_LONG_MEMORY_BYTES_PER_TOKEN;   /* it grows with the text */
+    memory.compressed_bytes = LONG_MEMORY_STEP * ALL_LONG_MEMORY_BYTES_PER_TOKEN;   /* it grows with the text */
     memory.scratch_bytes = 1ull << 30;
     memory.total_bytes = memory.raw_bytes + memory.compressed_bytes + memory.scratch_bytes;
     return memory;

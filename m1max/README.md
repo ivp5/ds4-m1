@@ -18,6 +18,7 @@ Measured in whole coding sessions on an M1 Max with 64 GB, December 2026:
 | reads 12,500 tokens | 276 |
 
 - **Long conversations:** after 90,000 tokens the model writes almost as fast as at the start of a conversation. 90,000 tokens is the longest conversation in which we measured the speed.
+- **One million tokens:** we filled the memory of a conversation with 980,000 tokens (one source file, repeated). The model still found six code words and named them in the right order, three of them from the first 2,000 tokens. The model wrote about 30% slower than with 20,000 tokens and needed 1.8 times as long to read.
 - **What is left out:** the model consists of 15,360 parts, called experts. The engine leaves out experts that hardly matter for the next word. The option `--skip-negligible off` uses every expert and halves the writing speed.
 
 ## Quality
@@ -152,7 +153,7 @@ OPENCODE_CONFIG_CONTENT='{"provider":{"ds4":{"npm":"@ai-sdk/openai-compatible","
 ```
 
 - **Interfaces:** the server speaks the interfaces of OpenAI (chat, completions, responses) and Anthropic (messages), with streaming, tools and pictures.
-- **How long the model thinks:** your program can send `reasoning_effort` with a number from 1 to 100, or with `low` (50), `high` (75) or `max` (100). A request without `reasoning_effort` gets level 75. Lower levels are faster.
+- **How long the model thinks:** your program can send `reasoning_effort` with a number from 1 to 100, or with `low` (50), `high` (75) or `max` (100). A request without `reasoning_effort` gets level 25, like in the agent. Lower levels are faster.
 - **Repeated text:** the server reads a text only once. A repeated request, or a new question about a text the server has already read, is answered at once.
 - **`--tool-advice` (on by default)** adds one sentence to the tool list of your program: call a tool only when the tool is wanted and the inputs are known. With that sentence the model decided right in 16 of 18 cases, without that sentence in 12 of 18 cases.
 

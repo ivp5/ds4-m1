@@ -1115,7 +1115,7 @@ static void agent_apply_model_sampling_defaults(
 
 static void agent_begin_at_level(ds4_engine *engine, agent_config *cfg) {
     if (engine && !cfg->api_effort && cfg->gen.think_mode == DS4_THINK_LOW && ds4_engine_is_deepseek41(engine))
-        ds4_think_mode_parse_level("25", &cfg->gen.think_mode);
+        cfg->gen.think_mode = DS4_USUAL_THINK_MODE;
 }
 
 static ds4_think_mode effective_think_mode(const agent_config *cfg) {

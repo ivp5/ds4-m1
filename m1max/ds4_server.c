@@ -783,7 +783,7 @@ static void request_init(request *r, req_kind kind, int max_tokens) {
     r->sampling.temperature = DS4_DEFAULT_TEMPERATURE;
     r->sampling.top_p = DS4_DEFAULT_TOP_P;
     r->sampling.min_p = DS4_DEFAULT_MIN_P;
-    r->think_mode = DS4_THINK_HIGH;
+    r->think_mode = DS4_USUAL_THINK_MODE;
 }
 
 static bool parse_ignore_eos_value(const char **p, request *r) {
@@ -4261,7 +4261,7 @@ static bool parse_chat_request(ds4_engine *e, server *s, const char *body, int d
     bool tool_choice_none = false;
     bool got_thinking = false;
     bool thinking_enabled = true;
-    ds4_think_mode reasoning_effort = DS4_THINK_HIGH;
+    ds4_think_mode reasoning_effort = DS4_USUAL_THINK_MODE;
     chat_msgs msgs = {0};
     char *tool_schemas = NULL;
 
@@ -4429,7 +4429,7 @@ static bool parse_anthropic_request(ds4_engine *e, server *s, const char *body, 
     bool tool_choice_none = false;
     bool got_thinking = false;
     bool thinking_enabled = true;
-    ds4_think_mode reasoning_effort = DS4_THINK_HIGH;
+    ds4_think_mode reasoning_effort = DS4_USUAL_THINK_MODE;
     chat_msgs msgs = {0};
     char *system = NULL;
     char *tool_schemas = NULL;
@@ -5396,7 +5396,7 @@ static bool parse_responses_request(ds4_engine *e, server *s, const char *body, 
     bool tool_choice_none = false;
     bool got_thinking = false;
     bool thinking_enabled = true;
-    ds4_think_mode reasoning_effort = DS4_THINK_HIGH;
+    ds4_think_mode reasoning_effort = DS4_USUAL_THINK_MODE;
     chat_msgs msgs = {0};
     buf loaded_tool_schemas = {0};
     char *instructions = NULL;
@@ -5683,7 +5683,7 @@ static bool parse_completion_request(ds4_engine *e, const char *body, int def_to
     char *prompt = NULL;
     bool got_thinking = false;
     bool thinking_enabled = true;
-    ds4_think_mode reasoning_effort = DS4_THINK_HIGH;
+    ds4_think_mode reasoning_effort = DS4_USUAL_THINK_MODE;
 
     json_ws(&p);
     if (*p != '{') goto bad;

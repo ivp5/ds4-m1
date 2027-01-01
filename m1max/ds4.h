@@ -34,6 +34,8 @@ typedef enum {
 /* Explicit numeric effort lives outside the stable named-mode values. */
 #define DS4_THINK_LEVEL_BASE 1000
 
+#define DS4_USUAL_THINK_MODE ((ds4_think_mode)(DS4_THINK_LEVEL_BASE + 25))
+
 typedef enum {
     DS4_LOG_DEFAULT,
     DS4_LOG_PREFILL,

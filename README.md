@@ -81,7 +81,7 @@ To fit into 64 GB, the model had to be made smaller. We compared the small versi
 
 - Say what result you expect. When a request can mean two things, the model guesses.
 - Close other large programs. More free memory makes the model faster and better.
-- `--ctx 200000` makes very long conversations slightly faster: at 200,000 tokens the agent sums up the older part of the conversation.
+- Very long conversations are slower: with 1,000,000 tokens in memory the model writes about 30% slower. With `--ctx 200000` the agent sums up older parts at 200,000 tokens.
 - Run the agent or the server, not both at once.
 
 <details>
@@ -90,7 +90,7 @@ To fit into 64 GB, the model had to be made smaller. We compared the small versi
 | Option | Default | What the option does |
 | --- | --- | --- |
 | `--ctx N` | 1,000,000 | sets how many tokens a conversation can hold |
-| `--think-level N` | 25 | sets how long the agent thinks, from 1 to 100; `/think N` changes the level while the agent runs |
+| `--think-level N` | 25 | sets how long the model thinks, from 1 to 100; `/think N` changes the level while the agent runs |
 | `--skip-negligible` | on | leaves out the parts of the model that hardly matter, which doubles the speed |
 | `--trash` | on | moves files that the model deletes to the Trash |
 | `/vision` | on | lets the model look at a picture when you name the file |
@@ -105,12 +105,15 @@ To fit into 64 GB, the model had to be made smaller. We compared the small versi
 
 ## New
 
+**1 January 2027**
+
+- **Faster server:** a program that does not choose a thinking level gets level 25 instead of 75. Fixing a bug takes about 45% less time.
+- **Tested with 980,000 tokens in memory:** the model found all six hidden code words.
+
 **31 December 2026**
 
 - **Faster at fixing bugs:** the model thinks less before it acts. Bugs are fixed as often as before, in about 30% less time.
-- **Longer conversations:** up to 1,000,000 tokens, without any setting. The memory for a conversation grows with the conversation.
-- **Commands end with the agent:** closing the terminal window also ends a command that is still running.
-- **Free memory is used at once:** when you close a large program, the model gets faster and better.
+- **Longer conversations:** up to 1,000,000 tokens, without any setting.
 
 [All changes](m1max/CHANGES.md)
 
