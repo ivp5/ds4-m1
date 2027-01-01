@@ -6,7 +6,7 @@ First visit? Start with the [front page](../README.md). All changes by date: [CH
 
 ## Speed
 
-Measured in whole coding sessions on an M1 Max with 64 GB, December 2026:
+Measured in whole coding sessions on an M1 Max with 64 GB, December 2026 and January 2027:
 
 | What the model does | Tokens per second |
 | --- | --- |
@@ -14,12 +14,12 @@ Measured in whole coding sessions on an M1 Max with 64 GB, December 2026:
 | writes its thoughts | 34–38 |
 | writes commands and code changes | 40–50 |
 | writes answers to you | 41–46 |
-| reads 1,000 tokens | 253–257 |
-| reads 12,500 tokens | 276 |
+| reads files and command output | about 330 |
+| reads other text, 12,500 tokens | about 285 |
 
 - **Long conversations:** after 90,000 tokens the model writes almost as fast as at the start of a conversation. 90,000 tokens is the longest conversation in which we measured the speed.
 - **One million tokens:** we filled the memory of a conversation with 980,000 tokens (one source file, repeated). The model still found six code words and named them in the right order, three of them from the first 2,000 tokens. The model wrote about 30% slower than with 20,000 tokens and needed 1.8 times as long to read.
-- **What is left out:** the model consists of 15,360 parts, called experts. The engine leaves out experts that hardly matter for the next word. The option `--skip-negligible off` uses every expert and halves the writing speed.
+- **What is left out:** the model consists of 15,360 parts, called experts. The engine leaves out experts that hardly matter for the next word. For files and command output the engine leaves out more, because most of that text is only looked up later. The option `--skip-negligible off` uses every expert and halves the writing speed.
 
 ## Quality
 

@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="m1max/pictures/top.webp" width="100%" alt="A whale of glass swims out of a MacBook. DeepSeek V4.1 Flash 1214: 263 GB on disk, 64 GB of RAM. Writes 40 to 45 tokens a second, reads 250 tokens a second, fixed 27 of 32 bugs (the full model: 29), 1,000,000 tokens of context.">
+  <img src="m1max/pictures/top.webp" width="100%" alt="A whale of glass swims out of a MacBook. DeepSeek V4.1 Flash 1214: 263 GB on disk, 64 GB of RAM. Writes 40 to 45 tokens a second, reads 330 tokens a second, fixed 27 of 32 bugs (the full model: 29), 1,000,000 tokens of context.">
 </p>
 
 # ds4-m1
@@ -9,7 +9,7 @@
 | | |
 | --- | --- |
 | **Fixes bugs** | 27 of 32 new bug reports from open-source projects. The full-size model fixed 29 of 32. |
-| **Speed** | writes 40–45 tokens per second, reads about 250 tokens per second |
+| **Speed** | writes 40–45 tokens per second, reads files and command output at about 330 tokens per second |
 | **Context** | up to 1,000,000 tokens, about 2,000 pages of text or code |
 | **Endless loops** | None in more than 400 test sessions with 1.3 million generated tokens. |
 
@@ -107,13 +107,14 @@ To fit into 64 GB, the model had to be made smaller. We compared the small versi
 
 **1 January 2027**
 
-- **Long conversations take 72% less memory:** 0.2 GB instead of 0.6 GB for 200,000 tokens. The answers do not change.
+- **Reads files and command output 30% faster:** about 330 instead of 255 tokens per second.
+- **Long conversations take 72% less memory:** 0.2 GB instead of 0.6 GB for 200,000 tokens.
 - **Writing is about 5% faster.**
-- **Faster server:** programs that do not choose a thinking level get level 25 instead of 75. Fixing a bug takes about 45% less time.
+- **Faster server:** starts at thinking level 25 instead of 75.
 
 **31 December 2026**
 
-- **Faster at fixing bugs:** the model thinks less before it acts. Bugs are fixed as often, in about 30% less time.
+- **Faster at fixing bugs:** the model thinks less before it acts: 30% less time per bug.
 - **Longer conversations:** up to 1,000,000 tokens.
 
 [All changes](m1max/CHANGES.md)

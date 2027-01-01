@@ -2,6 +2,13 @@
 
 To update: `git pull`, then `make deepseek-setup`. Only new or changed model files are downloaded.
 
+## 1 January 2027: reads files and command output 30% faster
+
+- **Files, test results and other command output:** about 330 instead of 255 tokens per second. The model only looks up most of this text later. For such text the engine now leaves out more of the parts that hardly matter. In three recorded bug fixes with 4,963 generated tokens, the model's choice of words did not change measurably.
+- **Reading needs less energy.** The GPU may only draw a limited number of watts, and that limits its speed. The engine now adds up in half precision while it reads, which takes 15% less energy per multiplication.
+- **Fixed:** when the model wrote a longer passage a second time, it could still look at the first copy. That made endless loops more likely.
+- **One new model file of 121 MB,** which `make deepseek-setup` downloads.
+
 ## 1 January 2027: long conversations need less memory
 
 - **Long conversations take 72% less memory.** 200,000 tokens take 0.2 GB instead of 0.6 GB, 1,000,000 tokens 0.9 GB instead of 3.2 GB. The numbers in this memory never needed more than 4 bits each, but the engine stored them in 16 bits. Now the engine stores them in 4 bits. The answers do not change by a single word. The model uses the free space.

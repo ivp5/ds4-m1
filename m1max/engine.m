@@ -203,7 +203,7 @@ static const char *const kernel_names[KERNELS] = {KERNEL_LIST(AS_TEXT)};
 static id<MTLComputePipelineState> pipelines[KERNELS];
 
 /* ======== FILES ======== */
-enum { CORE, SPARK, PAIRS, FOLLOWERS, TAUGHT, BEGINNING, DENSE, DRAFT, FIRST_LOOK, FILES };   /* from DENSE on the GPU reads them */
+enum { CORE, SPARK, PAIRS, FOLLOWERS, TAUGHT, BEGINNING, DENSE, DRAFT, FIRST_LOOK, UPPER_KEYS, FILES };   /* from DENSE on the GPU reads them */
 static struct {
     const char *name;
     uint8_t *at;
@@ -217,7 +217,8 @@ static struct {
     [BEGINNING] = {"taught/beginning.bin"},
     [DENSE] = {"dense/dense6_q4s8e.bin"},
     [DRAFT] = {"dense/draft9_q4s8e.bin"},
-    [FIRST_LOOK] = {"dense/joint_q2s.bin"}};
+    [FIRST_LOOK] = {"dense/joint_q2s.bin"},
+    [UPPER_KEYS] = {"dense/upper_keys.bin"}};
 static char model_folder[1024], problem_message[512];
 static int expert_files[LAYERS], phrase_file;
 static const uint8_t *header_cursor, *header_end, *header_tokens, *header_merges;
@@ -847,6 +848,15 @@ static const float final_row_share = .2f;           /* the last rows wait for wh
 static const float user_message_share = .05f;       /* and what the user himself says for this */
 enum { USER_MESSAGE_ROWS = 128 };
 static int user_message_start, ingested_text_end;
+/* WHAT A TOOL HAS SAID IS READ WITH LESS WORK: without light experts, and only its last rows go through the upper half. Of the rows before them the
+   upper layers need a key with a value each; one matrix a layer foretells them from what stands in front of layer 20. */
+static bool is_tool_output;
+static int tool_message_start;                     /* where the last message begins when a tool speaks in it, or the end of the text */
+static int tool_upper_rows = 64;
+static uint32_t tool_places = 128;                  /* of the long memory, for its far words: all but the last 128 in front of the end */
+static int far_words_end;
+static bool pages_are_written;                       /* a long quotation: its rows may not look at what is hidden from every written row */
+static float tool_minor_share = .08f;               /* there an expert is minor below this part of a row, in a layer whose experts are worth .001 (next line) */
 static bool is_quick_ingestion;                     /* minor experts are left out in the lower layers too */
 static float generosity = 4;                        /* new experts for every 43 rows */
 static const float layer_importance[LAYERS] = {     /* nats that all experts of a row are worth when it is read */
@@ -2269,9 +2279,11 @@ static void append_expert_operations(int layer, uint32_t rows, uint32_t ticket)
             expert_middle);
         attach_scratch(rows == 2 ? 2560 : 5120);
         execute_groups_from_list(inside(list, 48), 32, 5);
+        if (!turn)   /* the last matrix of the shared expert, beside the first two of the others */
+            multiply_rows(OWN_MATRIX_2, EXPERT_WIDTH, ROW_WIDTH, shared_expert_down[layer], half_precision_row, combined_row, rows, 4, 1);
+        begin_overlap();
         if (!turn)
             apply_corrections(layer, L_DOWN, combined_row, rows);
-        begin_overlap();
         begin_operation(MULTIPLY_EXPERTS_DOWN);
         ATTACH(0, expert_middle, list, inside(down_addresses, addresses), expert_outputs_b);
         attach_scratch(32768);
@@ -3066,7 +3078,7 @@ static void remember_demand(int layer, int rows, const int *names, const float *
 
 /* An expert is minor when its weight to the power of 3.5 is less than a twenty-fifth of the row's. Minor
    experts are never fetched, and the others share their part. */
-static void discard_minor_experts(int *names, float *weights)
+static void discard_minor_experts(int *names, float *weights, float least)
 {
     float importance[6], total = 0, kept = 0;
     int count = 0;
@@ -3079,7 +3091,7 @@ static void discard_minor_experts(int *names, float *weights)
     if (count < 2)
         return;
     for (int i = 0; i < 6; i++) {
-        if (importance[i] >= minor_share * total) {
+        if (importance[i] >= least * total) {
             kept += importance[i] / total;
         } else if (importance[i] > 0) {
             names[i] = -1;
@@ -3271,7 +3283,7 @@ static void choose_experts_for_rows(int layer, int first_row, int rows)
         }
     }
     for (int row = 0; row < rows; row++)
-        discard_minor_experts(names[row], weights[row]);
+        discard_minor_experts(names[row], weights[row], minor_share);
     for (int use = 0; use < 6 * rows; use++)
         is_minor[use] = router_names[0][use] >= 0 && router_weights[0][use] > 0 && names[0][use] < 0;
 
@@ -3495,7 +3507,7 @@ static int find_doubly_predicted_expert(int layer, int target, int map, int row,
         names[i] = six[i];
         weights[i] = predicted_weights[six[i]];
     }
-    discard_minor_experts(names, weights);
+    discard_minor_experts(names, weights, minor_share);
     for (int i = 0; i < 6; i++) {
         if (names[i] < 0)
             continue;
@@ -3988,13 +4000,13 @@ static bool has_many_scores(uint32_t count, uint32_t selected)
     return count >= 32768 && count <= LONGEST_TEXT && selected == SELECTED_MEMORIES;
 }
 
-static void select_best_in_groups(int step, uint32_t count, uint32_t rows, GpuLocation scores, GpuLocation space, GpuLocation best)
+static void select_best_in_groups(int step, uint32_t count, uint32_t rows, GpuLocation scores, GpuLocation space, GpuLocation best, uint32_t places)
 {
     const uint32_t groups = (count + 7) / 8, stride = groups + SELECTED_MEMORIES;
     if (step == 1) {
         select_best(space, groups, stride, inside(space, groups * 4), SELECTED_MEMORIES, stride, rows, 1);
     } else if (step == 3) {
-        select_best(space, 8 * SELECTED_MEMORIES, stride, best, SELECTED_MEMORIES, SELECTED_MEMORIES, rows, 2);
+        select_best(space, 8 * SELECTED_MEMORIES, stride, best, places, SELECTED_MEMORIES, rows, 2);
     } else {
         begin_operation(FIND_PEAKS_OF_EIGHT);
         ATTACH_NUMBERS(0, count, (uint32_t)step);
@@ -4075,6 +4087,21 @@ static void compute_memory_scores(const uint32_t *places, uint32_t score_stride,
     execute_groups((places[rows - 1] + 31) / 32, rows, 1, 32, 1);
 }
 
+/* The places for which a later copy speaks leave the scores of these rows. 'stride' is how many scores a row has; 0: they are those inside its blocks. */
+static void exclude_hidden_places(int memory, uint32_t rows, uint32_t stride, GpuLocation scores, GpuLocation blocks)
+{
+    if (stride) {
+        begin_operation(HIDE_MEMORIES);
+        ATTACH_NUMBERS(0, stride);
+        ATTACH(1, scores);
+    } else {
+        begin_operation(HIDE_INSIDE_BLOCKS);
+        ATTACH(0, scores, blocks);
+    }
+    ATTACH(2, hidden_positions[memory != 3]);
+    execute_threads((uint64_t)hidden_position_count[memory != 3], rows, 256);
+}
+
 static void append_memory_scores(int layer, int memory, uint32_t rows)
 {
     convert_to_halves(search_queries, packed_queries, SEARCH_HEADS * SEARCH_WIDTH * rows);
@@ -4097,16 +4124,10 @@ static void append_memory_scores(int layer, int memory, uint32_t rows)
         enter_row((int)row);
         if (!count || !hidden_position_count[memory != 3])
             continue;
-        if (layer > 20 && is_long_conversation(memory, count)) {
-            begin_operation(HIDE_INSIDE_BLOCKS);
-            ATTACH(0, inside(page_output, BLOCK_SCORES_BYTES * row), inside(best_blocks, 8192 * row));
-        } else {
-            begin_operation(HIDE_MEMORIES);
-            ATTACH_NUMBERS(0, count);
-            ATTACH(1, scores_of_memories(row));
-        }
-        ATTACH(2, hidden_positions[memory != 3]);
-        execute_threads((uint64_t)hidden_position_count[memory != 3], 1, 256);
+        if (layer > 20 && is_long_conversation(memory, count))
+            exclude_hidden_places(memory, 1, 0, inside(page_output, BLOCK_SCORES_BYTES * row), inside(best_blocks, 8192 * row));
+        else
+            exclude_hidden_places(memory, 1, count, scores_of_memories(row), NOWHERE);
     }
 }
 
@@ -4133,7 +4154,7 @@ static void append_memory_selection(int layer, int memory, uint32_t rows)
                     select_best_inside_blocks(1, space, best);
             } else if (has_many_scores(count, selected)) {
                 select_best_in_groups(step, count, 1, scores_of_memories(row),
-                    inside(page_output, 4 * row * (LONGEST_TEXT / 8 + SELECTED_MEMORIES)), best);
+                    inside(page_output, 4 * row * (LONGEST_TEXT / 8 + SELECTED_MEMORIES)), best, SELECTED_MEMORIES);
             } else if (count && step == 0) {
                 select_best(scores_of_memories(row), count, count, best, selected, selected, 1, 1);
             }
@@ -4333,20 +4354,17 @@ static void append_second_half(int layer, uint32_t rows, uint32_t ticket)
     const GpuLocation gate = shared_middle, up = inside(shared_middle, PAGE_ROWS * EXPERT_WIDTH * 4);
     const GpuLocation product = inside(shared_middle, PAGE_ROWS * EXPERT_WIDTH * 8);
     finish_half_of_layer(layer, rows, stream_rows[0], attention_split, stream_rows[1], expert_norm[layer]);
-    begin_overlap();
+    begin_overlap();   /* the router and the shared expert do not need each other */
     multiply_routers(layer, rows);
-    end_overlap();
-    append_router(layer, rows, ticket, false, router_scores, router_probabilities, chosen_experts, chosen_weights, position_of_row);
-    begin_operation_list();
-    begin_overlap();
     multiply_pair_of_matrices(rows, shared_expert_gate[layer], EXPERT_WIDTH, gate, shared_expert_up[layer], EXPERT_WIDTH, up, stream_rows[1],
         expert_mixer[layer], expert_mixer_scale[layer], expert_mixer_base[layer], expert_split);
     cut_rows_into_bit_planes(rows, 6, true);
     compute_correction_amounts(layer, L_GATE, 2, normalized_row, rows);   /* and of L_UP */
-    end_overlap();
-    apply_shared_gate(layer, rows, gate, up, product, half_precision_row, is_corrected(layer));
     begin_overlap();
-    multiply_rows(OWN_MATRIX_2, EXPERT_WIDTH, ROW_WIDTH, shared_expert_down[layer], half_precision_row, combined_row, rows, 4, 1);
+    append_router(layer, rows, ticket, false, router_scores, router_probabilities, chosen_experts, chosen_weights, position_of_row);
+    apply_shared_gate(layer, rows, gate, up, product, half_precision_row, is_corrected(layer));
+    begin_operation_list();   /* now the processor sees which experts the rows have chosen */
+    begin_overlap();
     compute_correction_amounts(layer, L_DOWN, 1, product, rows);
     append_expert_operations(layer, rows, ticket);
 }
@@ -6076,6 +6094,9 @@ static const int *find_quotation(int position, int room, int *length, int *kind)
         available = room - 1;
     if (available > DS4_VERIFY_CAP - 1)
         available = DS4_VERIFY_CAP - 1;
+    if (available > 5 && hidden_position_count[0] &&   /* the rows of a long one look at 512 places, and as many must be left */
+        (position + 1 - hidden_position_count[0] < SELECTED_MEMORIES || (position + 1) / 2 - hidden_position_count[1] < SELECTED_MEMORIES))
+        available = 5;
     if ((visible_row_count < RECENT_ROWS || lap_length) && available > 3)   /* a long one would be new laps */
         available = 3;
     for (int i = 0; i < available; i++)
@@ -6457,8 +6478,8 @@ static void multiply_panels(int kernels, uint32_t inputs, uint32_t outputs, uint
         begin_operation(kernels + (int)size);
         ATTACH_NUMBERS(0, inputs, outputs, rows, 0, slices);
         ATTACH(1, matrix, inside(x, (uint64_t)first * inputs * 2), inside(y, (uint64_t)first * slices * outputs * 4));
-        attach_scratch(6144 + 1024 * size);
-        execute_groups(outputs / 64, slices, panels, 128, 1);
+        attach_scratch(11264 + 1024 * size);
+        execute_groups(outputs / 128, slices, panels, 128, 1);
         first += 64 * panels;
     }
 }
@@ -6572,11 +6593,19 @@ static void append_page_to_long_memory(int layer, int memory, int position, int 
     end_overlap();
 }
 
+/* So many places of the long memory the rows of half a page look at that ends here. */
+static uint32_t count_places_for_rows(int layer, int end)
+{
+    return layer < LOWER_LAYERS && end <= far_words_end ? tool_places : SELECTED_MEMORIES;
+}
+
 /* Which 512 places of the long memory every row looks at, for as many rows at a time as search_scores has room for. */
 static void append_page_memory_selection(int layer, int memory, int position, int first_row, int rows, uint32_t stored)
 {
-    const bool is_long = is_long_conversation(memory, stored);
-    const int room = (int)((32u << 20) / (4 * stored)), most = room < HALF_PAGE_ROWS ? room : HALF_PAGE_ROWS;
+    const bool is_long = is_long_conversation(memory, stored), hides = pages_are_written && hidden_position_count[memory != 3];
+    int most = HALF_PAGE_ROWS;
+    while (most > (32 << 20) / (4 * (int)stored))
+        most /= 2;   /* the halves of a page stay whole: they have one number of places */
     begin_overlap();
     multiply_plain_page(PAGE_F16_MATRIX, search_query_matrix[layer], SHORT_QUERY_WIDTH, short_query, SEARCH_HEADS * SEARCH_WIDTH, search_queries, (uint32_t)rows);
     multiply_plain_page(PAGE_F16_MATRIX, search_radius_matrix[layer], ROW_WIDTH, normalized_row, SEARCH_HEADS, search_radii, (uint32_t)rows);
@@ -6587,6 +6616,8 @@ static void append_page_memory_selection(int layer, int memory, int position, in
         const uint32_t count = (uint32_t)(rows - first < most ? rows - first : most);
         const GpuLocation radii = inside(search_radii, (uint64_t)first * 128), best = inside(chapter_memories, (uint64_t)(first_row + first) * 2048);
         const GpuLocation blocks = inside(best_blocks, (uint64_t)(first_row + first - best_blocks_first_row) * 8192);
+        const int half_end = (first / HALF_PAGE_ROWS + 1) * HALF_PAGE_ROWS;
+        const uint32_t places = count_places_for_rows(layer, position + (half_end < rows ? half_end : rows));
         uint32_t visible[HALF_PAGE_ROWS];
         for (int row = 0; row < count; row++)   /* a row sees nothing that comes behind it */
             visible[row] = (uint32_t)(position + first + row + 1) / (memory == 3 ? 1 : 2);
@@ -6595,6 +6626,8 @@ static void append_page_memory_selection(int layer, int memory, int position, in
         if (layer > 20 && is_long) {
             end_overlap();
             compute_scores_inside_blocks(visible, count, packed_queries, radii, long_memory_keys[memory], page_output, blocks);
+            if (hides)
+                exclude_hidden_places(memory, count, 0, page_output, blocks);
             select_best_inside_blocks(count, page_output, best);
             continue;
         }
@@ -6607,6 +6640,8 @@ static void append_page_memory_selection(int layer, int memory, int position, in
         }
         end_overlap();
         compute_memory_scores(visible, stored, count, packed_queries, radii, long_memory_keys[memory], search_scores);
+        if (hides)
+            exclude_hidden_places(memory, count, stored, search_scores, NOWHERE);
         if (layer == 20 && is_long) {
             select_best_blocks(0, stored, visible, count, search_scores, inside(page_output, 5 << 20), blocks);
             select_best_blocks(1, stored, visible, count, search_scores, inside(page_output, 5 << 20), blocks);
@@ -6614,10 +6649,30 @@ static void append_page_memory_selection(int layer, int memory, int position, in
             select_best_inside_blocks(count, page_output, best);
         } else if (has_many_scores(stored, SELECTED_MEMORIES)) {
             for (int step = 0; step < 4; step++)
-                select_best_in_groups(step, stored, count, search_scores, page_output, best);
+                select_best_in_groups(step, stored, count, search_scores, page_output, best, places);
         } else {
-            select_best(search_scores, stored, stored, best, SELECTED_MEMORIES, SELECTED_MEMORIES, count, 1);
+            select_best(search_scores, stored, stored, best, places, SELECTED_MEMORIES, count, 1);
         }
+    }
+}
+
+/* What a matrix has made of the rows becomes the keys and values that later rows see. */
+static void finish_page_keys(int layer, int position, uint32_t rows)
+{
+    normalize_rows(NORMALIZE, key_value_rows, KEY_VALUE_WIDTH, key_value_norm[layer], key_value_rows, NOWHERE, rows);
+    turn_by_position(key_value_rows, HEAD_WIDTH, 1, position, 1, rows, false, rotation_speeds(layer));
+    reduce_precision(key_value_rows, KEY_VALUE_WIDTH, rows, 1);
+}
+
+/* For the rows of a page that go no farther than layer 20: normalized_row holds them from first_row of the page on. */
+static void foretell_upper_keys(int first_row, int position, int rows)
+{
+    for (int layer = LOWER_LAYERS; layer < ALL_LAYERS; layer++) {
+        const GpuLocation matrix = {model_files[UPPER_KEYS].b, (uint64_t)(layer - LOWER_LAYERS) * KEY_VALUE_WIDTH * ROW_WIDTH * 2};
+        multiply_plain_page(PAGE_F16_MATRIX, matrix, ROW_WIDTH, inside(normalized_row, (uint64_t)first_row * ROW_WIDTH * 4), KEY_VALUE_WIDTH, key_value_rows,
+            (uint32_t)rows);
+        finish_page_keys(layer, position, (uint32_t)rows);
+        copy_into_ring(key_value_rows, recent_keys_values[layer], position, rows);
     }
 }
 
@@ -6636,7 +6691,7 @@ static void append_page_heads(int layer, int memory, int position, int first_row
             const uint64_t row = (uint64_t)(half + slice);
             const uint32_t visible = (uint32_t)(memory == 3 ? end : end / 2);
             begin_operation(PAGE_ATTEND);
-            ATTACH_NUMBERS(0, (uint32_t)oldest, (uint32_t)(begin + slice), RECENT_ROWS, memory < 0 ? 0 : is_selected ? SELECTED_MEMORIES : visible,
+            ATTACH_NUMBERS(0, (uint32_t)oldest, (uint32_t)(begin + slice), RECENT_ROWS, memory < 0 ? 0 : is_selected ? count_places_for_rows(layer, begin + count) : visible,
                 memory < 0 || memory == 3 ? 1 : 2, is_selected);
             ATTACH(1, inside(query_rows, row * head_bytes), recent_keys_values[layer], memory < 0 ? recent_keys_values[layer] : long_memory_values[memory],
                 is_selected ? inside(chapter_memories, (row + (uint64_t)first_row) * 2048) : first_512_numbers, inside(head_outputs, row * head_bytes),
@@ -6660,8 +6715,8 @@ static void append_page_output(int layer, uint32_t rows)
         begin_operation(PAGE_HEAD_GROUPS_16 + (int)size);
         ATTACH_NUMBERS(0, heads_width / OUTPUT_GROUPS, OUTPUT_MIDDLE_WIDTH, count, 1, 1);
         ATTACH(1, attention_output_a[layer], page_output, middle);
-        attach_scratch(6144 + 1024 * size);
-        execute_groups(OUTPUT_MIDDLE_WIDTH / 64, (count + 63) / 64, OUTPUT_GROUPS, 128, 1);
+        attach_scratch(11264 + 1024 * size);
+        execute_groups(OUTPUT_MIDDLE_WIDTH / 128, (count + 63) / 64, OUTPUT_GROUPS, 128, 1);
         multiply_panels(SPLIT_MATRIX_16, middle_width, ROW_WIDTH, 4, attention_output_b[layer], middle, page_output, count);
         add_slices(ROW_WIDTH, 4, page_output, inside(layer_output, (uint64_t)first * ROW_WIDTH * 4), count, false);
     }
@@ -6692,9 +6747,7 @@ static void append_page_attention(int layer, int position, int first_row, int co
         attention_split, attention_norm[layer], rows);
     pack_page_rows(normalized_row, packed_rows, ROW_WIDTH, rows);
     multiply_page(layer, L_KEYS, key_value_matrix[layer], 16, normalized_row, key_value_rows, rows);
-    normalize_rows(NORMALIZE, key_value_rows, KEY_VALUE_WIDTH, key_value_norm[layer], key_value_rows, NOWHERE, rows);
-    turn_by_position(key_value_rows, HEAD_WIDTH, 1, position, 1, rows, false, rotation_speeds(layer));
-    reduce_precision(key_value_rows, KEY_VALUE_WIDTH, rows, 1);
+    finish_page_keys(layer, position, rows);
     if (writes_long_memory(layer))
         append_page_to_long_memory(layer, memory, position, count);
     multiply_page(layer, L_QUERY_A, query_matrix_a[layer], 8, normalized_row, short_query, rows);
@@ -6790,6 +6843,7 @@ static int find_start_of_user_message(int end)
 {
     const char *mark = "<tool_result>";
     int start = end - 1;
+    tool_message_start = end;
     while (start >= 0 && text_tokens[start] != USER)
         start--;
     if (start < 0)
@@ -6799,8 +6853,10 @@ static int find_start_of_user_message(int end)
         for (uint32_t i = 0; i < token_length[token]; i++) {
             if (token_text[token][i] != *mark)
                 return start > end - USER_MESSAGE_ROWS ? start : end - USER_MESSAGE_ROWS;
-            if (!*++mark)
+            if (!*++mark) {
+                tool_message_start = start;
                 return end;
+            }
         }
     }
     return start > end - USER_MESSAGE_ROWS ? start : end - USER_MESSAGE_ROWS;
@@ -6814,9 +6870,9 @@ static int decide_which_experts_to_bring(int layer, int rows, int position, int 
     const float cost_of_use = (is_lower ? 3 : 1) * 4e-6f / fmaxf(layer_importance[layer], 1e-12f);
     const float cost_of_expert = is_lower ? 20 * cost_of_use : 2;
     int count = 0;
-    if (!is_lower || is_quick_ingestion)
+    if (!is_lower || is_quick_ingestion || is_tool_output)
         for (int row = 0; row < rows; row++)
-            discard_minor_experts(names + 6 * row, weights + 6 * row);
+            discard_minor_experts(names + 6 * row, weights + 6 * row, is_lower && is_tool_output ? tool_minor_share * .001f / layer_importance[layer] : minor_share);
     memset(expert_importance, 0, sizeof expert_importance);
     for (int name = 0; name < EXPERTS_PER_LAYER; name++)
         expert_availability[name] = has_shelf_slot(layer * EXPERTS_PER_LAYER + name) ? PRESENT : ABSENT;
@@ -7163,10 +7219,17 @@ static int compute_first_chapter(int position, int rows, bool is_resumed, int *o
 }
 
 /* As in the model's own code only the last 128 rows of a text go through the upper layers, and see one another there and the long
-   memory of layer 20, which takes every row. Returns the number of pages. */
+   memory of layer 20, which takes every row; fewer, when a tool has said it. */
+static int find_first_upper_row(int rows)
+{
+    const int most = is_tool_output ? tool_upper_rows : HALF_PAGE_ROWS;
+    return rows > most ? rows - most : 0;
+}
+
+/* Returns the number of pages. */
 static int plan_pages(int position, int rows, bool is_last)
 {
-    const int first_upper_row = rows > HALF_PAGE_ROWS ? rows - HALF_PAGE_ROWS : 0;
+    const int first_upper_row = find_first_upper_row(rows);
     int count = 0, size;
     for (int layer = 0; layer < (is_last ? LAYERS : LOWER_LAYERS + 1); layer++)
         for (int row = layer > LOWER_LAYERS ? first_upper_row : 0; row < rows; row += size) {
@@ -7188,7 +7251,7 @@ static int plan_pages(int position, int rows, bool is_last)
 
 /* ---- the two parts of a page. The first one of the next page is sent ahead, so that the GPU has work while the processor chooses
    the experts of this one. */
-static void send_first_part(int number, int position, int first_upper_row, int bookmark_position)
+static void send_first_part(int number, int position, int first_upper_row, int first_hidden_row, int bookmark_position)
 {
     const typeof(page_plan[0]) *page = &page_plan[number];
     const int layer = page->layer, row = page->first_row, rows = page->row_count;
@@ -7200,6 +7263,10 @@ static void send_first_part(int number, int position, int first_upper_row, int b
     append_page_attention(layer, position + row, row, rows, !page->is_complete);
     if (page->is_complete)
         append_page_router(layer, position + row, row, rows, page->looks_ahead);
+    else if (is_tool_output && row + rows > first_hidden_row) {
+        const int from = first_hidden_row > row ? first_hidden_row : row;
+        foretell_upper_keys(from - row, position + from, row + rows - from);
+    }
     if (layer < LOWER_LAYERS && position + row + rows == bookmark_position)
         copy_page_into_bookmark(layer, bookmark_position);
     page_router_task[number % 2] = gpu_task;
@@ -7250,6 +7317,8 @@ static void begin_ingesting(int position, int rows)
 static void finish_ingesting(void)
 {
     is_ingesting_pages = false;
+    far_words_end = 0;   /* what is written has no far words, wherever it stands */
+    pages_are_written = false;
     memset(phrase_plans, 0, sizeof phrase_plans);
     current_layer = LAYERS;
     ticket_number = gpu_flag_value / 2 + 1;
@@ -7271,18 +7340,23 @@ static int ingest_chapters(int position, int rows, int text_end, bool is_resumed
         int offset = 0;
         chapter_limit = may_pause && others_are_generating() ? shared_chapter_limit : CHAPTER_ROWS;
         const int length = is_first ? compute_first_chapter(position, rows, is_resumed, &offset) : compute_chapter_length(end - position);
-        const int next = position + length, first_upper_row = length > HALF_PAGE_ROWS ? length - HALF_PAGE_ROWS : 0;
+        const int next = position + length, first_upper_row = find_first_upper_row(length);
         const bool is_last = next == end;
+        const int first_hidden_row = end - position - tool_upper_rows - RECENT_ROWS;   /* from here on later rows see those that stop at layer 20 */
         const int bookmark_position = !position && bookmark_end >= chapter_limit ? chapter_limit : position >= bookmark_end ? 0 : bookmark_end < next ? bookmark_end : next;
         plan_phrases(phrase_side, next, is_last ? 0 : compute_chapter_length(end - next));   /* where the last chapter's were */
         begin_ingesting(position, length);
         best_blocks_first_row = first_upper_row;
-        oldest_upper_row = is_first && !is_resumed && !first_upper_row ? 0 : position + first_upper_row;
+        if (is_tool_output)
+            oldest_upper_row = is_first && is_resumed ? position : 0;   /* the rows before them have keys, foretold or their own */
+        else
+            oldest_upper_row = is_first && !is_resumed && !first_upper_row ? 0 : position + first_upper_row;
         page_expert_task[0] = page_expert_task[1] = nil;
+        far_words_end = is_tool_output ? end - RECENT_ROWS : 0;
         const int page_count = plan_pages(position, length, is_last);
         for (int page = 0, sent = 0; page < page_count && !is_stopped; page++) {
             for (; sent < page_count && may_be_sent_ahead(sent, page); sent++)
-                send_first_part(sent, position, first_upper_row, bookmark_position);
+                send_first_part(sent, position, first_upper_row, first_hidden_row, bookmark_position);
             if (!page_plan[page].first_row) {
                 if (display_listener)
                     display_listener(display_listener_context, "prefill_display", position + length * page / page_count, text_end);
@@ -7321,6 +7395,7 @@ static void evaluate_many_rows(int position, int rows)
     const double begun = current_milliseconds();
     ensure_long_memory(position + rows);
     begin_ingesting(position, rows);
+    pages_are_written = true;
     best_blocks_first_row = 0;
     page_is_picture = false;
     select_page_buffers(0);
@@ -7867,7 +7942,9 @@ static bool ingest_tokens(int start, int end, bool is_resumed, bool may_pause)
         exact_ingestion_end = exact_token_count < end ? exact_token_count : end;
         while (ds4_whole && exact_ingestion_end < end && text_tokens[exact_ingestion_end] != USER)
             exact_ingestion_end++;
+        is_tool_output = tool_message_start <= position + 3 && !ds4_aside && !picture_count && position >= exact_ingestion_end;
         position = ingest_chapters(position, end - position - 2, end, goes_on, may_pause);
+        is_tool_output = false;
         if (position < 0) {
             keep_interrupted_text(start, end, is_resumed, may_pause);
             return false;

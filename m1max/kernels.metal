@@ -304,8 +304,8 @@ kernel void multiply_rows_in_tiles(constant uint *shape [[buffer(0)]], device co
     const uint inputs = shape[0], outputs = shape[1], line = (lane & 16) >> 2 | (lane & 6) >> 1, column = (lane & 8) >> 1 | (lane & 1) << 1;
     const uint at = (line >> 1) * 8 + (line & 1) * 4, last_row = ROWS - 1;
     device const uchar *first_line = matrix + (group.x * 32 + line) * FOUR_BIT_ROW(inputs);
-    simdgroup_float8x8 sums[4];
-    EACH(i, 4) sums[i] = make_filled_simdgroup_matrix<float, 8>(0.0f);
+    simdgroup_half8x8 sums[4];   /* fewer joules than in floats, see multiply_panel */
+    EACH(i, 4) sums[i] = simdgroup_half8x8(0.0h);
     _Pragma("clang loop unroll(disable)")
     for (uint block = team; block < inputs / 32; block += 4) {
         const half4 a = *(device const half4 *)(x + min(column, last_row) * inputs + 32 * block + at);
@@ -330,7 +330,7 @@ kernel void multiply_rows_in_tiles(constant uint *shape [[buffer(0)]], device co
             }
         }
     }
-    EACH(i, 4) found[i * 128 + team * 32 + lane] = float2(sums[i].thread_elements()[0], sums[i].thread_elements()[1]);
+    EACH(i, 4) found[i * 128 + team * 32 + lane] = float2(float(sums[i].thread_elements()[0]), float(sums[i].thread_elements()[1]));
     WAIT_FOR_GROUP;
     if (column > last_row)
         return;
@@ -444,9 +444,11 @@ kernel void pack_columns(constant uint2 &shape [[buffer(0)]], device const float
     to[1] = square[member / 8][member % 8 * 2 + 1];
 }
 
-/* 64 outputs for a panel of COLUMNS rows. The product is a part of the sum when the matrix is cut into slices; or the rounded result; or the
-   middle of the two output matrices, for one of eight groups of heads, as columns in half precision. group: the outputs, the slice and the
-   panel; for heads the outputs, the panel and the group of heads. */
+/* 128 outputs for a panel of COLUMNS rows: every thread unpacks one row of the matrix, every team adds up 32 of them for all rows. The product is a
+   part of the sum when the matrix is cut into slices; or the rounded result; or the middle of the two output matrices, for one of eight groups of
+   heads, as columns in half precision. group: the outputs, the slice and the panel; for heads the outputs, the panel and the group of heads.
+   THE SUMS STAND IN HALF PRECISION: .85 of the joules of sums in floats, and the GPU has so many watts and no more. They lose 1e-4 of the squares,
+   the four bits of the matrix a hundred times that. */
 struct PanelShape {
     int inputs, outputs, rows, is_rounded, slices;
 };
@@ -455,30 +457,28 @@ template <int COLUMNS, PanelResult RESULT>
 kernel void multiply_panel(constant PanelShape &shape [[buffer(0)]], device const uchar *matrix [[buffer(1)]], device const half *x [[buffer(2)]],
     device float *y [[buffer(3)]], threadgroup half *room [[threadgroup(0)]], THREAD)
 {
-    constexpr int SQUARES = COLUMNS / 16, WEIGHTS_ROW = 40;
+    constexpr int OUTPUTS = 128, SQUARES = COLUMNS / 8, WEIGHTS_ROW = 40;
     const int inputs = shape.inputs, outputs = shape.outputs, blocks = inputs / 32, slices = RESULT == PART ? shape.slices : 1;
     const int slice = RESULT == PART ? group.y : 0, panel = RESULT == HEAD_GROUP ? group.y : group.z;
-    const int first_block = blocks * slice / slices, end = blocks * (slice + 1) / slices;
-    const int first_output = group.x * 64, output = member / 2, word = member % 2 * 2, lower = team / 2, right = team % 2;
+    const int first_block = blocks * slice / slices, end = blocks * (slice + 1) / slices, first_output = group.x * OUTPUTS;
     const int number = member / 4, column = member % 4 * (COLUMNS / 4);
-    threadgroup half *weights = room, *columns = room + 64 * WEIGHTS_ROW;
+    threadgroup half *weights = room, *columns = room + OUTPUTS * WEIGHTS_ROW;
     if (RESULT == HEAD_GROUP) {
         matrix += group.z * 1024 * FOUR_BIT_ROW(4096);
         x += (panel * HEADS * HEAD_WIDTH + group.z * 4096) * 64;
     } else {
         x += panel * inputs * 64;
     }
-    device const uchar *line = matrix + (first_output + output) * FOUR_BIT_ROW(inputs);
-    simdgroup_float8x8 sums[4][SQUARES];
-    EACH(i, 4) EACH(j, SQUARES) sums[i][j] = simdgroup_float8x8(0.0f);
-    uint codes[2];
+    device const uchar *line = matrix + (first_output + member) * FOUR_BIT_ROW(inputs);
+    simdgroup_half8x8 sums[4][SQUARES];
+    EACH(i, 4) EACH(j, SQUARES) sums[i][j] = simdgroup_half8x8(0.0h);
+    uint4 codes = uint4(((device const packed_uint4 *)line)[first_block]);
     half scale = decode_scale(line[inputs / 2 + first_block]);
-    EACH(i, 2) codes[i] = ((device const uint *)line)[4 * first_block + word + i];
     for (int block = first_block; block < end; block++) {
-        EACH(i, 2) {
+        EACH(i, 4) {
             half2 pairs[4];
             EACH(k, 4) pairs[k] = (as_type<half2>((codes[i] >> (4 * k) & 0x000f000fu) | 0x64006400u) - half2(1032.h)) * scale;
-            threadgroup half4 *eight = (threadgroup half4 *)(weights + output * WEIGHTS_ROW + (word + i) * 8);
+            threadgroup half4 *eight = (threadgroup half4 *)(weights + member * WEIGHTS_ROW + i * 8);
             eight[0] = half4(pairs[0].x, pairs[1].x, pairs[2].x, pairs[3].x);
             eight[1] = half4(pairs[0].y, pairs[1].y, pairs[2].y, pairs[3].y);
         }
@@ -487,24 +487,27 @@ kernel void multiply_panel(constant PanelShape &shape [[buffer(0)]], device cons
                 *(device const half4 *)(x + (32 * block + number) * 64 + column + 4 * i);
         WAIT_FOR_GROUP;
         if (block + 1 < end) {   /* the next block is on its way while this one is multiplied */
-            EACH(i, 2) codes[i] = ((device const uint *)line)[4 * (block + 1) + word + i];
+            codes = uint4(((device const packed_uint4 *)line)[block + 1]);
             scale = decode_scale(line[inputs / 2 + block + 1]);
         }
         for (int k = 0; k < 32; k += 8) {
             simdgroup_half8x8 a[4], b[SQUARES];
-            EACH(i, 4) simdgroup_load(a[i], weights + (32 * lower + 8 * i) * WEIGHTS_ROW + k, WEIGHTS_ROW);
-            EACH(j, SQUARES) simdgroup_load(b[j], columns + k * COLUMNS + 8 * (right * SQUARES + j), COLUMNS);
+            EACH(i, 4) simdgroup_load(a[i], weights + (32 * team + 8 * i) * WEIGHTS_ROW + k, WEIGHTS_ROW);
+            EACH(j, SQUARES) simdgroup_load(b[j], columns + k * COLUMNS + 8 * j, COLUMNS);
             EACH(i, 4) EACH(j, SQUARES) simdgroup_multiply_accumulate(sums[i][j], a[i], b[j], sums[i][j]);
         }
         WAIT_FOR_GROUP;
     }
     EACH(i, 4) EACH(j, SQUARES) {
-        const int row = first_output + 32 * lower + 8 * i, to_column = 8 * (right * SQUARES + j);
-        const simdgroup_float8x8 square = RESULT == PART ? sums[i][j] : in_16_bits(sums[i][j]);
+        const int row = first_output + 32 * team + 8 * i;
+        simdgroup_float8x8 square;
+        EACH(k, 2) square.thread_elements()[k] = float(sums[i][j].thread_elements()[k]);
+        if (RESULT != PART)
+            square = in_16_bits(square);
         if (RESULT == HEAD_GROUP)
-            simdgroup_store(in_halves(square), (device half *)y + (panel * 8192 + group.z * 1024 + row) * 64 + to_column, 64);
+            simdgroup_store(in_halves(square), (device half *)y + (panel * 8192 + group.z * 1024 + row) * 64 + 8 * j, 64);
         else
-            simdgroup_store(square, y + ((panel * slices + slice) * 64 + to_column) * outputs + row, outputs, ulong2(0, 0), true);
+            simdgroup_store(square, y + ((panel * slices + slice) * 64 + 8 * j) * outputs + row, outputs, ulong2(0, 0), true);
     }
 }
 KERNEL(whole_matrix_16, multiply_panel<16, WHOLE>)
@@ -1155,10 +1158,10 @@ kernel void hide_later_places(constant uint2 &from [[buffer(0)]], device float *
 }
 
 kernel void hide_memories(constant uint &places [[buffer(0)]], device float *scores [[buffer(1)]], device const uint *hidden [[buffer(2)]],
-    uint i [[thread_position_in_grid]])
+    uint2 at [[thread_position_in_grid]])   /* for one row, or for the rows of a long quotation */
 {
-    if (hidden[i] < places)
-        scores[hidden[i]] = -INFINITY;
+    if (hidden[at.x] < places)
+        scores[at.y * places + hidden[at.x]] = -INFINITY;
 }
 
 /* ---- in a long conversation layer 20 keeps its 2,048 best blocks of eight places, and the layers above it search only in these. The
@@ -1209,9 +1212,11 @@ kernel void score_inside_blocks(constant Search *searches [[buffer(0)]], device 
 }
 
 kernel void hide_inside_blocks(device uint *scores [[buffer(0)]], device const uint *blocks [[buffer(1)]], device const uint *hidden [[buffer(2)]],
-    uint i [[thread_position_in_grid]])
+    uint2 at [[thread_position_in_grid]])
 {
-    const uint block = hidden[i] / 8;
+    const uint i = at.x, block = hidden[i] / 8;
+    blocks += at.y * BEST_BLOCKS;
+    scores += at.y * BLOCK_SCORES;
     uint low = 0, high = BEST_BLOCKS;
     while (low < high) {
         const uint middle = (low + high) / 2;
