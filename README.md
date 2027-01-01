@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="m1max/pictures/top.webp" width="100%" alt="A whale of glass swims out of a MacBook. DeepSeek V4.1 Flash 1214: 263 GB on disk, 64 GB of RAM. Writes 40 to 45 tokens a second, reads 250 tokens a second, fixed 14 of 15 bugs (the full model: 14), 1,000,000 tokens of context.">
+  <img src="m1max/pictures/top.webp" width="100%" alt="A whale of glass swims out of a MacBook. DeepSeek V4.1 Flash 1214: 263 GB on disk, 64 GB of RAM. Writes 40 to 45 tokens a second, reads 250 tokens a second, fixed 27 of 32 bugs (the full model: 29), 1,000,000 tokens of context.">
 </p>
 
 # ds4-m1
@@ -8,7 +8,7 @@
 
 | | |
 | --- | --- |
-| **Fixes bugs** | 14 of 15 new bug reports from open-source projects. The full-size model fixed 14 of 15. |
+| **Fixes bugs** | 27 of 32 new bug reports from open-source projects. The full-size model fixed 29 of 32. |
 | **Speed** | writes 40–45 tokens per second, reads about 250 tokens per second |
 | **Context** | up to 1,000,000 tokens, about 2,000 pages of text or code |
 | **Endless loops** | None in more than 400 test sessions with 1.3 million generated tokens. |
@@ -48,12 +48,12 @@ Say what you want in plain words, for example: *"The export button does nothing 
 To fit into 64 GB, the model had to be made smaller. We compared the small version on a Mac with the full-size model in the cloud ([OpenCode Go](https://opencode.ai/go)):
 
 <p align="center">
-  <img src="m1max/pictures/evals.webp" width="100%" alt="New bug reports fixed: this version 14 of 15, full model 14 of 15. Rules kept after 56,000 tokens: this version 196 of 198, full model 197 of 198. Unusual instructions followed: this version 112 of 118, full model 122 of 130.">
+  <img src="m1max/pictures/evals.webp" width="100%" alt="New bug reports fixed: this version 27 of 32, full model 29 of 32. Rules kept after 56,000 tokens: this version 196 of 198, full model 197 of 198. Unusual instructions followed: this version 112 of 118, full model 122 of 130.">
 </p>
 
-- **Bug reports:** 15 real bugs from open-source projects, fixed by the authors after the model came out. The authors' own tests decided whether a model had fixed a bug.
+- **Bug reports:** 32 real bugs from open-source projects, fixed by the authors after the model came out. The authors' own tests decided whether a model had fixed a bug.
 - **Rules in a long chat:** ten chats with 20 rules at the start, then 56,000 tokens of other text, then a coding request.
-- **Time per bug report, on average:** this version on a Mac 2.7 minutes, the full model in the cloud 2.6 minutes.
+- **Time per bug report, on average:** this version on a Mac 3.4 minutes, the full model in the cloud 3.7 minutes.
 
 ## How does this version compare with other small versions?
 
@@ -66,7 +66,7 @@ To fit into 64 GB, the model had to be made smaller. We compared the small versi
 **Choose this version** if you have a Mac with 64 GB. This version is
 
 - closer to the full model than 15 of the 17 other versions of similar or smaller size, SAGE REXL3 1.55 for 128 GB included
-- proven at work: 14 of 15 real bugs fixed
+- proven at work: 27 of 32 real bugs fixed
 - complete: one command installs the model, a coding agent and a server
 
 **Choose another version** if you have
@@ -107,13 +107,14 @@ To fit into 64 GB, the model had to be made smaller. We compared the small versi
 
 **1 January 2027**
 
-- **Faster server:** a program that does not choose a thinking level gets level 25 instead of 75. Fixing a bug takes about 45% less time.
-- **Tested with 980,000 tokens in memory:** the model found all six hidden code words.
+- **Long conversations take 72% less memory:** 0.2 GB instead of 0.6 GB for 200,000 tokens. The answers do not change.
+- **Writing is about 5% faster.**
+- **Faster server:** programs that do not choose a thinking level get level 25 instead of 75. Fixing a bug takes about 45% less time.
 
 **31 December 2026**
 
-- **Faster at fixing bugs:** the model thinks less before it acts. Bugs are fixed as often as before, in about 30% less time.
-- **Longer conversations:** up to 1,000,000 tokens, without any setting.
+- **Faster at fixing bugs:** the model thinks less before it acts. Bugs are fixed as often, in about 30% less time.
+- **Longer conversations:** up to 1,000,000 tokens.
 
 [All changes](m1max/CHANGES.md)
 

@@ -25,15 +25,15 @@ Measured in whole coding sessions on an M1 Max with 64 GB, December 2026:
 
 ### Bug fixing
 
-Two models got 15 reports about real bugs in open-source projects. The authors fixed the bugs after the release of the model, so neither model could know the answers. Every report described the problem in a few sentences, for example: *"When a Markdown file was saved as UTF-8 with a byte order mark, the command line tool shows its first heading as a paragraph with an invisible character in front. […] The tool should drop one such mark at the very beginning."* Both models worked in the ds4 coding agent, each with its default settings, and had one attempt per report. A bug counts as fixed when the tests written by the project's authors pass. Neither model saw those tests.
+Two models got 32 reports about real bugs in open-source projects. The authors fixed the bugs after the release of the model, so neither model could know the answers. Every report described the problem in a few sentences, for example: *"When a Markdown file was saved as UTF-8 with a byte order mark, the command line tool shows its first heading as a paragraph with an invisible character in front. […] The tool should drop one such mark at the very beginning."* Both models worked in the ds4 coding agent, each with its default settings, and had one attempt per report. A bug counts as fixed when the tests written by the project's authors pass. Neither model saw those tests.
 
 | | This version on a 64 GB Mac | Full model through OpenCode Go |
 | --- | --- | --- |
-| Bugs fixed | **14 of 15** | **14 of 15** |
+| Bugs fixed | **27 of 32** | **29 of 32** |
 
-- **Time per report, on average:** this version on a Mac 2.7 minutes, the full model in the cloud 2.6 minutes. The limit was 10 minutes.
-- **Amount of text:** the full model wrote about 3 times as much as this version per report.
-- **How sure is the result?** 15 reports show large differences only. A repeated test could easily end with one or two bugs more or fewer for either model. We also used these reports to choose the starting level of thinking for this version (level 25), so new reports may give a slightly lower number.
+- **Time per report, on average:** this version on a Mac 3.4 minutes, the full model in the cloud 3.7 minutes. The limit was 10 minutes. This version ran out of time on three reports, the full model on one.
+- **Amount of text:** the full model wrote about 2.6 times as much as this version per report.
+- **How sure is the result?** 32 reports show large differences only. A repeated test could easily end with two bugs more or fewer for either model. We had used 15 of the 32 reports to choose the starting level of thinking for this version (level 25): 14 of these 15 were fixed, and 13 of the 17 reports that came later.
 
 ### Rules in a long conversation
 
