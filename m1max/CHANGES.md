@@ -2,9 +2,16 @@
 
 To update: `git pull`, then `make deepseek-setup`. Only new or changed model files are downloaded.
 
-## 1 January 2027: reads files and command output 30% faster
+## 1 January 2027: the agent starts faster
 
-- **Files, test results and other command output:** about 330 instead of 255 tokens per second. The model only looks up most of this text later. For such text the engine now leaves out more of the parts that hardly matter. In three recorded bug fixes with 4,963 generated tokens, the model's choice of words did not change measurably.
+- **First start in about 3 seconds instead of 17.** Until now ds4-agent read its own instructions (about 2,000 tokens) when it started for the first time and after every update. The model's memory of these instructions now comes with the model files: one new file of 39 MB, which `make deepseek-setup` downloads.
+- **Changing the thinking level no longer costs 17 seconds.** Each of the thinking levels 25, 50, 75 and 100 has its own stored start.
+- **`--skip-negligible off` reads files and command output in full again.** After the update of 1 January that made reading faster, this option still left out parts of such text.
+- **Tested on 20 bug reports written by a user** (the cases of pull request 6: dulwich, markdown-it-py, peewee, pyparsing and sqlglot; each fix is judged by a test the model never sees): 20 of 20 fixed, 149 seconds per bug on an M1 Max with 64 GB.
+
+## 1 January 2027: reads files and command output 25% faster
+
+- **Files, test results and other command output:** about 320 instead of 255 tokens per second, measured over 332 reads in 20 bug fixes. The model only looks up most of this text later. For such text the engine now leaves out more of the parts that hardly matter. In three recorded bug fixes with 4,963 generated tokens, the model's choice of words did not change measurably.
 - **Reading needs less energy.** The GPU may only draw a limited number of watts, and that limits its speed. The engine now adds up in half precision while it reads, which takes 15% less energy per multiplication.
 - **Fixed:** when the model wrote a longer passage a second time, it could still look at the first copy. That made endless loops more likely.
 - **One new model file of 121 MB,** which `make deepseek-setup` downloads.

@@ -7942,7 +7942,7 @@ static bool ingest_tokens(int start, int end, bool is_resumed, bool may_pause)
         exact_ingestion_end = exact_token_count < end ? exact_token_count : end;
         while (ds4_whole && exact_ingestion_end < end && text_tokens[exact_ingestion_end] != USER)
             exact_ingestion_end++;
-        is_tool_output = tool_message_start <= position + 3 && !ds4_aside && !picture_count && position >= exact_ingestion_end;
+        is_tool_output = tool_message_start <= position + 3 && !ds4_aside && !picture_count && position >= exact_ingestion_end && !ingest_with_every_expert;
         position = ingest_chapters(position, end - position - 2, end, goes_on, may_pause);
         is_tool_output = false;
         if (position < 0) {
@@ -8492,6 +8492,8 @@ static int synchronize_text(ds4_session *session, const ds4_tokens *tokens, char
         return explain_failure(message, message_room, "nothing to read");
     if (!extend_long_memory(length))
         return explain_failure(message, message_room, "this Mac has no memory left for a text of %d tokens", length);
+    if (!text_length)
+        ds4_session_restore_system(session, tokens, false);
     int common = ds4_session_common_prefix(session, tokens), page_end = ds4_session_interior(session, common, length);
     if (page_end == length) {
         ds4_session_rewind(session, length);
@@ -9154,6 +9156,47 @@ int ds4_session_load_payload(ds4_session *session, FILE *file, uint64_t bytes, c
         pending_exit_probability = exit;
     }
     return 0;
+}
+
+/* Optional, system-only post-prefill states from this pack. The payload is the usual session payload.
+   A different prompt, effort, or mode falls through to the normal read. Never take a user's turn from disk here. */
+bool ds4_session_restore_system(ds4_session *session, const ds4_tokens *tokens, bool exact)
+{
+    OWN_GPU(session);
+    if (picture_count || steering_strength || curved_strength || user_attention_strength || user_expert_strength)
+        return false;
+    char path[1200], why[160];
+    snprintf(path, sizeof path, "%s/taught/system-r%d.bin", model_folder, DS4_SYSTEM_READ_AS);
+    FILE *file = fopen(path, "rb");
+    if (!file)
+        return false;
+    uint64_t bytes;
+    bool restored = false;
+    while (fread(&bytes, sizeof bytes, 1, file) == 1) {
+        uint32_t header[8];
+        const off_t start = ftello(file);
+        if (start < 0 || bytes < sizeof header || bytes > (uint64_t)(INT64_MAX - start) ||
+            fread(header, sizeof header, 1, file) != 1)
+            break;
+        const uint32_t n = header[SAVED_LENGTH];
+        if (header[0] != SAVED_FILE_SIGNATURE || header[1] != PACKED_VERSION ||
+            header[SAVED_VOCABULARY] != VOCABULARY_SIZE || !n || n > sizeof payload_copy_buffer / 4 ||
+            header[SAVED_LIVE] != 1 || header[SAVED_NEXT_TOKEN] || header[SAVED_EXIT_START] ||
+            header[SAVED_OWN_START] != n || bytes != compute_saved_size(n, true, MEMORY_VALUE_BYTES + MEMORY_KEY_BYTES))
+            break;
+        if (n <= (uint32_t)tokens->len && (!exact || n == (uint32_t)tokens->len) &&
+            fread(payload_copy_buffer, 4, n, file) == n && !memcmp(payload_copy_buffer, tokens->v, 4 * (size_t)n)) {
+            if (!fseeko(file, start, SEEK_SET))
+                restored = !ds4_session_load_payload(session, file, bytes, why, sizeof why);
+            if (!restored)
+                ds4_session_invalidate(session);
+            break;
+        }
+        if (fseeko(file, start + (off_t)bytes, SEEK_SET))
+            break;
+    }
+    fclose(file);
+    return restored;
 }
 
 /* ---- a copy that lies aside while the conversation goes on */

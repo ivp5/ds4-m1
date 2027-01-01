@@ -170,7 +170,6 @@ typedef struct {
     bool chatlog_needs_prompt;
     char *cache_dir;
     bool mixed_weights;
-    char *sysprompt_path;
     char session_sha[41];
     char *session_title;
     uint64_t session_created_at;
@@ -5920,15 +5919,27 @@ static int agent_worker_sync_tokens(agent_worker *w, const ds4_tokens *tokens,
     return rc;
 }
 
-/* Start a new session at the system/tool prompt.  A fixed sysprompt.kv
- * checkpoint avoids paying this prefill cost repeatedly, but only when the
- * rendered prompt text still matches the file.  The same fixed path is shared
- * by Flash and Pro; agent_kv_load_path() checks the model id, so switching
- * model families rebuilds this cache instead of restoring incompatible KV. */
-
-#define AGENT_READ_AS 4
+#define AGENT_READ_AS DS4_SYSTEM_READ_AS
 extern bool ds4_whole;
 static char *agent_sysprompt_stored(agent_worker *w, int read_as);
+static bool agent_restore_system(agent_worker *w, const char *path, const ds4_tokens *sys,
+                                 const char *text, size_t bytes) {
+    char why[160];
+    if (ds4_session_restore_system(w->session, sys, true)) {
+        agent_trace(w, "sysprompt kv hit packaged tokens=%d", sys->len);
+        return true;
+    }
+    if (!path || !agent_kv_load_path(w, path, NULL, text, bytes, NULL, NULL, why, sizeof why))
+        return false;
+    const ds4_tokens *held = ds4_session_tokens(w->session);
+    if (!held || held->len != sys->len || !ds4_tokens_starts_with(held, sys)) {
+        ds4_session_invalidate(w->session);
+        return false;
+    }
+    agent_trace(w, "sysprompt kv hit file=%s tokens=%d", path, sys->len);
+    return true;
+}
+
 static bool agent_worker_reset_to_sysprompt(agent_worker *w, char *err, size_t err_len) {
     if (w->mixed_weights) ds4_session_invalidate(w->session);
     agent_images_free(&w->images);
@@ -5943,36 +5954,26 @@ static bool agent_worker_reset_to_sysprompt(agent_worker *w, char *err, size_t e
         return false;
     }
 
-    bool loaded = false;
-    char load_err[160] = {0};
-    if (w->sysprompt_path) {
-        loaded = agent_kv_load_path(w, w->sysprompt_path, NULL,
-                                    text, text_len, &w->transcript,
-                                    NULL,
-                                    load_err, sizeof(load_err));
-        if (loaded) {
-            agent_trace(w, "sysprompt kv hit file=%s tokens=%d",
-                        w->sysprompt_path, w->transcript.len);
-        }
-    }
-
+    char *checkpoint = agent_sysprompt_stored(w, AGENT_READ_AS);
+    const bool loaded = agent_restore_system(w, checkpoint, &sys, text, text_len);
+    ds4_tokens_free(&w->transcript);
+    ds4_tokens_copy(&w->transcript, &sys);
     if (!loaded) {
-        if (w->sysprompt_path)
+        if (checkpoint)
             agent_publish_system_status(w, "Updating system prompt cache...");
-        ds4_tokens_free(&w->transcript);
-        ds4_tokens_copy(&w->transcript, &sys);
         ds4_whole = true;
         const int unread = agent_worker_sync_tokens(w, &w->transcript, &w->images, true, err, err_len);
         ds4_whole = false;
         if (unread != 0) {
+            free(checkpoint);
             free(text);
             ds4_tokens_free(&sys);
             return false;
         }
-        if (w->sysprompt_path) {
+        if (checkpoint) {
             char save_err[160] = {0};
             char ignored_sha[41];
-            if (!agent_kv_save_path(w, w->sysprompt_path, &w->transcript,
+            if (!agent_kv_save_path(w, checkpoint, &w->transcript,
                                     "agent-system", ignored_sha,
                                     NULL, 0,
                                     save_err, sizeof(save_err)))
@@ -5991,7 +5992,7 @@ static bool agent_worker_reset_to_sysprompt(agent_worker *w, char *err, size_t e
                 }
             } else {
                 agent_trace(w, "sysprompt kv stored file=%s tokens=%d",
-                            w->sysprompt_path, w->transcript.len);
+                            checkpoint, w->transcript.len);
                 for (int older = 0; older < AGENT_READ_AS; older++) {
                     char *path = agent_sysprompt_stored(w, older);
                     unlink(path);
@@ -6001,6 +6002,7 @@ static bool agent_worker_reset_to_sysprompt(agent_worker *w, char *err, size_t e
         }
     }
 
+    free(checkpoint);
     w->user_activity = false;
     w->mixed_weights = false;
     w->session_dirty = false;
@@ -9617,6 +9619,11 @@ static char *agent_sysprompt_stored(agent_worker *w, int read_as) {
     if (read_as) snprintf(way, sizeof way, "-r%d", read_as);
     agent_buf_puts(&name, "sysprompt");
     agent_buf_puts(&name, way);
+    const ds4_think_mode mode = effective_think_mode(w->cfg);
+    if (read_as >= 4 && mode != DS4_USUAL_THINK_MODE && ds4_engine_is_deepseek41(w->engine)) {
+        agent_buf_puts(&name, "-think");
+        agent_buf_puts(&name, ds4_think_mode_name(mode));
+    }
     agent_buf_puts(&name, ds4_e5b_cache_tag());
     if (batch_on) agent_buf_puts(&name, "-batch");
     if (ds4_engine_has_vision(w->engine)) agent_buf_puts(&name, "-vision");
@@ -9625,7 +9632,6 @@ static char *agent_sysprompt_stored(agent_worker *w, int read_as) {
     free(name.ptr);
     return path;
 }
-static char *agent_sysprompt_path(agent_worker *w) { return agent_sysprompt_stored(w, AGENT_READ_AS); }
 
 static bool agent_e5b_pending(void) {
     return agent_e5b_wanted[0][0] || agent_e5b_wanted[1][0];
@@ -9646,8 +9652,6 @@ static void agent_e5b_apply(agent_worker *w) {
         w->mixed_weights=true;
         ds4_session_reproject(w->session);
     }
-    free(w->sysprompt_path);
-    w->sysprompt_path = agent_sysprompt_path(w);
     agent_wake(w);
 }
 
@@ -9717,8 +9721,6 @@ static void agent_vision_apply(agent_worker *w) {
         agent_publishf(w, "\nvision stays off: %s\n", error);
         return;
     }
-    free(w->sysprompt_path);
-    w->sysprompt_path = agent_sysprompt_path(w);
     agent_vision_note = on ? "on" : "off";
     agent_wake(w);
 }
@@ -12483,6 +12485,21 @@ static void worker_apply_requested_think(agent_worker *w) {
     ds4_tokens_free(&next);
     w->cfg->gen.think_mode = mode;
     agent_apply_model_sampling_defaults(w->engine, &w->cfg->gen);
+    if (changed && !w->mixed_weights) {
+
+        ds4_tokens sys = {0};
+        agent_worker_build_cached_prefix(w, &sys);
+        if (ds4_tokens_starts_with(&w->transcript, &sys)) {
+            char *path = agent_sysprompt_stored(w, AGENT_READ_AS);
+            size_t bytes = 0;
+            char *text = ds4_kvstore_render_tokens_text(w->engine, &sys, &bytes);
+            if (text)
+                agent_restore_system(w, path, &sys, text, bytes);
+            free(text);
+            free(path);
+        }
+        ds4_tokens_free(&sys);
+    }
     w->session_dirty |= changed;
     w->status.ctx_used = w->transcript.len;
     agent_wake(w);
@@ -14144,7 +14161,6 @@ static int agent_worker_init(agent_worker *w, ds4_engine *engine, agent_config *
         .cancel_privdata = w,
     };
     w->web = ds4_web_create(&web_cfg);
-    w->sysprompt_path = agent_sysprompt_path(w);
     if (cfg->gen.trace_path && cfg->gen.trace_path[0]) {
         w->trace = fopen(cfg->gen.trace_path, "ab");
         if (!w->trace) {
@@ -14176,7 +14192,6 @@ static void agent_worker_free(agent_worker *w) {
     agent_images_free(&w->images);
     chatlog_close(&w->chatlog);
     free(w->cache_dir);
-    free(w->sysprompt_path);
     free(w->session_title);
     free(w->legacy_session_path_to_delete);
     free(w->queued_user_drain_text);
