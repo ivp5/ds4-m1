@@ -138,8 +138,11 @@ with their original seed using the following command.
 Model errors, bad fixes and timeouts are outcomes. Never use recovery to retry
 them. If stock (A) exits or times out before readiness, the runner records
 startup separately, charges 900 seconds with zero post-ready time and finishes
-the pair in its frozen order. A LessThink (B) startup failure or identity
-mismatch blocks that freeze. Investigate it before preparing a new comparison.
+the pair in its frozen order. A LessThink (B) startup failure, startup timeout
+or identity mismatch blocks that freeze. If the runner stops after saving
+the failure but before writing `blocked.json`, both `run` and `resume`
+restore the block from the saved result and leave the pair in place.
+Investigate the failure before preparing a new comparison.
 
 ```sh
 "$PY" -B "$B/runner.py" review-export --state "$S" --review-file "$S/review.json" \

@@ -1,5 +1,7 @@
 """Unscored runner fixtures. No model, network or platform sandbox is used."""
+from contextlib import contextmanager
 import io
+from itertools import product
 import json
 from pathlib import Path
 import tarfile
@@ -136,11 +138,12 @@ class AttemptTests(unittest.TestCase):
         self.assertEqual(saved['charged_seconds'], 900)
         self.assertTrue((self.state / 'blocked.json').exists())
 
-    def check_startup_pair(self, arms, status, failed_arm='A'):
+    @contextmanager
+    def startup_pair(self, state, arms, status, failed_arm):
         manifest = self.root / 'manifest.json'
         manifest.write_text('{}')
         for phase in ('preflight', 'warmup'):
-            runner.atomic_json(self.state / (phase + '.json'),
+            runner.atomic_json(state / (phase + '.json'),
                                {'manifest_sha256': runner.integrity.digest(manifest)})
         attempts = [dict(self.attempt, arm=arm) for arm in arms]
         self.data.update(tasks=[self.task], attempts=attempts, python_environment={},
@@ -161,6 +164,10 @@ class AttemptTests(unittest.TestCase):
              patch.object(runner, 'initialise_git'), patch.object(runner, 'execute_agent', side_effect=agent), \
              patch.object(runner, 'test_tree', return_value=['passed', 'passed']) as grade, \
              patch.object(runner.time, 'monotonic', self.clock.monotonic):
+            yield calls, grade
+
+    def check_startup_pair(self, arms, status, failed_arm='A'):
+        with self.startup_pair(self.state, arms, status, failed_arm) as (calls, grade):
             if failed_arm == 'B':
                 with self.assertRaisesRegex(RuntimeError, status):
                     runner.run_pairs(self.root, self.state)
@@ -198,6 +205,37 @@ class AttemptTests(unittest.TestCase):
 
     def test_edited_startup_failure_blocks_recovery(self):
         self.check_startup_pair('BA', 'startup_failure', failed_arm='B')
+
+    def test_saved_edited_startup_failure_survives_interruption(self):
+        atomic_json = runner.atomic_json
+
+        def interrupt_after_receipt(path, value):
+            atomic_json(path, value)
+            if path.name == 'result.json' and value.get('arm') == 'B':
+                raise InterruptedError('injected interruption')
+
+        failures = ('startup_failure', 'startup_timeout', 'identity_failure')
+        for arms, status, recovery in product(('AB', 'BA'), failures, (None, 'external interruption')):
+            with self.subTest(arms=arms, status=status, recovery=recovery):
+                state = self.base / f'{arms}-{status}-{bool(recovery)}'
+                state.mkdir()
+                with self.startup_pair(state, arms, status, 'B') as (calls, _):
+                    with patch.object(runner, 'atomic_json', side_effect=interrupt_after_receipt):
+                        with self.assertRaisesRegex(InterruptedError, 'injected interruption'):
+                            runner.run_pairs(self.root, state)
+                    block = state / 'blocked.json'
+                    receipt = state / 'attempts/01-case-B/result.json'
+                    before = receipt.read_bytes()
+                    self.assertEqual(json.loads(before)['reason'], status)
+                    self.assertFalse(block.exists())
+                    with self.assertRaisesRegex(RuntimeError, 'blocks this comparison'):
+                        runner.run_pairs(self.root, state, recover=recovery)
+                    self.assertEqual(calls, ['A', 'B'] if arms == 'AB' else ['B'])
+                    self.assertEqual(json.loads(block.read_text())['attempt'], '01-case-B')
+                    self.assertEqual(receipt.read_bytes(), before)
+                    self.assertTrue((state / 'running.json').is_file())
+                    self.assertFalse((state / 'attempts.jsonl').exists())
+                    self.assertFalse((state / 'interruptions').exists())
 
 
 class IdentityProtocolTests(unittest.TestCase):
@@ -284,17 +322,37 @@ class PairTests(unittest.TestCase):
         self.assertFalse((self.state / 'warmup').exists())
         self.assertFalse((self.state / 'running.json').exists())
 
+    def test_mismatched_receipt_prevents_recovery(self):
+        runner.atomic_json(self.state / 'running.json', self.attempts[1])
+        path = self.state / 'attempts/01-case-B/result.json'
+        path.parent.mkdir(parents=True)
+        runner.atomic_json(path, dict(self.attempts[1], seed=42, reason='pass'))
+        with self.assertRaisesRegex(ValueError, 'does not match'):
+            runner.recover_pair(self.state, 'interruption')
+        self.assertTrue(path.exists())
+        self.assertFalse((self.state / 'interruptions').exists())
+
     def test_interrupted_pair_is_preserved_and_repeated_together(self):
+        self.check_interrupted_pair()
+
+    def test_interruption_after_edited_success_allows_recovery(self):
+        self.attempts.reverse()
+        self.check_interrupted_pair()
+
+    def check_interrupted_pair(self):
+        expected = [(a['arm'], a['seed']) for a in self.attempts]
         calls = []
         def attempt(root, state, data, task, item):
             calls.append((item['arm'], item['seed']))
             path = state / 'attempts' / f"01-case-{item['arm']}"
             path.mkdir()
             (path / 'evidence.txt').write_text(item['arm'])
-            if calls == [('A', 1214), ('B', 1214)]:
+            if len(calls) == 2:
                 raise RuntimeError('external interruption')
-            return {**item, 'passed': True, 'status': 'pass', 'reason': 'pass',
-                    'actual_seconds': 10, 'charged_seconds': 10}
+            result = {**item, 'passed': True, 'status': 'pass', 'reason': 'pass',
+                      'actual_seconds': 10, 'charged_seconds': 10}
+            runner.atomic_json(path / 'result.json', result)
+            return result
 
         with patch.object(runner.integrity, 'load_frozen', return_value=self.data), \
              patch.object(runner.machine, 'require_benchmark_hardware'), \
@@ -306,9 +364,9 @@ class PairTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, 'explicitly recovered'):
                 runner.run_pairs(self.root, self.state)
             runner.run_pairs(self.root, self.state, recover='external interruption')
-            self.assertEqual(calls, [('A', 1214), ('B', 1214), ('A', 1214), ('B', 1214)])
+            self.assertEqual(calls, expected * 2)
             rows = runner.read_rows(self.state / 'attempts.jsonl')
-            self.assertEqual([r['arm'] for r in rows], ['A', 'B'])
+            self.assertEqual([(r['arm'], r['seed']) for r in rows], expected)
             self.assertEqual([r['charged_seconds'] for r in rows], [10, 10])
             self.assertFalse((self.state / 'running.json').exists())
             saved = list((self.state / 'interruptions').iterdir())

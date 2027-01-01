@@ -24,6 +24,10 @@ import report
 import sandbox
 
 
+STARTUP_FAILURES = ('startup_timeout', 'startup_failure', 'identity_failure')
+BLOCKED_MESSAGE = 'B startup failure blocks this comparison; investigate and prepare a new freeze'
+
+
 def atomic_json(path, value):
     path = Path(path)
     tmp = path.with_name(path.name + '.' + str(time.time_ns()) + '.new')
@@ -300,6 +304,11 @@ def write_diff(original, graded, paths, output):
     output.write_text(json.dumps(records, ensure_ascii=True, indent=2) + '\n')
 
 
+def block_comparison(state, name):
+    atomic_json(state/'blocked.json', {'reason': 'B startup failure requires investigation and a new freeze',
+                                       'attempt': name})
+
+
 def attempt_one(root, state, data, task, attempt):
     name = f"{attempt['order']:02}-{attempt['task_id']}-{attempt['arm']}"
     run_dir = state/'attempts'/name
@@ -321,7 +330,7 @@ def attempt_one(root, state, data, task, attempt):
     startup = result['startup_seconds']
     agent_seconds = result.get('agent_seconds', 0.0)
     submitted = result.get('submitted_monotonic')
-    if result['status'] in ('startup_timeout', 'startup_failure', 'identity_failure'):
+    if result['status'] in STARTUP_FAILURES:
         failure = {'task_id': task['id'], 'arm': attempt['arm'], 'order': attempt['order'],
                    'seed': attempt['seed'], 'status': 'fail', 'reason': result['status'],
                    'startup_seconds': startup, 'agent_seconds': 0.0, 'verification_seconds': 0.0,
@@ -335,8 +344,7 @@ def attempt_one(root, state, data, task, attempt):
         if attempt['arm'] == 'A' and result['status'] != 'identity_failure':
             return failure
         if attempt['arm'] == 'B':
-            atomic_json(state/'blocked.json', {'reason': 'B startup failure requires investigation and a new freeze',
-                                                'attempt': name})
+            block_comparison(state, name)
         raise RuntimeError(f"{name} agent startup failed: {result['status']}")
     deadline = submitted + 900 if submitted is not None else time.monotonic()
     reason = ''
@@ -421,11 +429,32 @@ def write_rows(path, rows):
     os.replace(tmp, path)
 
 
-def recover_pair(state, reason):
+def pending_pair(state):
+    """A saved B startup failure blocks recovery even if the marker write was interrupted."""
+    if (state/'blocked.json').exists():
+        raise RuntimeError(BLOCKED_MESSAGE)
     marker = state/'running.json'
-    if not marker.exists() or not reason.strip():
-        raise ValueError('recovery requires an interrupted pair and a reason')
+    if not marker.exists():
+        return None
     current = json.loads(marker.read_text())
+    name = f"{current['order']:02}-{current['task_id']}-B"
+    receipt = state/'attempts'/name/'result.json'
+    if receipt.exists():
+        result = json.loads(receipt.read_text())
+        if (not isinstance(result, dict) or result.get('arm') != 'B'
+                or not isinstance(result.get('reason'), str)
+                or any(result.get(k) != current[k] for k in ('order', 'task_id', 'seed'))):
+            raise ValueError('B result does not match the interrupted pair')
+        if result['reason'] in STARTUP_FAILURES:
+            block_comparison(state, name)
+            raise RuntimeError(BLOCKED_MESSAGE)
+    return current
+
+
+def recover_pair(state, reason):
+    current = pending_pair(state)
+    if current is None or not reason.strip():
+        raise ValueError('recovery requires an interrupted pair and a reason')
     active = state/'active'
     session = active/'session.json'
     if session.exists() and process._session_members(json.loads(session.read_text())['session']):
@@ -441,18 +470,17 @@ def recover_pair(state, reason):
         source = state/'attempts'/name
         if source.exists():
             shutil.move(str(source), str(dest/name))
-    shutil.move(str(marker), str(dest/'running.json'))
+    shutil.move(str(state/'running.json'), str(dest/'running.json'))
     print('Preserved the interrupted pair. The full pair will be repeated.')
 
 
 def run_pairs(root, state, recover=None):
     data = integrity.load_frozen(root)
-    if (state/'blocked.json').exists():
-        raise RuntimeError('B startup failure blocks this comparison; investigate and prepare a new freeze')
     manifest_sha = integrity.digest(root/'manifest.json')
     for name in ('preflight', 'warmup'):
         if json.loads((state/(name+'.json')).read_text())['manifest_sha256'] != manifest_sha:
             raise ValueError(f'{name} belongs to a different freeze')
+    old = pending_pair(state)
     (state/'attempts').mkdir(exist_ok=True)
     records = state/'attempts.jsonl'
     rows = read_rows(records)
@@ -466,8 +494,7 @@ def run_pairs(root, state, recover=None):
         # A resume can follow a move to a different volume or machine.
         machine.require_benchmark_hardware(data['pack_verification']['pack'], state)
     marker = state/'running.json'
-    if marker.exists():
-        old = json.loads(marker.read_text())
+    if old is not None:
         if len(rows) >= 2 * old['order']:
             marker.unlink()  # Both results were committed before interruption.
         elif recover:

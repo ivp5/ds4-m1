@@ -52,12 +52,17 @@ fixtures. This only checks path consistency. It says nothing about task quality.
 - Both native agents reached the ready marker, opened the expected pack,
   used the shell in disposable sandboxes and exited cleanly. The edited
   release reported the expected version 2 identity and direction at strength 1.
-- All 47 harness tests, four converter tests and four historical record checks
+- All 50 harness tests, four converter tests and four historical record checks
   passed. Preflight verified the hardware and both storage locations,
   reproduced each of the 20 bugs and confirmed the expected behavior on its
   reference fix. The selected regressions passed in both states. In a separate
   simulation, stock startup failures in both run orders retained the full
   penalty through resume, blind review and report generation.
+- In both run orders a test process exited immediately after saving a
+  LessThink startup failure, timeout or identity mismatch. All 24 restart
+  attempts across 12 simulated interruptions blocked retries and preserved
+  the failure record and earlier scores. Separate tests confirmed that
+  genuine external interruptions still allow both arms to run again.
 
 ### Reproduce the stock check
 
