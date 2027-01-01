@@ -863,6 +863,8 @@ static int tool_message_start;                     /* where the last message beg
 static int tool_upper_rows = 64;
 static uint32_t tool_places = 128;                  /* of the long memory, for its far words: all but the last 128 in front of the end */
 static int far_words_end;
+static int chapter_at;                              /* where the chapter that is being read begins */
+static unsigned earlier_tool_pages;                 /* of that chapter, one bit a whole page: the pages that lie inside an earlier answer of a tool and take the lighter reading, whatever the order pages are looked at in */
 static bool pages_are_written;                       /* a long quotation: its rows may not look at what is hidden from every written row */
 static float tool_minor_share = .08f;               /* there an expert is minor below this part of a row, in a layer whose experts are worth .001 (next line) */
 static bool is_quick_ingestion;                     /* minor experts are left out in the lower layers too */
@@ -6601,10 +6603,17 @@ static void append_page_to_long_memory(int layer, int memory, int position, int 
     end_overlap();
 }
 
+/* Does this row lie in a page of an earlier answer of a tool (mark_earlier_tools)? */
+static bool earlier_tool_page(int position)
+{
+    const unsigned row = (unsigned)(position - chapter_at);
+    return row < CHAPTER_ROWS && ((earlier_tool_pages >> (row / PAGE_ROWS)) & 1u);
+}
+
 /* So many places of the long memory the rows of half a page look at that ends here. */
 static uint32_t count_places_for_rows(int layer, int end)
 {
-    return layer < LOWER_LAYERS && end <= far_words_end ? tool_places : SELECTED_MEMORIES;
+    return layer < LOWER_LAYERS && (end <= far_words_end || earlier_tool_page(end-1)) ? tool_places : SELECTED_MEMORIES;
 }
 
 /* Which 512 places of the long memory every row looks at, for as many rows at a time as search_scores has room for. */
@@ -6862,6 +6871,52 @@ static bool starts_tool_result(int start, int end)
     return false;
 }
 
+/* A completed result has its own closing tag, even if the client added more user text
+   in the same turn. Its last window and pages crossing an edge use the ordinary path. */
+static int previous_result_end(int first, int end)
+{
+    const char *close = "</tool_result>";
+    int matched = 0, opening = first;
+    for (int i = first + 1; i < end; i++) {
+        const int token = text_tokens[i];
+        if (token >= FIRST_CONTROL_TOKEN) break;
+        for (uint32_t j = 0; j < token_length[token]; j++) {
+            const char c = token_text[token][j];
+            if (c == '<') opening = i;
+            matched = c == close[matched] ? matched + 1 : c == '<';
+            if (!close[matched]) return opening;
+        }
+    }
+    return first;
+}
+
+static int mark_earlier_tools(int position, int length, int through)
+{
+    chapter_at = position;
+    earlier_tool_pages = 0;
+    const int end = position + length;
+    if (is_tool_output || ds4_aside || picture_count || ingest_with_every_expert)
+        return position;
+    if (through < 0 && end - position >= PAGE_ROWS) {
+        int at = position;
+        while (at > 0 && text_tokens[at-1] < FIRST_CONTROL_TOKEN) at--;
+        if (at && text_tokens[at-1] == USER && at-1 < tool_message_start && starts_tool_result(at-1, tool_message_start))
+            through = previous_result_end(at-1, tool_message_start);
+    }
+    for (int i = position; i < end && i < tool_message_start;) {
+        if (i >= through) {
+            if (text_tokens[i] != USER || !starts_tool_result(i, tool_message_start)) { i++; continue; }
+            through = previous_result_end(i, tool_message_start);
+            i++;
+        }
+        int page = (i - position + PAGE_ROWS - 1) / PAGE_ROWS;
+        for (int next = position + (page+1)*PAGE_ROWS; next <= end && next + RECENT_ROWS <= through; next += PAGE_ROWS, page++)
+            if (next - PAGE_ROWS >= exact_ingestion_end) earlier_tool_pages |= 1u << page;
+        if (through > i) i = through;
+    }
+    return through > end ? through : end;
+}
+
 static int find_start_of_user_message(int end)
 {
     int start = end - 1;
@@ -6885,9 +6940,10 @@ static int decide_which_experts_to_bring(int layer, int rows, int position, int 
     const float cost_of_use = (is_lower ? 3 : 1) * 4e-6f / fmaxf(layer_importance[layer], 1e-12f);
     const float cost_of_expert = is_lower ? 20 * cost_of_use : 2;
     int count = 0;
-    if (!is_lower || is_quick_ingestion || is_tool_output)
+    const bool tool = is_tool_output || earlier_tool_page(position);
+    if (!is_lower || is_quick_ingestion || tool)
         for (int row = 0; row < rows; row++)
-            discard_minor_experts(names + 6 * row, weights + 6 * row, is_lower && is_tool_output ? tool_minor_share * .001f / layer_importance[layer] : minor_share);
+            discard_minor_experts(names + 6 * row, weights + 6 * row, is_lower && tool ? tool_minor_share * .001f / layer_importance[layer] : minor_share);
     memset(expert_importance, 0, sizeof expert_importance);
     for (int name = 0; name < EXPERTS_PER_LAYER; name++)
         expert_availability[name] = has_shelf_slot(layer * EXPERTS_PER_LAYER + name) ? PRESENT : ABSENT;
@@ -7332,6 +7388,7 @@ static void begin_ingesting(int position, int rows)
 static void finish_ingesting(void)
 {
     is_ingesting_pages = false;
+    earlier_tool_pages = 0;
     far_words_end = 0;   /* what is written has no far words, wherever it stands */
     pages_are_written = false;
     memset(phrase_plans, 0, sizeof phrase_plans);
@@ -7344,6 +7401,7 @@ static void finish_ingesting(void)
 static int ingest_chapters(int position, int rows, int text_end, bool is_resumed, bool may_pause)
 {
     const int end = position + rows, bookmark_end = picture_count || rows < 2 * PAGE_ROWS ? 0 : position + (rows - PAGE_ROWS) / PAGE_ROWS * PAGE_ROWS;
+    int earlier_end = -1;
     double page_begun = 0;
     bool is_paused = false, is_stopped = false;
     ensure_long_memory(end + 2);
@@ -7355,6 +7413,12 @@ static int ingest_chapters(int position, int rows, int text_end, bool is_resumed
         int offset = 0;
         chapter_limit = may_pause && others_are_generating() ? shared_chapter_limit : CHAPTER_ROWS;
         const int length = is_first ? compute_first_chapter(position, rows, is_resumed, &offset) : compute_chapter_length(end - position);
+        /* The request can have started with an uncached conversation. A late switch
+           must still write every early key the last rows will need. */
+        if (is_first || (!is_tool_output && end - position >= tool_upper_rows + RECENT_ROWS))
+            is_tool_output = tool_message_start <= position + (is_first ? 3 : 0) && !ds4_aside && !picture_count &&
+                position >= exact_ingestion_end && !ingest_with_every_expert;
+        earlier_end = mark_earlier_tools(position, length, earlier_end);
         const int next = position + length, first_upper_row = find_first_upper_row(length);
         const bool is_last = next == end;
         const int first_hidden_row = end - position - tool_upper_rows - RECENT_ROWS;   /* from here on later rows see those that stop at layer 20 */
@@ -7958,7 +8022,6 @@ static bool ingest_tokens(int start, int end, bool is_resumed, bool may_pause, b
         exact_ingestion_end = exact_token_count < end ? exact_token_count : end;
         while (ds4_whole && exact_ingestion_end < end && text_tokens[exact_ingestion_end] != USER)
             exact_ingestion_end++;
-        is_tool_output = tool_message_start <= position + 3 && !ds4_aside && !picture_count && position >= exact_ingestion_end && !ingest_with_every_expert;
         position = ingest_chapters(position, page_end - position, end, goes_on, may_pause);
         is_tool_output = false;
         if (position < 0) {

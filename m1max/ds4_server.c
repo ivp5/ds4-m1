@@ -618,6 +618,7 @@ typedef struct {
     int cache_write_tokens;
     ds4_think_mode think_mode;
     bool has_tools;
+    bool one_call;
     bool tool_forced;
     bool prompt_preserves_reasoning;
     /* For /v1/responses: emit reasoning_summary_* events / fields only when the
@@ -4346,6 +4347,14 @@ static bool parse_chat_request(ds4_engine *e, server *s, const char *body, int d
             free(answer_schema);
             answer_schema = response_format_schema(format);
             free(format);
+        } else if (!strcmp(key, "parallel_tool_calls")) {
+            bool parallel = true;
+            json_ws(&p);
+            if (!json_lit(&p, "null") && !json_bool(&p, &parallel)) {
+                free(key);
+                goto bad;
+            }
+            r->one_call = !parallel;
         } else if (!strcmp(key, "tool_choice")) {
             json_ws(&p);
             if (*p == '"') {
@@ -4545,7 +4554,13 @@ static bool parse_anthropic_request(ds4_engine *e, server *s, const char *body, 
                         goto bad;
                     }
                     p++;
-                    if (!strcmp(ckey, "type")) {
+                    if (!strcmp(ckey, "disable_parallel_tool_use")) {
+                        if (!json_bool(&p, &r->one_call)) {
+                            free(ckey);
+                            free(key);
+                            goto bad;
+                        }
+                    } else if (!strcmp(ckey, "type")) {
                         char *choice = NULL;
                         if (!json_string(&p, &choice)) {
                             free(ckey);
@@ -5511,6 +5526,14 @@ static bool parse_responses_request(ds4_engine *e, server *s, const char *body, 
                 free(key);
                 goto bad;
             }
+        } else if (!strcmp(key, "parallel_tool_calls")) {
+            bool parallel = true;
+            json_ws(&p);
+            if (!json_lit(&p, "null") && !json_bool(&p, &parallel)) {
+                free(key);
+                goto bad;
+            }
+            r->one_call = !parallel;
         } else if (!strcmp(key, "tool_choice")) {
             json_ws(&p);
             if (*p == '"') {
@@ -7597,6 +7620,7 @@ typedef struct {
     bool json_in_string;
     bool json_escaped;
     server_model_syntax model_syntax;
+    size_t first_end;
 } dsml_decode_tracker;
 
 static size_t dsml_max_tool_start_len(void) {
@@ -7778,6 +7802,7 @@ structural:
             }
             if (raw_full_lit(raw, raw_len, dt->pos, dt->syn->invoke_end)) {
                 dt->pos += strlen(dt->syn->invoke_end);
+                if (!dt->first_end) dt->first_end = dt->pos;
                 continue;
             }
             if (raw_full_lit(raw, raw_len, dt->pos, dt->syn->invoke_start)) {
@@ -13659,6 +13684,8 @@ decode_again:
     bool tool_scan_waiting_for_think_close =
         thinking_gates_tool_markers && thinking.inside;
     size_t think_recovery_scan_from = 0;
+    ds4_tokens closing = {0};
+    int close_at = 0;
     dsml_decode_tracker dsml_tracker;
     dsml_decode_tracker_init(&dsml_tracker);
     dsml_tracker.model_syntax = j->req.model_syntax;
@@ -13684,7 +13711,8 @@ decode_again:
             temperature = 0.0f;
         }
         const int eos_token = ds4_token_eos(s->engine);
-        int token = j->req.ignore_eos ?
+        const bool closing_call = close_at < closing.len;
+        int token = closing_call ? closing.v[close_at++] : j->req.ignore_eos ?
             ds4_session_argmax_ignoring_eos(slot->session,
                                             j->req.think_mode) :
             ds4_session_sample(slot->session, temperature, top_k,
@@ -13706,7 +13734,7 @@ decode_again:
         int toks[DS4_VERIFY_CAP];
         int ntok = 0;
         const int block_start = ds4_session_pos(slot->session);
-        if (ds4_engine_mtp_draft_tokens(s->engine) > 1 &&
+        if (!closing_call && ds4_engine_mtp_draft_tokens(s->engine) > 1 &&
             getenv("DS4_MTP_SPEC_DISABLE") == NULL)
         {
             if (j->req.ignore_eos) {
@@ -13949,6 +13977,21 @@ decode_again:
                 stop_decode = true;
                 break;
             }
+
+            if (j->req.one_call && j->req.model_syntax == SERVER_MODEL_SYNTAX_DEEPSEEK41 &&
+                dsml_tracker.first_end && !closing.len) {
+                const char *end = dsml_tracker.syn->tool_calls_end;
+                const char *tail = text.ptr + dsml_tracker.first_end;
+                while (*tail && isspace((unsigned char)*tail)) tail++;
+                size_t n = strlen(tail);
+
+                if (n && strncmp(end, tail, n)) {
+                    finish = "error";
+                    snprintf(err, sizeof(err), "unexpected text after single tool invocation");
+                    stop_decode = true;
+                } else ds4_tokenize_rendered_chat(s->engine, end + n, &closing);
+                break;
+            }
             const bool next_greedy = !sample_tool_syntax && !thinking.inside &&
                 dsml_decode_state_is_tool(dsml_tracker.decode) &&
                 !dsml_decode_state_uses_payload_sampling(dsml_tracker.decode);
@@ -13977,6 +14020,7 @@ decode_again:
         }
         if (stop_decode) break;
     }
+    ds4_tokens_free(&closing);
 
     if (text.len) {
         text.len = utf8_stream_safe_len(text.ptr, 0, text.len, false);

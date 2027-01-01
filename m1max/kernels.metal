@@ -993,15 +993,16 @@ kernel void page_attend(constant PageSight &sight [[buffer(0)]], device const fl
     threadgroup half *values = (threadgroup half *)room;
     threadgroup float *products = (threadgroup float *)(values + 16 * WIDE), *weights = products + 2048, *decay = weights + 512;
     threadgroup int *places = (threadgroup int *)(decay + 256);
+    /* A lane of a square holds two numbers of it: three bits of the lane say the line, the two others the pair in the line. So every
+       lane reads its own pairs of the queries and writes its own pairs of the heads, and nobody waits for the group (bit for bit what
+       going through the group's memory gave, on eighteen shapes). */
+    const uint line = ((lane & 16u) >> 2) | ((lane & 6u) >> 1), pair = ((lane & 8u) >> 1) | ((lane & 1u) << 1);
+    device const float2 *query_pairs = (device const float2 *)queries + ((row * HEADS + head + 8 * eight_heads + line) * HEAD_WIDTH + column + pair) / 2;
     simdgroup_half8x8 query[16];
-    for (uint half_of_group = 0; half_of_group < 2; half_of_group++) {
-        for (uint i = member; i < 16 * 128; i += 512)
-            room[i] = half4(queries[(row * HEADS + head + half_of_group * 16) * 128 + i]);
-        WAIT_FOR_GROUP;
-        if (eight_heads / 2 == half_of_group)
-            EACH(k, 16)
-                simdgroup_load(query[k], values + eight_heads % 2 * 8 * HEAD_WIDTH + column + k * 8, HEAD_WIDTH);
-        WAIT_FOR_GROUP;
+    EACH(k, 16) {
+        const half2 two = half2(query_pairs[4 * k]);
+        query[k].thread_elements()[0] = two.x;
+        query[k].thread_elements()[1] = two.y;
     }
     simdgroup_float8x8 results[16];
     EACH(k, 16)
@@ -1079,15 +1080,12 @@ kernel void page_attend(constant PageSight &sight [[buffer(0)]], device const fl
         decay[one_head] = whole > 0.0f ? part / whole : 0.0f;
     }
     WAIT_FOR_GROUP;
-    threadgroup float *staging = (threadgroup float *)room;
-    EACH(eight, 4) {
-        if (team / 8 == eight / 2)
-            EACH(k, 8)
-                simdgroup_store(results[eight % 2 * 8 + k], staging + team % 8 * 64 + k * 8, HEAD_WIDTH);
-        WAIT_FOR_GROUP;
-        for (uint i = member; i < 8 * 128; i += 512)
-            heads[(row * HEADS + head + eight * 8) * 128 + i] = ((threadgroup float4 *)staging)[i] * decay[eight * 8 + i / 128];
-        WAIT_FOR_GROUP;
+    EACH(i, 2) {
+        const uint one = team / 8 * 16 + i * 8 + line;
+        const float kept = decay[one];
+        device float2 *answer = (device float2 *)heads + ((row * HEADS + head + one) * HEAD_WIDTH + team % 8 * 64 + pair) / 2;
+        EACH(k, 8)
+            answer[4 * k] = float2(results[i * 8 + k].thread_elements()[0], results[i * 8 + k].thread_elements()[1]) * kept;
     }
 }
 

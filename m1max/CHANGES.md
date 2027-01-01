@@ -2,6 +2,12 @@
 
 To update: `git pull`, then `make deepseek-setup`. Only new or changed model files are downloaded.
 
+## 1 January 2027: long tool output in a reopened conversation is read faster
+
+- **Long tool results in a conversation that the engine does not have in memory are read the fast way.** This is the case after a restart, when a saved conversation is opened again, and when a client sends a whole conversation at once. Before this change only a running conversation got the fast reading. 24,300 tokens of a file that a tool returned, on an M1 Max with 64 GB: about 70 seconds instead of 90. Earlier tool results of such a conversation are read the fast way too: 18,400 tokens of a conversation with several tool results took 56 seconds instead of 70.
+- **`ds4-server` gives one tool call per answer when the client asks for that.** A client can send `parallel_tool_calls: false` (Chat Completions, Responses) or `disable_parallel_tool_use: true` (Messages). Before this change the server ignored both fields. In our test 6 of 6 such requests got exactly one call. A request without these fields still gets several calls in one answer when the model writes several.
+- **No new model file.**
+
 ## 1 January 2027: JSON answers on request
 
 - **`ds4-server` follows `response_format`.** A program that asks the chat interface for `json_object` or for a `json_schema` now gets JSON. The server writes the requested form into the model's instructions in the words the model was trained with. In our test 8 of 8 answers were plain JSON, and 4 of 4 had exactly the fields of the schema; before this change 0 of 8 answers were JSON. The server does not force the form with a grammar, so a program should still check the answer.

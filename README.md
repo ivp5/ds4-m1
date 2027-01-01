@@ -107,15 +107,11 @@ To fit into 64 GB, the model had to be made smaller. We compared the small versi
 
 **1 January 2027**
 
+- **Long tool output in a reopened conversation:** 24,000 tokens in about 70 seconds instead of 90.
 - **`ds4-server` answers in JSON on request.**
 - **A new conversation in OpenCode starts about 30 seconds sooner.**
 - **The agent's first start takes about 3 seconds instead of 17.**
 - **Reads files and command output 25% faster:** about 320 instead of 255 tokens per second.
-
-**31 December 2026**
-
-- **Faster at fixing bugs:** the model thinks less before it acts: 30% less time per bug.
-- **Longer conversations:** up to 1,000,000 tokens.
 
 [All changes](m1max/CHANGES.md)
 
