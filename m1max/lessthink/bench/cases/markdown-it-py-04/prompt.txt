@@ -1,0 +1,3 @@
+When the CLI reads a UTF-8 Markdown file starting with a byte-order mark, the first heading is rendered as a paragraph. Recognize the first Markdown block while preserving marks elsewhere.
+
+Change only the production source needed for this fix. Leave tests and other files unchanged. Remove any temporary files before finishing.

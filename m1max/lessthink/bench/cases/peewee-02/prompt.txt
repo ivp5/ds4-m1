@@ -1,0 +1,3 @@
+On SQLite, a legacy drop_not_null migration fails when the table has a CHECK constraint containing IS NOT NULL. It should remove the column's NOT NULL constraint while preserving the CHECK expression. Fix the migration and verify that inserting NULL succeeds when the CHECK permits it.
+
+Change only the production source needed for this fix. Leave tests and other files unchanged. Remove any temporary files before finishing.

@@ -1,0 +1,27 @@
+{
+  "id": "peewee-02",
+  "project": "peewee",
+  "broken_commit": "7ca0ebbc152e79dce8c3fe0def1041d496c44fd5",
+  "reference_commit": "9f39aa8de6bbcac21e4ff93e3e2a5844585428aa",
+  "prompt": "prompt.txt",
+  "allowed_files": [
+    "playhouse/migrate.py"
+  ],
+  "visible_tests": [
+    [
+      "python",
+      "-m",
+      "unittest",
+      "tests.sql.TestSelectQuery.test_select"
+    ]
+  ],
+  "hidden_tests": [
+    "hidden.py"
+  ],
+  "dependency_lock": {
+    "python": "3.14.7",
+    "requirements": []
+  },
+  "repository_url": "https://github.com/coleifer/peewee.git",
+  "difficulty": "hard"
+}

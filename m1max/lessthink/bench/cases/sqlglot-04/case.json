@@ -1,0 +1,27 @@
+{
+  "id": "sqlglot-04",
+  "project": "sqlglot",
+  "repository_url": "https://github.com/tobymao/sqlglot.git",
+  "broken_commit": "e3cd4a4c175525948e319adede3a743f0128701d",
+  "reference_commit": "c16630f61dfa738ac70079a275426549dfa547d6",
+  "prompt": "prompt.txt",
+  "allowed_files": [
+    "sqlglot/generators/snowflake.py"
+  ],
+  "visible_tests": [
+    [
+      "python3",
+      "-m",
+      "unittest",
+      "tests.dialects.test_snowflake.TestSnowflake.test_to_date"
+    ]
+  ],
+  "hidden_tests": [
+    "test_hidden.py"
+  ],
+  "dependency_lock": {
+    "python": "3.14.7",
+    "requirements": []
+  },
+  "difficulty": "easy"
+}

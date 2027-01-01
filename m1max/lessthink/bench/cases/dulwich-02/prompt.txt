@@ -1,0 +1,3 @@
+Repository-wide ignore patterns from info/exclude are missed in linked working directories. Make those patterns apply there as they do in the main working directory.
+
+Change only the production source needed for this fix. Leave tests and other files unchanged. Remove any temporary files before finishing.

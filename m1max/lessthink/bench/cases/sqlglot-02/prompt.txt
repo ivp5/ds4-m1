@@ -1,0 +1,3 @@
+SQL generated for the Presto dialect from a substring expression uses SUBSTRING. Our Presto deployment expects the canonical SUBSTR function spelling. Preserve the input and arguments while generating the expected function name.
+
+Change only the production source needed for this fix. Leave tests and other files unchanged. Remove any temporary files before finishing.

@@ -1,0 +1,3 @@
+A model index added with add_index is inherited by subclasses with the base model's name, causing a collision. Give each inherited index the proper name for the subclass and preserve its columns and ordering.
+
+Change only the production source needed for this fix. Leave tests and other files unchanged. Remove any temporary files before finishing.

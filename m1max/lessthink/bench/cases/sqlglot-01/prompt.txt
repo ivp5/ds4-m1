@@ -1,0 +1,3 @@
+In the MySQL dialect, `SHOW TABLES IN inventory` and `SHOW FULL TABLES IN inventory` raise parse errors. MySQL accepts IN as an alias for FROM in these statements. Parse them and preserve the schema name without breaking SHOW BINLOG EVENTS IN 'file'.
+
+Change only the production source needed for this fix. Leave tests and other files unchanged. Remove any temporary files before finishing.

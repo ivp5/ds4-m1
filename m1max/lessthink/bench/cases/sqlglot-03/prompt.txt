@@ -1,0 +1,3 @@
+PostgreSQL parsing and regeneration fails when TRIM wraps ARRAY_TO_STRING over a subquery with UNNEST and WITH ORDINALITY. Make it round-trip valid SQL, preserving the ordinality and alias.
+
+Change only the production source needed for this fix. Leave tests and other files unchanged. Remove any temporary files before finishing.

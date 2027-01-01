@@ -1,0 +1,3 @@
+A parser reused after an exception inside reset_rules keeps the temporary rule changes. Restore the original active rules when the context exits, even on exceptions.
+
+Change only the production source needed for this fix. Leave tests and other files unchanged. Remove any temporary files before finishing.

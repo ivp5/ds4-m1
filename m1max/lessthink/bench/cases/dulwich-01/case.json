@@ -1,0 +1,27 @@
+{
+  "id": "dulwich-01",
+  "project": "dulwich",
+  "repository_url": "https://github.com/jelmer/dulwich.git",
+  "broken_commit": "0a66a797a36c6b0c42d961044da5b54ac67d893a",
+  "reference_commit": "2db832bf627b3d2a1078a0304b236dbf8082bfa7",
+  "prompt": "prompt.txt",
+  "allowed_files": [
+    "dulwich/midx.py"
+  ],
+  "visible_tests": [
+    [
+      "python3",
+      "-m",
+      "unittest",
+      "tests.test_midx.MIDXWriteTests.test_write_large_offsets"
+    ]
+  ],
+  "hidden_tests": [
+    "test_hidden.py"
+  ],
+  "dependency_lock": {
+    "python": "3.14.7",
+    "requirements": []
+  },
+  "difficulty": "hard"
+}
