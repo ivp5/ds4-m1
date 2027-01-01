@@ -1,4 +1,4 @@
-# Historical paired 1214 coding benchmark
+# Paired 1214 coding benchmark
 
 The recorded comparison used stock `f15e04d` and edited `54c1d79`.
 The later port based on `d724287` has not been scored in this benchmark.
@@ -26,20 +26,25 @@ absolute paths, installed dependency digests and both archives for each task.
 
 Use an M1 Max with 64 GB on AC power, the internal SSD and no other inference
 processes. Keep normal macOS file caching. Use the repository root as the
-starting directory and a new empty scratch location. The edited commit for the
-recorded releases is `54c1d796b741ad5add53a4113e8288f156058eaa`. The recorded binaries must be built from these exact source revisions.
-The earlier edited revision is preserved on the local `feature/lessthink-1214`
-branch. Ensure it is available in your repository before provisioning.
+starting directory and a new empty scratch location. The example below targets the current
+engine and checks the version 2 identity. For the historical comparison use
+`f15e04dd6b9b0847fc329bbe9a204186867b2a3a` and
+`54c1d796b741ad5add53a4113e8288f156058eaa` as STOCK and EDITED. The latter
+is on the preserved `feature/lessthink-1214` branch. The exact version 1
+benchmark scripts are also in commit `c71afd8`. Use a separate freeze and
+state directory per comparison. Never resume a different release's run.
 
 ```sh
+STOCK=d7242879a81f0947ab35b7275ddf2179dc1ddf7f
+EDITED=31440d5c536a28f91530cca22514b753f6d6d6b2
 B="$PWD/m1max/lessthink/bench"
 T="$PWD/m1max/lessthink"
-W="$PWD/misc/lessthink"
+W="$PWD/misc/lessthink/paired-$STOCK"
 P="$PWD/models/deepseek_1214"
 D="$W/direction.f32"
 mkdir -p "$W/repos"
-git worktree add --detach "$W/stock" f15e04dd6b9b0847fc329bbe9a204186867b2a3a
-git worktree add --detach "$W/edited" 54c1d796b741ad5add53a4113e8288f156058eaa
+git worktree add --detach "$W/stock" "$STOCK"
+git worktree add --detach "$W/edited" "$EDITED"
 make -C "$W/stock/m1max" -j4
 make -C "$W/edited/m1max" -j4
 uv run "$T/convert.py" --output "$D"
@@ -51,8 +56,8 @@ python3 -B "$T/test_disabled.py" --stock "$W/stock" --edited "$W/edited" \
 The stock comparison links a small fixture to each release's own objects. It
 repeats prefill, incremental, full re-prefill and greedy generation with all
 experts available. Check both the disabled gate and the measured differences
-between prefill and incremental evaluation. Run the numerical, cache and client checks from the original edited revision
-before scoring. Reuse the same pack receipt.
+between prefill and incremental evaluation. Run the numerical, cache and
+client checks on the corresponding edited release before scoring. Reuse the same pack receipt.
 
 Acquire the five public source histories and locked packages during preparation.
 The agent cannot access these repositories. Only `git archive` exports are used.

@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Compare independent stock and disabled engine builds on fixed inputs.
 
-The caller builds both approved worktrees first. The test links a small fixture
-against each worktree's objects into WORK, without writing into either worktree.
-Every process uses that worktree's own kernels through DS4_ASSET_ROOT. Runs are
+Build both releases first. Stock may also be a verified Git archive. The test
+links a small fixture against each release in WORK. Every process uses its
+own kernels through DS4_ASSET_ROOT. Runs are
 sequential and wait for all routed experts. No model text or private reasoning
 is recorded. The JSON contains numeric comparisons and fixed fixture token IDs.
 """
@@ -163,8 +163,10 @@ def main() -> int:
         raise ValueError("use a new scratch directory to preserve prior results")
     builds = {"stock": build(stock, work / "stock", False, args.stock_archive_revision),
               "edited": build(edited, work / "edited", True)}
-    if builds["stock"]["dirty"] or (not args.stock_archive_revision and not builds["stock"]["commit"].startswith("f15e04d")):
-        raise ValueError("stock worktree must be clean and pinned to f15e04d")
+    supported = {'f15e04dd6b9b0847fc329bbe9a204186867b2a3a',
+                 'd7242879a81f0947ab35b7275ddf2179dc1ddf7f'}
+    if builds["stock"]["dirty"] or builds["stock"]["commit"] not in supported:
+        raise ValueError("stock must be clean and pinned to f15e04d or d724287")
     fixture_source_sha256 = digest(HERE / "test_disabled.c")
     outputs = {}
     for mode, tree, selection in (("stock", stock, "-"), ("disabled", edited, "-"),

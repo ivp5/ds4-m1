@@ -226,7 +226,8 @@ def execute_agent(data, task, attempt, tree, scratch, prompt, *, duration=900):
     expected = None
     if attempt['arm'] == 'B':
         args += ['--lessthink', '1.0', '--lessthink-file', data['vector']['path']]
-        expected = {'strength': '1', 'sha256': data['vector']['sha256'], 'version': 1}
+        expected = {'strength': '1', 'sha256': data['vector']['sha256'],
+                    'version': prepare.PROJECTION_VERSIONS[data['stock']['commit']]}
     environment = clean_env(home, tmp, python)
     status = machine.power()
     if not status['ac']:

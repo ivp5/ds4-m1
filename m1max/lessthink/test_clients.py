@@ -6,7 +6,9 @@ import json
 from pathlib import Path
 import signal
 import socket
+import struct
 import subprocess
+import zlib
 import time
 
 
@@ -72,8 +74,8 @@ def http_smoke(binaries, options, env, tmp, vector):
                     time.sleep(.25)
             for word in ('red', 'blue'):
                 reply = request('/v1/chat/completions', {
-                    'model': 'ds4', 'messages': [{'role': 'user', 'content': 'Repeat only ' + word}],
-                    'reasoning_effort': 'none', 'temperature': 0, 'max_tokens': 12, 'stream': False})
+                    'model': 'ds4', 'messages': [{'role': 'user', 'content': 'Reply with just this one word and no punctuation: ' + word}],
+                    'reasoning_effort': 'none', 'temperature': 0, 'max_tokens': 32, 'stream': False})
                 check(word in (reply['choices'][0]['message']['content'] or '').lower(), 'unexpected answer')
             check(p.poll() is None, 'server exited before shutdown')
         finally:
@@ -92,21 +94,43 @@ def http_smoke(binaries, options, env, tmp, vector):
     print('Two loopback requests and cache isolation passed')
 
 
+def vision_smoke(binaries, options, env, tmp):
+    # Generate a uniform RGB PNG fixture without a third-party image library.
+    def chunk(kind, data):
+        return struct.pack('>I', len(data)) + kind + data + struct.pack('>I', zlib.crc32(kind + data))
+
+    path = tmp / 'sample.png'
+    header = struct.pack('>IIBBBBB', 336, 336, 8, 2, 0, 0, 0)
+    pixels = (b'\0' + bytes([0, 0, 255]) * 336) * 336
+    path.write_bytes(b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', header) +
+                     chunk(b'IDAT', zlib.compress(pixels)) + chunk(b'IEND', b''))
+    run = subprocess.run([binaries/'ds4', *options, '--lessthink', '1', '--image', path,
+                          '--nothink', '--temp', '0', '-n', '32', '-p',
+                          'What color is this image? Reply in one English word.'],
+                         env=env, cwd=tmp, capture_output=True, timeout=240)
+    check(run.returncode == 0 and b'lessthink strength=1 ' in run.stderr, 'image prompt failed')
+    check(b'blue' in run.stdout.lower(), 'unexpected image answer')
+    print('Native vision encoder and image answer passed', flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('pack', type=Path)
     parser.add_argument('vector', type=Path)
     parser.add_argument('scratch', type=Path)
+    parser.add_argument('--vision', action='store_true', help='also exercise the optional vision encoder')
     args = parser.parse_args()
     binaries = Path(__file__).resolve().parents[1]
     tmp = args.scratch.resolve()
     tmp.mkdir(parents=True, exist_ok=False)
     vector = args.vector.resolve(strict=True)
-    options = ['--model', args.pack.resolve(strict=True), '--ctx', '32768', '--lessthink-file', vector]
+    options = ['--model', args.pack.resolve(strict=True), '--ctx', '32768', '--skip-negligible', 'off', '--lessthink-file', vector]
     env = {'HOME': str(tmp), 'TMPDIR': str(tmp), 'PATH': '/usr/bin:/bin'}
     controls(binaries, env)
     repl(binaries, options, env, tmp)
     http_smoke(binaries, options, env, tmp, vector)
+    if args.vision:
+        vision_smoke(binaries, options, env, tmp)
 
 
 if __name__ == '__main__':

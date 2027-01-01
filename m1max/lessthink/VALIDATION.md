@@ -1,4 +1,78 @@
-# Historical port validation on 1 January 2027
+# LessThink validation on 1 January 2027
+
+## Current port on upstream `d724287`
+
+The release under test was `31440d5`. The machine was an M1 Max with
+64 GiB of memory on macOS 27.3. Both builds used the same 1214 pack and
+their own kernels. Cache identity version 2 separates this port from the
+first implementation. The existing 20-task timing comparison belongs to
+the [earlier engine](results/README.md). No tasks were scored on these builds.
+
+### Release comparison
+
+The [comparison data](results/parity-d724287.json) record two runs per mode
+with every expert available. Stock and disabled returned **identical logits**
+at all three checkpoints and identical eight-token greedy sequences on both
+runs. Startup with no installed direction passed. The diagnostic build
+observed zero projections when disabled.
+
+| RMS difference between evaluation paths | Stock or disabled | Strength 1 |
+| --- | ---: | ---: |
+| 40 tokens, prefill versus incremental | 0.395041 | 0.352003 |
+| 288 tokens and a four-token suffix, full versus incremental | 0.736524 | 0.193390 |
+
+The longer fixture's maximum absolute differences were 4.03494 and 0.95255
+respectively. The enabled spread stayed within the stock spread on these
+fixtures. This only checks path consistency. It says nothing about task quality.
+
+### Coverage
+
+- Synthetic Metal checks passed with API and shader validation. On sampled
+  model contributions, maximum relative L2 error against FP64 was 3.08 × 10⁻⁸
+  or less and maximum full-strength normalized residual was below 5.52 × 10⁻⁹.
+- Short evaluation covered the embedding and 82 GPU sites at strengths 0.5
+  and 1. Page prefill covered 81 sites because the scheduler skips the last
+  FFN. The tests counted 40 padding rows excluded and three KV-only rows
+  in a 133-token prefill.
+- Session tests covered two sessions, failed enable, changed vector and
+  strength, mismatched payloads and restore. Matching restore and off/on/off
+  produced zero logit RMS difference. One of three speculative proposals
+  was accepted. After rewind, RMS difference was 0.279849, within the
+  fixture's numerical tolerance. A nonresident rewind replayed seven rows.
+- CLI and interactive agent recalled a word across changes. A generated blue
+  PNG passed through the native vision encoder and the CLI answered correctly.
+  No natural photograph or multimodal replay was tested.
+- A repeat of the initial server smoke check hit the 12-token limit without
+  the expected word. The final check waits for every expert, asks explicitly
+  for one word and allows 32 tokens. Both loopback requests and cache
+  isolation passed twice under those conditions. Two further server launches
+  with default expert skipping also passed the revised requests. The initial
+  failure was not isolated to any single setting.
+- Both native agents reached the ready marker, opened the expected pack,
+  used the shell in disposable sandboxes and exited cleanly. The edited
+  release reported the expected version 2 identity and direction at strength 1.
+  All 38 harness tests, two converter tests and four historical record checks
+  passed. Preflight reproduced each of the 20 bugs and confirmed the expected
+  behavior on its reference fix. The selected regressions passed in both states.
+
+### Reproduce the stock check
+
+Start from the repository root after [building and installing the direction](README.md).
+Use a fresh directory. The script verifies the archived build inputs against
+Git and links the fixture separately against each set of release objects.
+
+```sh
+T=m1max/lessthink
+mkdir -p misc
+W=$(mktemp -d "$PWD/misc/lessthink-compare.XXXXXX")
+mkdir "$W/stock"
+git archive d724287 m1max | tar -xf - -C "$W/stock"
+make -C "$W/stock/m1max" -j4
+python3 -B "$T/test_disabled.py" --stock "$W/stock" --stock-archive-revision d724287 \
+    --edited . --pack models/deepseek_1214 --vector "$T/direction.f32" --work "$W/parity"
+```
+
+## Historical port validation
 
 These results apply to the original edited release `54c1d79`. They do not
 validate the later port based on upstream `d724287`.
@@ -15,7 +89,7 @@ CBNCBN's pinned source direction converted to 20,480 bytes with SHA-256
 `2ecd58d699e0e1aea722c255f5b88dc525bc165bb0d39b31151595e3dccbcf4c`.
 Its FP64 norm after conversion was 1.0000000004557337.
 
-## Numerical and behavioral checks
+### Numerical and behavioral checks
 
 | Check | Observation |
 | --- | --- |

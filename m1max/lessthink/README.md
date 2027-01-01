@@ -40,7 +40,7 @@ Select vision before turning on LessThink.
 
 For each text row the engine projects the FP32 embedding once, then copies it to
 the four streams. The raw helper remains available to DSpark. The native
-attention correction and channel calibration run before the projection. The
+attention correction runs before the projection on short inputs and pages. The
 combined FFN contribution receives the same edit before residual mixing.
 Engram has one shared value per token and four independent keys. One Metal
 threadgroup owns each value. The edit never touches the gate or keys. The
@@ -83,11 +83,11 @@ python3 -B "$T/test_results.py"
 
 The real-engine fixture checks before/after samples against FP64, strengths
 zero, half and one, rejected data, matching and mismatched payloads, rollback,
-multiple sessions and speculative verification. The original engine checks and their scheduler-specific counts are recorded
-in the validation results.
+multiple sessions and speculative verification. With the optional vision
+encoder installed, append `--vision` to the client test to check image input.
 The interactive test uses a disposable terminal and requires the engine lock
 file created by a prior engine run. The results check is offline and needs
-only Python. The stock comparison and paired benchmark use separate clean
-worktrees.
+Python. Git history is needed to verify the original harness sources. The
+stock comparison accepts a clean worktree or a verified stock source archive.
 
 See the [validation results](VALIDATION.md) and [paired benchmark instructions](bench/README.md).

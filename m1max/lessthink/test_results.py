@@ -3,6 +3,7 @@ import csv
 import hashlib
 import json
 import math
+import subprocess
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
@@ -24,13 +25,27 @@ def sha256(path):
 class RecordedComparison(unittest.TestCase):
     def test_frozen_inputs(self):
         manifest = json.loads(MANIFEST.read_text())
-        for script, digest in manifest['scripts'].items():
-            self.assertEqual(sha256(BENCH / script), digest, script)
+        # The current runner also handles v2. The inputs used to reconstruct,
+        # grade and report the historical results have not changed.
+        for script in ('grader.py', 'blind_review.py', 'report.py'):
+            self.assertEqual(sha256(BENCH / script), manifest['scripts'][script], script)
         for case in manifest['tasks']:
             root = BENCH / 'cases' / case['id']
             self.assertEqual(sha256(root / 'case.json'), case['recipe'], case['id'])
             for name, digest in case['input_sha256'].items():
                 self.assertEqual(sha256(root / name), digest, str(root / name))
+
+    def test_recorded_harness(self):
+        revision = 'c71afd8514df8348958b36f20fba07cc221c85c3'
+        try:
+            subprocess.run(['git', 'cat-file', '-e', revision], cwd=HERE,
+                           stderr=subprocess.DEVNULL, check=True)
+        except (FileNotFoundError, subprocess.CalledProcessError):
+            self.skipTest('recorded harness commit unavailable in this source snapshot')
+        for script, digest in json.loads(MANIFEST.read_text())['scripts'].items():
+            original = subprocess.check_output(
+                ['git', 'show', f'{revision}:m1max/lessthink/bench/{script}'], cwd=HERE)
+            self.assertEqual(hashlib.sha256(original).hexdigest(), digest, script)
 
     def test_evidence(self):
         manifest = json.loads(MANIFEST.read_text())
