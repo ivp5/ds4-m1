@@ -9351,6 +9351,7 @@ static char *agent_tool_visit_page(agent_worker *w, const agent_tool_call *call)
 
 #define AGENT_BASH_HEAD_BYTES (8*1024)
 #define AGENT_BASH_HEAD_LINES 100
+#define AGENT_BASH_NOT_WORTH_HIDING (5*1024)
 #define AGENT_BASH_TAIL_BYTES (32*1024)
 #define AGENT_BASH_PROGRESS_TAIL_LINES 4
 #define AGENT_BASH_FINAL_TAIL_LINES 20
@@ -9954,7 +9955,7 @@ static char *agent_bash_read_tail_lines(const agent_bash_job *job, int max_lines
 }
 
 /* The first observation uses the head; subsequent ones use a bounded tail. */
-static char *agent_bash_observation(agent_bash_job *job, bool mark_observed, bool *done) {
+static char *agent_bash_observation(agent_bash_job *job, bool mark_observed, size_t not_worth_hiding, bool *done) {
     agent_bash_job snapshot = {
         .id = job->id, .pid = job->pid,
         .start_time = job->start_time, .end_time = job->end_time,
@@ -10004,6 +10005,10 @@ static char *agent_bash_observation(agent_bash_job *job, bool mark_observed, boo
         char *head = agent_bash_read_head(job, AGENT_BASH_HEAD_LINES,
                                           AGENT_BASH_HEAD_BYTES,
                                           &shown_lines, &byte_limited);
+        if (!job->running && job->bytes > strlen(head) && job->bytes - strlen(head) <= not_worth_hiding) {
+            free(head);
+            head = agent_bash_read_head(job, INT_MAX, job->bytes, &shown_lines, &byte_limited);
+        }
         bool truncated = byte_limited || display_lines > shown_lines;
         if (!job->running && !truncated) {
             agent_buf_puts(&out, "<output>\n");
@@ -10182,8 +10187,10 @@ static char *agent_bash_job_tool_result(agent_worker *w, agent_bash_job *job,
     if (wait || stop) agent_bash_refresh_for(w, job, refresh_sec);
 
     bool done = false;
-    char *obs = agent_bash_observation(job, true, &done);
-    agent_bash_publish_observation(w, obs);
+    char *screen = agent_bash_observation(job, false, 0, &done);
+    agent_bash_publish_observation(w, screen);
+    free(screen);
+    char *obs = agent_bash_observation(job, true, AGENT_BASH_NOT_WORTH_HIDING, &done);
     if (remove_if_done && done) agent_bash_remove_job(w, job);
     return obs;
 }
@@ -10648,7 +10655,7 @@ static char *agent_bash_jobs_compaction_observation(agent_worker *w) {
     for (agent_bash_job *job = w->bash_jobs, *next = NULL; job; job = next) {
         next = job->next;
         bool done = false;
-        char *obs = agent_bash_observation(job, true, &done);
+        char *obs = agent_bash_observation(job, true, 0, &done);
         char hdr[64];
         snprintf(hdr, sizeof(hdr), "\nJob %d:\n", job->id);
         agent_buf_puts(&out, hdr);

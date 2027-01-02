@@ -514,8 +514,9 @@ ds4_session_rewrite_result ds4_session_rewrite_from_common(
         ds4_session *s, const ds4_tokens *prompt, int common,
         char *err, size_t errlen);
 int ds4_session_common_prefix(ds4_session *s, const ds4_tokens *prompt);
-int ds4_session_interior(ds4_session *s, int common, int count);
-int ds4_session_reach(ds4_session *s, int common, int count);
+#define DS4_REREAD_TOKENS 512
+int ds4_session_content_reach(ds4_session *session, int common, const ds4_vision_span *spans, size_t count);
+int ds4_session_reach(ds4_session *s, int common);
 int ds4_session_answer_prefix(ds4_session *s, const ds4_tokens *prompt, int common);
 int ds4_session_resumed_rows(const ds4_session *s);
 bool ds4_session_checkpoint_valid(const ds4_session *s);
@@ -712,7 +713,6 @@ int ds4_session_save_payload(ds4_session *s, FILE *fp, char *err, size_t errlen)
 int ds4_session_load_payload(ds4_session *s, FILE *fp, uint64_t payload_bytes, char *err, size_t errlen);
 #define DS4_SYSTEM_READ_AS 4
 bool ds4_session_restore_system(ds4_session *s, const ds4_tokens *tokens, bool exact);
-bool ds4_session_exchange_system(ds4_session *s, const ds4_tokens *tokens);
 int ds4_session_save_snapshot(ds4_session *s, ds4_session_snapshot *snap, char *err, size_t errlen);
 int ds4_session_take_inside(ds4_session *s, ds4_session_snapshot *snap);
 int ds4_session_load_snapshot(ds4_session *s, const ds4_session_snapshot *snap, char *err, size_t errlen);

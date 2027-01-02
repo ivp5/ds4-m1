@@ -1238,27 +1238,43 @@ bool ds4_kvstore_maybe_store_continued(ds4_kvstore *kc,
     return false;
 }
 
-int ds4_kvstore_find_text_prefix(ds4_kvstore *kc, const char *prompt_text,
-                                 int model_id, int quant_bits, int ctx_size) {
+static size_t kv_cache_shared_bytes(const char *path, size_t stored_bytes, const char *text, size_t text_bytes) {
+    static char block[1 << 16];
+    const size_t most = stored_bytes < text_bytes ? stored_bytes : text_bytes;
+    size_t shared = 0;
+    FILE *fp = fopen(path, "rb");
+    if (!fp) return 0;
+    for (bool same = !fseeko(fp, DS4_KVSTORE_FIXED_HEADER + 4, SEEK_SET); same && shared < most;) {
+        const size_t n = fread(block, 1, most - shared < sizeof(block) ? most - shared : sizeof(block), fp);
+        const size_t end = shared + n;
+        while (shared < end && block[n - (end - shared)] == text[shared]) shared++;
+        same = n && shared == end;
+    }
+    fclose(fp);
+    return shared;
+}
+
+int ds4_kvstore_find_text(ds4_kvstore *kc, const char *prompt_text, int prompt_tokens,
+                          int model_id, int quant_bits, int ctx_size, int *held) {
+    int best = -1;
+    *held = 0;
     if (!prompt_text) return -1;
     const size_t prompt_bytes = strlen(prompt_text);
     kv_cache_refresh(kc);
-    int best = -1;
     for (int i = 0; i < kc->len; i++) {
-        ds4_kvstore_entry *e = &kc->entry[i];
-        if (e->text_bytes > prompt_bytes || e->text_bytes > SIZE_MAX) continue;
+        const ds4_kvstore_entry *e = &kc->entry[i];
+        if (!e->text_bytes || (!prompt_tokens && e->text_bytes > prompt_bytes)) continue;
         if ((int)e->tokens < kc->opt.min_tokens) continue;
         if (e->model_id != (uint8_t)model_id) continue;
         if ((uint32_t)ctx_size < e->ctx_size) continue;
         if (kc->reject_different_quant && e->quant_bits != (uint8_t)quant_bits) continue;
-        if (best >= 0) {
-            ds4_kvstore_entry *b = &kc->entry[best];
-            if (e->text_bytes < b->text_bytes) continue;
-            if (e->text_bytes == b->text_bytes && e->tokens <= b->tokens) continue;
+        const size_t shared = kv_cache_shared_bytes(e->path, e->text_bytes, prompt_text, prompt_bytes);
+        const int tokens = shared == e->text_bytes ? (int)e->tokens :
+                           prompt_tokens ? (int)((double)prompt_tokens * (double)shared / (double)prompt_bytes) - DS4_REREAD_TOKENS : 0;
+        if (tokens > *held) {
+            *held = tokens;
+            best = i;
         }
-        char sha[41];
-        ds4_kvstore_sha1_bytes_hex(prompt_text, (size_t)e->text_bytes, sha);
-        if (!strcmp(sha, e->sha)) best = i;
     }
     return best;
 }
@@ -1267,6 +1283,7 @@ int ds4_kvstore_try_load_text(ds4_kvstore *kc,
                               ds4_engine *engine,
                               ds4_session *session,
                               const char *prompt_text,
+                              const ds4_tokens *prompt,
                               ds4_tokens *effective_prompt,
                               ds4_kvstore_load_result *result,
                               const ds4_kvstore_trailer_hooks *hooks,
@@ -1278,8 +1295,9 @@ int ds4_kvstore_try_load_text(ds4_kvstore *kc,
     if (!ds4_kvstore_quant_bits_supported(quant_bits)) return 0;
     const int model_id = ds4_engine_model_id(engine);
     const size_t prompt_bytes = strlen(prompt_text);
-    int idx = ds4_kvstore_find_text_prefix(kc, prompt_text, model_id, quant_bits,
-                                           ds4_session_ctx(session));
+    int held;
+    int idx = ds4_kvstore_find_text(kc, prompt_text, prompt ? prompt->len : 0, model_id, quant_bits,
+                                    ds4_session_ctx(session), &held);
     if (idx < 0) return 0;
 
     ds4_kvstore_entry e = kc->entry[idx];
@@ -1293,15 +1311,13 @@ int ds4_kvstore_try_load_text(ds4_kvstore *kc,
     uint32_t text_bytes = 0;
     ds4_kvstore_entry hdr = {0};
     const char *fail_reason = "invalid header";
+    bool whole = true;
     bool header_ok = ds4_kvstore_read_header(fp, &hdr, &text_bytes);
     char *cached_text = NULL;
     if (header_ok) {
         if (hdr.model_id != (uint8_t)model_id) {
             header_ok = false;
             fail_reason = "cached checkpoint was written for a different model";
-        } else if ((uint64_t)text_bytes > prompt_bytes) {
-            header_ok = false;
-            fail_reason = "cached text is longer than prompt";
         } else {
             cached_text = kv_xmalloc((size_t)text_bytes + 1);
             if (fread(cached_text, 1, text_bytes, fp) != text_bytes) {
@@ -1314,10 +1330,13 @@ int ds4_kvstore_try_load_text(ds4_kvstore *kc,
                 if (strcmp(text_sha, e.sha)) {
                     header_ok = false;
                     fail_reason = "cached text hash mismatch";
-                } else if (!ds4_kvstore_byte_prefix_match(prompt_text, prompt_bytes,
-                                                          cached_text, text_bytes)) {
-                    header_ok = false;
-                    fail_reason = "cached text prefix mismatch";
+                } else {
+                    whole = ds4_kvstore_byte_prefix_match(prompt_text, prompt_bytes,
+                                                          cached_text, text_bytes);
+                    if (!whole && !prompt) {
+                        header_ok = false;
+                        fail_reason = "cached text prefix mismatch";
+                    }
                 }
             }
         }
@@ -1330,8 +1349,11 @@ int ds4_kvstore_try_load_text(ds4_kvstore *kc,
     {
         const ds4_tokens *loaded_tokens = ds4_session_tokens(session);
         if (loaded_tokens && loaded_tokens->len == (int)hdr.tokens) {
-            loaded = (int)hdr.tokens;
-            if (effective_prompt) {
+
+            loaded = whole ? (int)hdr.tokens : ds4_session_reach(session, ds4_session_common_prefix(session, prompt));
+            if (effective_prompt && !whole) {
+                ds4_kvstore_tokens_copy_prefix(effective_prompt, prompt, prompt->len);
+            } else if (effective_prompt) {
                 /* The cache lookup was by bytes, but the graph state is still
                  * the exact token history stored in the payload.  Build the
                  * prompt from that exact history and tokenize only the text
@@ -1376,8 +1398,9 @@ int ds4_kvstore_try_load_text(ds4_kvstore *kc,
         const char *key_kind = ds4_kvstore_key_kind(hdr.ext_flags);
         ds4_kvstore_touch_file(path, hdr.hits + 1);
         kv_logf(kc, DS4_KVSTORE_LOG_KVCACHE,
-                "%s: kv cache hit text%s%s tokens=%d text=%u quant=%u key=%s load=%.1f ms file=%s",
+                "%s: kv cache hit %s%s%s tokens=%d text=%u quant=%u key=%s load=%.1f ms file=%s",
                 kv_log_name(kc),
+                whole ? "text" : "beginning",
                 responses_protocol ? " " : "",
                 responses_protocol ? "RESPPROTO" : "",
                 loaded, text_bytes, hdr.quant_bits, key_kind, load_ms, path);
@@ -1386,9 +1409,9 @@ int ds4_kvstore_try_load_text(ds4_kvstore *kc,
             result->text_bytes = text_bytes;
             result->text_offset = offset;
             result->quant_bits = hdr.quant_bits;
-            result->ext_flags = hdr.ext_flags;
+            result->ext_flags = whole ? hdr.ext_flags : 0;
             result->load_ms = load_ms;
-            result->path = kv_xstrdup(path);
+            result->path = whole ? kv_xstrdup(path) : NULL;
         }
     }
     free(cached_text);

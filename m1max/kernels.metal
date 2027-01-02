@@ -1204,26 +1204,26 @@ kernel void gather_block_scores(constant uint &stride [[buffer(0)]], device cons
 
 kernel void score_inside_blocks(constant Search *searches [[buffer(0)]], device const half *queries [[buffer(1)]], device const float *radii [[buffer(2)]],
     device const uchar *keys [[buffer(3)]], device uint *scores [[buffer(4)]], device const uint *blocks [[buffer(5)]],
-    threadgroup float *products [[threadgroup(0)]], THREAD)
+    constant uint &kept [[buffer(6)]], threadgroup float *products [[threadgroup(0)]], THREAD)
 {
     const uint row = group.y;
-    device const uint *four = blocks + row * BEST_BLOCKS + group.x * 4;
-    device uint *to = scores + row * BLOCK_SCORES;
+    device const uint *four = blocks + row * kept + group.x * 4;
+    device uint *to = scores + row * 9 * kept;
     const uint eights[4] = {four[0] * 8, four[1] * 8, four[2] * 8, four[3] * 8};
     compare_places(queries + row * SEARCH_HEADS * SEARCH_WIDTH, keys, eights, products, lane);
     if (lane < 4)
-        to[PLACES_IN_BLOCKS + group.x * 4 + lane] = four[lane];
+        to[8 * kept + group.x * 4 + lane] = four[lane];
     const float score = add_heads(products + lane * 32, radii + row * SEARCH_HEADS);
     to[group.x * 32 + lane] = four[lane / 8] * 8 + lane % 8 < searches[row].places ? as_type<uint>(score) : NEVER;
 }
 
 kernel void hide_inside_blocks(device uint *scores [[buffer(0)]], device const uint *blocks [[buffer(1)]], device const uint *hidden [[buffer(2)]],
-    uint2 at [[thread_position_in_grid]])
+    constant uint &kept [[buffer(3)]], uint2 at [[thread_position_in_grid]])
 {
     const uint i = at.x, block = hidden[i] / 8;
-    blocks += at.y * BEST_BLOCKS;
-    scores += at.y * BLOCK_SCORES;
-    uint low = 0, high = BEST_BLOCKS;
+    blocks += at.y * kept;
+    scores += at.y * 9 * kept;
+    uint low = 0, high = kept;
     while (low < high) {
         const uint middle = (low + high) / 2;
         if (blocks[middle] < block)
@@ -1231,8 +1231,55 @@ kernel void hide_inside_blocks(device uint *scores [[buffer(0)]], device const u
         else
             high = middle;
     }
-    if (low < BEST_BLOCKS && blocks[low] == block)
+    if (low < kept && blocks[low] == block)
         scores[low * 8 + hidden[i] % 8] = NEVER;
+}
+
+/* ---- what is read into a long conversation searches it in two steps. The score of a place is the sum over the heads of weight x max(product, 0), which is
+   half of a straight line and half of the products' sizes. The line of all heads together is one question; it names the groups of eight places that are worth
+   the exact score. */
+kernel void draw_search_lines(device const half4 *queries [[buffer(0)]], device const float *radii [[buffer(1)]], device half4 *lines [[buffer(2)]], THREAD)
+{
+    const uint row = group.x;
+    float4 line = 0.0f;
+    for (uint head = 0; head < SEARCH_HEADS; head++)
+        line += float4(queries[(row * SEARCH_HEADS + head) * (SEARCH_WIDTH / 4) + lane]) * radii[row * SEARCH_HEADS + head];
+    const float4 size = abs(line);
+    const float highest = simd_max(max(max(size.x, size.y), max(size.z, size.w)));
+    lines[row * (SEARCH_WIDTH / 4) + lane] = half4(line / max(highest, 1.0e-30f));
+}
+
+/* The best place on the line of every eight, for 32 rows at once: they stand where else the heads of one row stand. The group of the newest place always stays. */
+kernel void find_peaks_on_lines(constant Search *searches [[buffer(0)]], constant uint2 &shape [[buffer(1)]], device const half *lines [[buffer(2)]],
+    device const uchar *keys [[buffer(3)]], device uint *peaks [[buffer(4)]], threadgroup float *products [[threadgroup(0)]], THREAD)
+{
+    const uint rows = shape.x, groups = shape.y, row = group.y * 32 + lane, begin = min(group.x * 32, groups * 8 - 32);
+    const uint eights[4] = {begin, begin + 8, begin + 16, begin + 24};
+    compare_places(lines + group.y * 32 * SEARCH_WIDTH, keys, eights, products, lane);
+    if (row >= rows)
+        return;
+    const uint places = searches[row].places;
+    for (uint i = group.x * 4 - begin / 8; i < 4; i++) {   /* the last team looks at the last 32 places, and some of them are its neighbour's */
+        float best = -MAXFLOAT;
+        for (uint j = 0; j < 8; j++)
+            if (eights[i] + j < places)
+                best = max(best, products[(i * 8 + j) * 32 + lane]);
+        peaks[row * groups + begin / 8 + i] = begin / 8 + i == (places - 1) / 8 ? 0x7F800000u : as_type<uint>(best);
+    }
+}
+
+/* The peaks of groups whose exact scores lie one behind the other, their numbers behind them; the numbers stand behind the peaks once more. */
+kernel void find_peaks_of_chosen(constant Search *searches [[buffer(0)]], constant uint &kept [[buffer(1)]], device const uint *scores [[buffer(2)]],
+    device uint *peaks [[buffer(3)]], uint2 at [[thread_position_in_grid]])
+{
+    scores += at.y * 9 * kept;
+    peaks += at.y * 2 * kept;
+    const uint block = scores[8 * kept + at.x];
+    uint best = 0;
+    for (uint i = 0; i < 8; i++)
+        best = max(best, as_ordered(scores[8 * at.x + i]));
+    peaks[at.x] = block == (searches[at.y].places - 1) / 8 ? 0x7F800000u : from_ordered(best);
+    peaks[kept + at.x] = block;
 }
 
 /* Among many places first the best of every eight are compared (step 0), then all places of the best 512 groups (step 2). */
@@ -1255,7 +1302,8 @@ kernel void find_peaks_of_eight(constant uint2 &shape [[buffer(0)]], device cons
 
 /* ---- the best of a list, in the order in which they stand there. The lowest score that still belongs to them is found digit by digit:
    eleven bits, eleven, ten. Then every team marks what is higher, and what is equal as long as there is room, and the marks before it say
-   where it writes. naming 1: the places of the list itself; 2, 3: the list holds groups or blocks of eight, whose numbers stand behind it. */
+   where it writes. naming 1: the places of the list itself; 2, 3: the list holds groups or blocks of eight, whose numbers stand behind it;
+   4: its entries are blocks themselves, and their numbers stand behind them. */
 struct Selection {
     uint count, wanted, stride, wanted_stride, naming;
 };
@@ -1367,8 +1415,10 @@ kernel void select_best(constant Selection &selection [[buffer(0)]], device cons
             const uint equal_here = popcount(equal_marks & before_lane);
             if (is_higher || (is_equal && equal_here < still_needed)) {
                 uint name = i + lane;
-                if (selection.naming > 1)
-                    name = scores[selection.stride - (selection.naming == 3 ? BEST_BLOCKS : SELECTED_MEMORIES) + name / 8] * 8 + name % 8;
+                if (selection.naming == 4)
+                    name = scores[selection.stride - count + name];
+                else if (selection.naming > 1)
+                    name = scores[selection.stride - count / 8 + name / 8] * 8 + name % 8;
                 best[place + popcount(higher_marks & before_lane) + min(equal_here, still_needed)] = int(name);
             }
             equal_so_far += popcount(equal_marks);

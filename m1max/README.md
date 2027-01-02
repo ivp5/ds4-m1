@@ -154,6 +154,7 @@ OPENCODE_CONFIG_CONTENT='{"provider":{"ds4":{"npm":"@ai-sdk/openai-compatible","
 
 - **Interfaces:** the server speaks the interfaces of OpenAI (chat, completions, responses) and Anthropic (messages), with streaming, tools and pictures.
 - **How long the model thinks:** your program can send `reasoning_effort` with a number from 1 to 100, or with `low` (50), `high` (75) or `max` (100). A request without `reasoning_effort` gets level 25, like in the agent. Lower levels are faster.
+- **Temperature:** while the model thinks, the server uses temperature 1, whatever a program asks for, like DeepSeek's own API. Without thinking the program's number counts.
 - **JSON answers:** a chat request with `response_format` of type `json_object` or `json_schema` gets JSON. The server writes the requested form into the model's instructions in the words the model was trained with. In our test 8 of 8 answers were plain JSON, and 4 of 4 had exactly the fields of the schema. The server does not force the form with a grammar, so a program should still check the answer.
 - **Repeated text:** the server reads a text only once. A repeated request, or a new question about a text the server has already read, is answered at once.
 - **Subagents, titles, a second window:** when another request needs the place of a long conversation, the server keeps the long one on the SSD. The next answer in the long conversation starts after about 1 second, also after a restart of the server. The conversations lie in `~/.ds4/server-kv`, 4 GB at most. `--kv-disk-dir off` turns this off.
@@ -207,14 +208,10 @@ A change takes effect with the next token. The server has the options `--defused
 
 ## Memory
 
-- **Free memory is used:** the engine takes free memory while it works. When other programs need memory, the engine gives memory back. When memory is very short, the engine waits up to 15 minutes and keeps your conversation.
-- **After a pause** macOS may have used the memory for something else. The first key you press brings the model back.
+- **Free memory is used:** the engine takes free memory while it works, and keeps it locked during a pause, so that macOS does not compress it. As soon as macOS starts to compress the memory of any program, the engine gives memory back step by step, during work and during a pause. When memory is very short, the engine waits up to 15 minutes and keeps your conversation.
 - **Exit codes:** 75 means that the engine already runs in another window. 76 means that the Mac was running out of memory. 77 means that there is too little memory to start.
-- **A higher limit for the GPU:** macOS limits how much memory the GPU may hold. All measurements were made with the following higher limit, which lasts until the next restart of the Mac:
-
-```sh
-sudo sysctl -w iogpu.wired_limit_mb=59808 vm.global_user_wire_limit=58497454571 vm.user_wire_limit=58497454571
-```
+- **To keep more memory free for other programs,** start with `--ssd-streaming-cache-experts 3000`. The engine then keeps 3,000 of the 15,360 experts in memory instead of up to 4,500. That is about 13 GB less, and the model writes about 3% slower.
+- **Graphics memory:** on a Mac with 64 GB, macOS lets the graphics chip hold about 48 GB. The engine leaves 5 GB of that for the windows of other programs. Nobody has to raise this limit, as an earlier version of this page advised. A restart of the Mac brings the normal limit back.
 
 ## Setup
 

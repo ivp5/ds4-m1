@@ -192,6 +192,7 @@ static uint64_t work_size;
     K(FINISH_SHORT_QUERY) K(FINISH_QUERIES) K(STORE_KEYS_VALUES) K(ATTEND) K(FINISH_HEADS) K(PAGE_ATTEND) \
     K(SCORE_MEMORIES) K(SCORE_INSIDE_BLOCKS) K(HIDE_MEMORIES) K(HIDE_LATER_PLACES) K(HIDE_INSIDE_BLOCKS) \
     K(FIND_PEAKS_OF_EIGHT) K(FIND_PEAKS_OF_BLOCKS) K(GATHER_BLOCK_SCORES) K(SELECT_BEST) K(MERGE_PAIRS) \
+    K(DRAW_SEARCH_LINES) K(FIND_PEAKS_ON_LINES) K(FIND_PEAKS_OF_CHOSEN) \
     K(CHOOSE_EXPERTS) K(WAIT_FOR_FLAG) K(CUT_INTO_BIT_PLANES) K(EXPERT_GATES_2) K(EXPERT_GATES_4) K(MULTIPLY_EXPERTS_DOWN) K(ADD_SIX_EXPERTS) \
     K(PAGE_GATES_1) K(PAGE_GATES_2) K(PAGE_GATES_4) K(CUT_MIDDLE_INTO_PLANES) K(PAGE_EXPERTS_DOWN) K(ADD_PAGE_EXPERTS) K(APPLY_GATE) \
     K(KEEP_FOR_SMALL_MODEL) K(SMALL_CHOOSE_EXPERTS) K(SMALL_EXPERT_GATES) K(SMALL_EXPERTS_DOWN) K(ADD_SMALL_EXPERTS) K(SMALL_VOCABULARY) \
@@ -206,7 +207,7 @@ static const char *const kernel_names[KERNELS] = {KERNEL_LIST(AS_TEXT)};
 static id<MTLComputePipelineState> pipelines[KERNELS];
 
 /* ======== FILES ======== */
-enum { CORE, SPARK, PAIRS, FOLLOWERS, TAUGHT, BEGINNING, DENSE, DRAFT, FIRST_LOOK, UPPER_KEYS, PHRASE_GATES, FILES };   /* from DENSE on the GPU reads them */
+enum { CORE, SPARK, PAIRS, FOLLOWERS, TAUGHT, BEGINNING, DENSE, DRAFT, FIRST_LOOK, PHRASE_GATES, FILES };   /* from DENSE on the GPU reads them */
 static struct {
     const char *name;
     uint8_t *at;
@@ -221,7 +222,6 @@ static struct {
     [DENSE] = {"dense/dense6_q4s8e.bin"},
     [DRAFT] = {"dense/draft9_q4s8e.bin"},
     [FIRST_LOOK] = {"dense/joint_q2s.bin"},
-    [UPPER_KEYS] = {"dense/upper_keys.bin"},
     [PHRASE_GATES] = {"dense/phrase_gates.bin"}};
 static char model_folder[1024], problem_message[512];
 static int expert_files[LAYERS], phrase_file;
@@ -315,13 +315,12 @@ enum {
 static id<MTLBuffer> shelf_buffer[SHELF_TOTAL];
 static uint8_t *shelf_address[SHELF_TOTAL];
 static uint64_t shelf_gpu_address[SHELF_TOTAL];
-static int slot_count, slot_limit = EXPERT_TOTAL;
+static int slot_count, slot_limit = EXPERT_TOTAL, locked_shelf_count;
 static int slot_of_expert[EXPERT_TOTAL];      /* -1: it lies on the drive only */
 static int expert_in_slot[EXPERT_TOTAL];      /* -1: vacant */
 static uint32_t slot_last_needed[EXPERT_TOTAL];
 static uint32_t layer_clock = 1024, oldest_busy_clock;   /* what was needed since then the GPU may still read */
 static int vacant_slots[EXPERT_TOTAL], vacant_slot_count;
-static bool shelves_are_lent;
 static GpuLocation gate_addresses, up_addresses, down_addresses;   /* of every expert, for the GPU; 0: absent */
 static id resident_buffers;
 
@@ -365,9 +364,11 @@ static uint64_t experts_brought, bytes_brought, experts_wanted, experts_found;
 /* ---- The memory of this Mac. Everybody shares it; the engine takes what others leave and gives it back. */
 static const double GIBIBYTE = 1073741824.0;
 static const double ALWAYS_FREE_GIB = 4, SHELF_GIB = (double)EXPERTS_PER_SHELF * EXPERT_BYTES / 1073741824.0;
+/* What the GPU may hold is one number for all programs, 48 GiB on a Mac as it comes. Their windows take some 4 of it; until 2 January 2027 the engine left .35. */
+static const double GPU_ROOM_OF_OTHERS_GIB = 5;
 enum { MEMORY_CHECK_INTERVAL_MS = 250 };
 static struct {
-    double all, wired, squeezed, swapped, anonymous, reusable, free, files;
+    double all, wired, squeezed, squeezing, swapped, anonymous, reusable, free, files;   /* GiB; squeezing: GiB a second that macOS puts into its compressor */
     int pressure;
 } memory_figures;
 static mach_port_t mac_host;
@@ -375,12 +376,12 @@ static int lock_file = -1;
 static double swap_at_start;                   /* GiB; all growth is counted from here */
 static double shrink_at_growth = 1;            /* so much growth: every shelf that can be spared leaves */
 static double pause_at_growth = 2;             /* so much growth: all shelves leave and the engine waits */
-static double last_memory_check[2];            /* between two evaluations, inside a long text */
+static double last_memory_check[3];            /* between two evaluations, inside a long text, while nothing is to do */
 static double memory_calm_since, last_activity_time;
-static uint64_t lending_count, experts_lost_by_lending;
-static bool lending_figures_wanted;            /* --inside on */
+static uint64_t squeezed_page_count;            /* by macOS, of anybody, since the Mac was started */
+static double squeezed_page_time;
+static const double SQUEEZED_GIB_A_SECOND = .1; /* more than this means that somebody needs memory */
 static char page_states[(size_t)EXPERTS_PER_SHELF * EXPERT_BYTES / 16384], shared_memory_path[32];
-static double swapped_out_total, swapped_out_most, reclaiming_ms, reclaimed_time, first_activity_ms;
 
 /* ---- Which experts a row gets. A row of the text asks the router of every layer for six of 384 experts. */
 static float absence_cost[EXPERT_TOTAL];            /* what doing without this expert costs, against the others */
@@ -388,6 +389,7 @@ static int router_names[ROWS_PER_EVALUATION][6];    /* as the router chose them 
 static float router_weights[ROWS_PER_EVALUATION][6];
 static bool is_available[EXPERTS_PER_LAYER];        /* it lies in memory, or the evaluation waits for it */
 static bool is_minor[6 * ROWS_PER_EVALUATION];
+static float row_next_chance[ROWS_PER_EVALUATION];      /* how sure the word behind a row is before the round */
 static float expert_bid[EXPERTS_PER_LAYER];
 static float minor_share = .04f;                    /* below this part of a row an expert is minor */
 static float upper_minor_share = .08f;              /* and below this one in the layers 20 to 39 of a round, if its neighbour does not want it */
@@ -475,6 +477,7 @@ static GpuLocation shared_middle, bit_planes_a, bit_planes_b, expert_middle, exp
 static GpuLocation layer_output, page_output, phrase_vectors, phrase_numbers, token_scores;
 static GpuLocation compressed_router[LAYERS], compressed_phrase_projection[PHRASE_TABLES], phrase_directions[PHRASE_TABLES];
 enum { ROUTER_BYTES = EXPERTS_PER_LAYER * ROW_WIDTH / 32 * 33 };   /* behind the router of a layer stand the maps that foretell the routers two and four layers later */
+static int groups_for_one_scored = 8;                       /* what is read into a long conversation scores one of so many groups of eight places; 0: all */
 static int best_blocks_first_row;                           /* the row of the chapter whose blocks stand first */
 enum { PAIR_RING_BYTES = (RING_ROWS + 8) * 2048, PARTIAL_HEADS_BYTES = 40 * HEADS * 516 * 4,
        BLOCK_SCORES_BYTES = 9 * BEST_BLOCK_TOTAL * 4 };
@@ -543,7 +546,7 @@ static TokenChoice small_model_choices[PREDICTION_LIMIT];
 static float adjusted_scores[VOCABULARY_SIZE], relative_weights[VOCABULARY_SIZE], remaining_probability[VOCABULARY_SIZE];
 static int sorted_tokens[VOCABULARY_SIZE];
 static uint32_t sorting_keys[VOCABULARY_SIZE];
-static float adjustment_limit = 2;          /* in a thought a token keeps its probability within this factor */
+static float adjustment_limit = 1.5f;       /* in a thought a token keeps its probability within this factor */
 static float small_probabilities[4096], adjusted_probabilities[4096];
 static TokenChoice adjusted_choice;
 static int32_t candidate_tokens[64 + FOLLOWERS_PER_TOKEN];
@@ -580,7 +583,7 @@ static const float initial_acceptance[2][5][10] = {
             0.999f}}};
 
 /* ======== A CONVERSATION ======== ds4-server may hold several; the engine works for one at a time */
-enum { PICTURE_LIMIT = DS4_MAX_PICTURES, CONVERSATION_LIMIT = 64, BOOKMARK_TOTAL = 12,
+enum { PICTURE_LIMIT = DS4_MAX_PICTURES, CONVERSATION_LIMIT = 64, BOOKMARK_TOTAL = 11,
        LISTING_ROOM = 1 << 19, LISTING_TABLE_SIZE = 1 << 18, LISTING_KEY_LENGTH = 8 };
 /* token_flags */
 enum {
@@ -618,18 +621,14 @@ typedef struct {
     int long_memory_room;                               /* for so many tokens; it grows with the text */
     int hidden_position_count[2], hidden_because_of[2][LONGEST_TEXT];
     int visible_row_count;                              /* how far back a row sees */
-    int oldest_upper_row;                               /* the upper layers know the rows from here on */
+    int oldest_lower_row, oldest_upper_row;             /* the lower, the upper layers know the recent rows from here on */
     struct {                                            /* the recent rows of all layers behind a position */
         int at;
-        union {
-            uint16_t key_value_rows[ALL_LAYERS][RECENT_ROWS][KEY_VALUE_WIDTH];
-            uint32_t span[LOWER_LAYERS][RECENT_ROWS][KEY_VALUE_WIDTH];
-        };
+        uint16_t key_value_rows[ALL_LAYERS][RECENT_ROWS][KEY_VALUE_WIDTH];
         float pool[6][KEY_VALUE_WIDTH];
     } bookmarks[BOOKMARK_TOTAL];
     int oldest_rewind_position;                         /* going back to here and later costs nothing */
-    int inner_bookmark_position, last_page_end, last_page_offset;   /* the last bookmark holds these two, lower layers only */
-    int interrupted_position, branch_position;
+    int remembered_position;                            /* what is read again in front of it has its places in the long memory already */
 
     /* repetition: for every token */
     int quoted_from[LONGEST_TEXT], quotation_start[LONGEST_TEXT], new_token_count[LONGEST_TEXT + 1];
@@ -678,13 +677,6 @@ typedef struct {
 } Conversation;
 static Conversation first_conversation, *conversations[CONVERSATION_LIMIT] = {&first_conversation};
 static Conversation *active_conversation = &first_conversation;
-/* What stood in front of the first user message of the conversation that had the only session, kept while a short other request has it.
-   Two rooms: the state that comes back stays whole while the one that leaves is written beside it. */
-enum { ASIDE_ROOM = 16 << 20 };
-static uint8_t aside_room[2][ASIDE_ROOM + 1];
-static uint64_t aside_bytes;
-static int aside_side;
-static Conversation *aside_owner;
 enum { LONG_MEMORY_PARTS = 2 * LONG_MEMORIES + 2, LONG_MEMORY_STEP = 8192 };   /* 7 MB a step: never more than one expert's room lies idle */
 static const int long_memory_bytes_per_token[LONG_MEMORY_PARTS] = {MEMORY_VALUE_BYTES / 2, MEMORY_VALUE_BYTES / 2, MEMORY_VALUE_BYTES / 2, MEMORY_VALUE_BYTES,
     MEMORY_KEY_BYTES / 2, MEMORY_KEY_BYTES / 2, MEMORY_KEY_BYTES / 2, MEMORY_KEY_BYTES, 4, 4};   /* values, keys, hidden positions */
@@ -710,14 +702,11 @@ static Conversation *announced_phrase_owner;
 #define hidden_position_count active_conversation->hidden_position_count
 #define hidden_because_of active_conversation->hidden_because_of
 #define visible_row_count active_conversation->visible_row_count
+#define oldest_lower_row active_conversation->oldest_lower_row
 #define oldest_upper_row active_conversation->oldest_upper_row
 #define bookmarks active_conversation->bookmarks
 #define oldest_rewind_position active_conversation->oldest_rewind_position
-#define inner_bookmark_position active_conversation->inner_bookmark_position
-#define last_page_end active_conversation->last_page_end
-#define last_page_offset active_conversation->last_page_offset
-#define interrupted_position active_conversation->interrupted_position
-#define branch_position active_conversation->branch_position
+#define remembered_position active_conversation->remembered_position
 #define quoted_from active_conversation->quoted_from
 #define quotation_start active_conversation->quotation_start
 #define new_token_count active_conversation->new_token_count
@@ -833,7 +822,7 @@ static int shared_chapter_limit = 1024;
 static bool page_is_picture, is_ingesting_pages;
 static GpuLocation chapter_rows, chapter_splits, chapter_memories;
 static GpuLocation packed_rows, partial_products, pair_inputs[2], page_lists;
-static GpuLocation next_layer_experts, next_layer_weights, next_layer_scores, bookmark_staging;
+static GpuLocation next_layer_experts, next_layer_weights, next_layer_scores;
 enum { PAGES_UNDER_WAY = 3, PAGE_BUFFERS = 11 };
 static GpuLocation page_buffers[PAGES_UNDER_WAY][PAGE_BUFFERS];
 static GpuLocation *const page_buffer_in_use[PAGE_BUFFERS] = {&normalized_row, &stream_rows[1], &chosen_experts, &chosen_weights, &page_lists,
@@ -905,18 +894,27 @@ enum { LAST_ROWS = 2 };                             /* the end of a text says wh
 static float last_row_share = .01f;                 /* and they wait for this */
 enum { USER_MESSAGE_ROWS = 128 };
 static int user_message_start, ingested_text_end;
-/* WHAT A TOOL HAS SAID IS READ WITH LESS WORK: without light experts, and only its last rows go through the upper half. Of the rows before them the
-   upper layers need a key with a value each; one matrix a layer foretells them from what stands in front of layer 20. */
+/* WHAT A TOOL HAS SAID IS READ WITH LESS WORK: without light experts, and only its last 32 rows go through the upper half. Nobody sees the rows in front
+   of them there: a key that one matrix a layer foretold for them disturbed the next words more than a row that is missing (.0036 nats with 64 rows and
+   guesses, .0020 with 64 alone, .0029 with 32 alone; rounding makes .0009). */
 static bool is_tool_output;
 static int tool_message_start;                     /* where the last message begins when a tool speaks in it, or the end of the text */
 enum { OWN_WORDS_BEFORE_TOOL = 8 };                 /* so much of the end of the model's reply may be read together with it */
-static int tool_upper_rows = 64;
+static int tool_upper_rows = 32;                    /* of an output of up to 128 tokens all: then the model's own command in front of it stays in sight */
 static uint32_t tool_places = 128;                  /* of the long memory, for its far words: all but the last 128 in front of the end */
 static int far_words_end;
 static int chapter_at;                              /* where the chapter that is being read begins */
-static unsigned earlier_tool_pages;                 /* of that chapter, one bit a whole page: the pages that lie inside an earlier answer of a tool and take the lighter reading, whatever the order pages are looked at in */
+static int least_known_rows = 32;                   /* a bookmark also serves the places in front of it, as long as it holds so many rows in front of them */
+static int reread_rows = DS4_REREAD_TOKENS;                       /* so many tokens make the recent rows again, wherever a text is taken up */
+enum { LONG_MESSAGE_ROWS = 2048 };                 /* a longer message of the user is material that he brings */
+static float page_lightness[CHAPTER_ROWS / PAGE_ROWS], text_lightness;   /* of every whole page of that chapter the part of tool_minor_bar that holds for it: 1 inside an earlier answer of a tool, .5 inside a long message of the user, 0: read with every expert */
 static bool pages_are_written;                       /* a long quotation: its rows may not look at what is hidden from every written row */
-static float tool_minor_share = .16f;               /* there an expert is minor below this part of a row, in a layer whose experts are worth .001 */
+/* There an expert is minor below this part of a row (by the weights to the power of 3.5). The bars stand where the harm was measured, a block of four layers
+   at a time, against the original: the layers 16 to 19 bear seven times less than 4 to 7. */
+static const float written_minor_bar[LAYERS] = {.08f, .08f, .08f, .08f, .06f, .06f, .06f, .04f, .03f, .03f, .02f, .02f, .02f, .02f, .01f, .01f, .01f, .01f, .01f, .02f,
+    .02f, .02f, .02f, .02f, .03f, .04f, .06f, .06f, .08f, .1f, .1f, .1f, .08f, .08f, .08f, .06f, .06f, .06f, .06f, .06f};   /* the part of a written row below which an expert is left out: 1.1 ms a word of 24, +.0013 nats from the original (5,067 words of two repairs) */
+static const float tool_minor_bar[LOWER_LAYERS] = {.201f, .283f, .255f, .132f, .218f, .239f, .198f, .188f, .078f, .081f, .083f, .085f, .141f, .165f, .284f, .812f,
+    .063f, .07f, .09f, .062f};
 static float tool_generosity = 1.5f;                /* and so many new experts come for every 43 rows */
 static bool is_quick_ingestion;                     /* minor experts are left out in the lower layers too */
 static float generosity = 4;                        /* new experts for every 43 rows */
@@ -1035,7 +1033,6 @@ static const struct {
     ROOM(chapter_memories, CHAPTER_ROWS * SELECTED_MEMORIES * 4), ROOM(packed_rows, 4 * PACKED_ROWS_BYTES), ROOM(partial_products, 4 * PARTIAL_PRODUCT_BYTES),
     ROOMS(pair_inputs, PAGE_ROWS * 2048), ROOM(page_lists, PAGE_LISTS_LENGTH * 4), ROOM(next_layer_experts, PAGE_USES), ROOM(next_layer_weights, PAGE_USES),
     ROOM(next_layer_scores, 2 * ROUTED_ROWS),
-    ROOM(bookmark_staging, sizeof bookmarks[0].span + sizeof bookmarks[0].pool),
     ROOM(page_buffers[1][0], FLOAT_ROWS), ROOM(page_buffers[1][1], STREAM_ROWS), ROOM(page_buffers[1][2], PAGE_USES), ROOM(page_buffers[1][3], PAGE_USES),
     ROOM(page_buffers[1][4], PAGE_LISTS_LENGTH * 4), ROOM(page_buffers[1][5], PAGE_USES), ROOM(page_buffers[1][6], PAGE_USES),
     ROOM(page_buffers[1][7], PAGE_ROWS * SPLIT_BYTES), ROOM(page_buffers[1][8], PAGE_ROWS * KEY_VALUE_WIDTH * 4),
@@ -1053,6 +1050,8 @@ static const struct {
 
 /* ======== CODE ======== in the order in which it runs. These are called before they stand. */
 static bool collect_events(void);
+static void observe_memory(void), give_shelves_to_others(int fewest);
+static bool others_need_memory(void);
 static void wait_for_gpu_task(id<MTLCommandBuffer> task);
 static void rebuild_listings(int length);
 static void evaluate_many_rows(int position, int rows);
@@ -2656,17 +2655,6 @@ static int find_most_useful_absent_expert(void)
     return -1;
 }
 
-/* ---- lending: an idle engine lets macOS take its shelves without writing them to the swap file */
-static void lend_shelves(void)
-{
-    if (shelves_are_lent || shared_shelves)
-        return;
-    shelves_are_lent = true;
-    lending_count++;
-    for (int shelf = 0; shelf < slot_count / EXPERTS_PER_SHELF; shelf++)
-        [shelf_buffer[shelf] setPurgeableState:MTLPurgeableStateVolatile];
-}
-
 static double compute_swapped_out_memory(void)
 {
     long pages = 0;
@@ -2677,36 +2665,6 @@ static double compute_swapped_out_memory(void)
             pages += !(page_states[page] & MINCORE_INCORE);
     }
     return (double)pages * 16384 / GIBIBYTE;
-}
-
-static void reclaim_shelves(void)
-{
-    if (!shelves_are_lent)
-        return;
-    shelves_are_lent = false;
-    double begun = current_milliseconds();
-    if (lending_figures_wanted) {
-        double swapped_out = compute_swapped_out_memory();
-        swapped_out_total += swapped_out;
-        swapped_out_most = fmax(swapped_out_most, swapped_out);
-    }
-    for (int shelf = 0; shelf < slot_count / EXPERTS_PER_SHELF; shelf++) {
-        if ([shelf_buffer[shelf] setPurgeableState:MTLPurgeableStateNonVolatile] != MTLPurgeableStateEmpty)
-            continue;
-        experts_lost_by_lending += EXPERTS_PER_SHELF;
-        for (int slot = shelf * EXPERTS_PER_SHELF; slot < (shelf + 1) * EXPERTS_PER_SHELF; slot++)
-            vacate_slot(slot);
-    }
-    reclaimed_time = current_milliseconds();
-    reclaiming_ms += reclaimed_time - begun;
-}
-
-/* The first work behind a lending is done. */
-static void note_first_activity(void)
-{
-    if (reclaimed_time)
-        first_activity_ms += current_milliseconds() - reclaimed_time;
-    reclaimed_time = 0;
 }
 
 /* ---- deliveries */
@@ -2757,10 +2715,9 @@ static bool wait_for_drive(void)
     return count > 0;
 }
 
-/* The only way from the drive into a slot: whatever takes it finds the shelves reclaimed. */
+/* The only way from the drive into a slot. */
 static void bring_expert(int expert, int urgency, int layer)
 {
-    reclaim_shelves();
     while (active_delivery_count == DELIVERY_TOTAL && !cancel_waiting_filler()) {
         begin_waiting_deliveries(false);
         wait_for_drive();
@@ -2950,7 +2907,6 @@ static int maintain_shelves_while_idle(void)
     double now = current_milliseconds();
     if (ds4_keys && now - last_activity_time > 1000) {   /* somebody types, or a client has come */
         last_activity_time = now;
-        reclaim_shelves();
         send_gpu_task();
     }
     ds4_keys = false;
@@ -2959,12 +2915,25 @@ static int maintain_shelves_while_idle(void)
         begin_waiting_deliveries(true);
         return 1;
     }
-    if (shelves_are_lent || shared_shelves)
+    if (shared_shelves)
         return -1;
-    if (now - last_activity_time < 2000)
-        return (int)(2001 - (now - last_activity_time));
-    lend_shelves();
-    return -1;
+    if (now - last_activity_time < 1000)      /* a task may still hold what it was sent with */
+        return (int)(1001 - (now - last_activity_time));
+    /* The GPU's residency locks the shelves only while there is work. What is not locked macOS squeezes, and experts do not get smaller by it: 10 GiB took 9.6. */
+    if (locked_shelf_count < slot_count / EXPERTS_PER_SHELF) {
+        mlock(shelf_address[locked_shelf_count++], (size_t)EXPERTS_PER_SHELF * EXPERT_BYTES);
+        return 1;
+    }
+    if (now - last_memory_check[2] < 250)
+        return 250;
+    last_memory_check[2] = now;
+    observe_memory();
+    if (!others_need_memory())
+        return 500;
+    memory_calm_since = now;
+    forget_finished_gpu_tasks();
+    give_shelves_to_others(memory_figures.pressure >= 2 ? FEWEST_SLOTS : GENTLE_SLOTS);
+    return 250;
 }
 
 /* ======== THE MEMORY OF THIS MAC: 64 GB for everybody. An engine that took too much has stopped the whole
@@ -3000,6 +2969,18 @@ static void observe_memory(void)
     memory_figures.reusable = (double)obtain_macos_number("vm.page_reusable_count") * page;
     memory_figures.swapped = (double)swap.xsu_used / GIBIBYTE;
     memory_figures.pressure = (int)obtain_macos_number("kern.memorystatus_vm_pressure_level");
+    const double now = current_milliseconds();
+    memory_figures.squeezing = squeezed_page_time ? (double)(pages.compressions - squeezed_page_count) * page * 1000 / fmax(50, now - squeezed_page_time) : 0;
+    squeezed_page_count = pages.compressions;
+    squeezed_page_time = now;
+}
+
+/* The shelves are locked, so macOS can take nothing of them: it squeezes what the other programs hold, or writes it to its swap file. As soon as it does,
+   shelves leave. */
+static bool others_need_memory(void)
+{
+    return memory_figures.squeezing > SQUEEZED_GIB_A_SECOND || memory_figures.pressure >= 2 || memory_figures.free + memory_figures.files < 3.5 ||
+           memory_figures.wired >= memory_figures.all - ALWAYS_FREE_GIB - 1;
 }
 
 /* Every engine of ours takes this lock. */
@@ -3030,12 +3011,14 @@ static double compute_spare_memory(void)
            fmax(0, memory_figures.anonymous - memory_figures.reusable) - ALWAYS_FREE_GIB;
 }
 
-/* The slots this Mac can afford beside the other needs of the engine, given in GiB. */
+/* The slots this Mac can afford beside the other needs of the engine, given in GiB. What macOS keeps of files it does not hand over: it squeezes other
+   programs first (3.4 GiB at one start). So two GiB more stay theirs, as long as there is enough for a gentle beginning. */
 static int compute_affordable_slots(double other_needs)
 {
     observe_memory();
     swap_at_start = memory_figures.swapped;
     double spare = compute_spare_memory() - other_needs;
+    spare = fmax(spare - 2, fmin(spare, GENTLE_SLOTS * (double)EXPERT_BYTES / GIBIBYTE));
     return spare > 0 ? (int)(spare * GIBIBYTE / EXPERT_BYTES) / EXPERTS_PER_SHELF * EXPERTS_PER_SHELF : 0;
 }
 
@@ -3178,6 +3161,8 @@ static bool remove_last_shelf(void)
             vacant_slots[vacant++] = vacant_slots[i];
     vacant_slot_count = vacant;
     slot_count = first_slot;
+    if (locked_shelf_count > shelf)
+        locked_shelf_count = shelf;
     @autoreleasepool {
         [(id<MTLResidencySet>)resident_buffers removeAllocation:shelf_buffer[shelf]];
         [(id<MTLResidencySet>)resident_buffers commit];
@@ -3203,6 +3188,14 @@ static void remove_shelves_down_to(int slots)
             collect_deliveries();
         }
     [(id<MTLResidencySet>)resident_buffers requestResidency];
+}
+
+/* As much as macOS would squeeze in half a second, one at least. */
+static void give_shelves_to_others(int fewest)
+{
+    for (int i = 1 + (int)(memory_figures.squeezing * .5 / SHELF_GIB); i && slot_count > fewest; i--)
+        if (!remove_last_shelf())
+            break;
 }
 
 static void exit_before_memory_is_exhausted(double swap_growth)
@@ -3265,7 +3258,7 @@ static void add_shelf_if_affordable(double now)
         ((double)gpu_device.recommendedMaxWorkingSetSize - (double)gpu_device.currentAllocatedSize) / GIBIBYTE;
     if (slot_count >= slot_limit || vacant_slot_count > SLOTS_LEFT_VACANT || now - memory_calm_since < 30000)
         return;
-    if (room < 1.5 || gpu_room < SHELF_GIB + .35 || memory_figures.wired + .6 > memory_figures.all - ALWAYS_FREE_GIB - 2)
+    if (room < 1.5 || gpu_room < SHELF_GIB + GPU_ROOM_OF_OTHERS_GIB || memory_figures.wired + .6 > memory_figures.all - ALWAYS_FREE_GIB - 2)
         return;
     if (!add_shelf())
         return;
@@ -3279,7 +3272,6 @@ static void adapt_to_available_memory(int page_side)
 {
     const bool is_inside_text = page_side >= 0;
     const double now = last_activity_time = current_milliseconds();
-    reclaim_shelves();
     if (now - last_memory_check[is_inside_text] < MEMORY_CHECK_INTERVAL_MS)
         return;
     last_memory_check[is_inside_text] = now;
@@ -3301,11 +3293,10 @@ static void adapt_to_available_memory(int page_side)
         if (is_inside_text)
             wait_for_gpu_task(page_expert_task[page_side]);
         wait_until_memory_is_available(growth);
-    } else if (is_severe || memory_figures.pressure >= 2 || memory_figures.free + memory_figures.files < 3.5 ||
-               memory_figures.wired >= memory_figures.all - ALWAYS_FREE_GIB - 1) {
+    } else if (is_severe || others_need_memory()) {
         memory_calm_since = now;
-        if (!is_inside_text && slot_count > GENTLE_SLOTS)
-            remove_last_shelf();
+        if (!is_inside_text)
+            give_shelves_to_others(GENTLE_SLOTS);
     } else if (!is_inside_text) {
         add_shelf_if_affordable(now);
     }
@@ -3586,6 +3577,76 @@ static void take_back_double_payments(int rows, int names[][6], float weights[][
         }
 }
 
+/* A light expert of a written row is not computed although it lies in memory (written_minor_bar). One that another row of the round keeps is computed anyway
+   and stays. What is left of the row takes the part of the others. */
+static void leave_out_light_experts(int layer, int rows, int names[][6], float weights[][6])
+{
+    float share[6 * ROWS_PER_EVALUATION];
+    bool may_go[6 * ROWS_PER_EVALUATION];
+    for (int row = 0; row < rows; row++) {
+        float total = 0;
+        for (int use = 6 * row; use < 6 * row + 6; use++) {
+            const float weight = router_names[0][use] >= 0 && router_weights[0][use] > 0 ? router_weights[0][use] : 0;
+            total += share[use] = weight * weight * weight * sqrtf(weight);
+        }
+        for (int use = 6 * row; use < 6 * row + 6; use++) {
+            share[use] = total > 0 ? share[use] / total : 1;
+            may_go[use] = names[0][use] >= 0 && names[0][use] == router_names[0][use] && is_available[names[0][use]] && share[use] < written_minor_bar[layer];
+        }
+    }
+    for (int use = 0; use < 6 * rows; use++)
+        for (int other = 0; may_go[use] && other < 6 * rows; other++)
+            may_go[use] = names[0][other] != names[0][use] || may_go[other];
+    for (int row = 0; row < rows; row++) {
+        float kept = 1;
+        for (int use = 6 * row; use < 6 * row + 6; use++)
+            if (may_go[use]) {
+                kept -= share[use];
+                names[0][use] = -1;
+                weights[0][use] = 0;
+            }
+        for (int use = 6 * row; use < 6 * row + 6 && kept < 1; use++)
+            weights[0][use] *= fminf(1.3f, 1 / kept);
+    }
+}
+
+/* Up to layer 31 a written row works for the rows behind it, above for its own next word. Where that is sure before the round, little is enough: from
+   layer 24 on its three heaviest experts, from 32 on two, and what another row has computed anyway. From the unquantized model: 0 +- .0002 nats; with
+   one expert .006, with none .85. */
+
+static void leave_out_late_experts(int layer, int rows, int names[][6], float weights[][6])
+{
+    const int most = layer >= 32 ? 2 : 3;
+    bool stays[6 * ROWS_PER_EVALUATION] = {false};
+    for (int row = 0; row < rows; row++) {
+        const bool is_sure = row_next_chance[row] >= .95f;
+        for (int i = 0; i < 6; i++) {
+            int heavier = 0;
+            for (int j = 0; j < 6; j++)
+                heavier += names[row][j] >= 0 && (weights[row][j] > weights[row][i] || (weights[row][j] == weights[row][i] && j < i));
+            stays[6 * row + i] = names[row][i] >= 0 && (!is_sure || heavier < most);
+        }
+    }
+    for (int use = 0; use < 6 * rows; use++)      /* what another row has computed anyway costs nothing */
+        for (int other = 0; names[0][use] >= 0 && !stays[use] && other < 6 * rows; other++)
+            if (stays[other] && names[0][other] == names[0][use] && other / 6 != use / 6)
+                stays[use] = true;
+    for (int row = 0; row < rows; row++) {
+        float all = 0, kept = 0;
+        for (int i = 0; i < 6; i++)
+            if (names[row][i] >= 0) {
+                all += weights[row][i];
+                kept += stays[6 * row + i] ? weights[row][i] : 0;
+            }
+        for (int i = 0; i < 6; i++)
+            if (names[row][i] >= 0 && !stays[6 * row + i]) {
+                names[row][i] = -1;
+                weights[row][i] = 0;
+            } else if (kept > 0)
+                weights[row][i] *= fminf(1.3f, all / kept);
+    }
+}
+
 /* Decides for up to six rows which missing experts are worth waiting for; the others are left out. */
 static void choose_experts_for_rows(int layer, int first_row, int rows)
 {
@@ -3670,6 +3731,10 @@ static void choose_experts_for_rows(int layer, int first_row, int rows)
         spare_minor_experts(rows, names, weights);
         take_back_double_payments(rows, names, weights);
     }
+    if (layer < LAYERS && !is_ingesting_pages && evaluated_part_count == 1 && !first_row)
+        leave_out_light_experts(layer, rows, names, weights);
+    if (layer >= 24 && layer < LAYERS && !is_ingesting_pages && evaluated_part_count == 1 && !first_row)
+        leave_out_late_experts(layer, rows, names, weights);
 }
 
 /* ======== THE CURRENT LAYER ======== */
@@ -4006,10 +4071,11 @@ static void wait_for_next_event(void)
 
 /* ======== PHRASES ======== what the last four tokens mean together stands in 24 rows of a table on the drive */
 
-static int picture_containing(int position)
+/* The first picture that has one of these rows, or -1. */
+static int find_picture(int begin, int end)
 {
     for (int i = 0; i < picture_count; i++)
-        if (position >= pictures_in_text[i].at && position < pictures_in_text[i].at + pictures_in_text[i].n)
+        if (end > pictures_in_text[i].at && begin < pictures_in_text[i].at + pictures_in_text[i].n)
             return i;
     return -1;
 }
@@ -4026,7 +4092,7 @@ static void name_phrase(int position, int table, uint64_t *names)
     uint32_t tokens[4];
     bool is_outside = false;   /* in front of the text, or in a picture */
     for (int back = 0; back < 4; back++) {
-        is_outside |= position < back || picture_containing(position - back) >= 0;
+        is_outside |= position < back || find_picture(position - back, position - back + 1) >= 0;
         tokens[back] = is_outside ? phrase_blank : phrase_token_of[text_tokens[position - back]];
     }
     uint64_t name = tokens[0] * phrase_factors[table][0];
@@ -4394,13 +4460,14 @@ static void copy_scores_of_blocks(uint32_t count, uint32_t rows, GpuLocation sco
 }
 
 static void compute_scores_inside_blocks(const uint32_t *places, uint32_t rows, GpuLocation queries, GpuLocation radii,
-    GpuLocation keys, GpuLocation space, GpuLocation blocks)
+    GpuLocation keys, GpuLocation space, GpuLocation blocks, uint32_t kept)
 {
     begin_operation(SCORE_INSIDE_BLOCKS);
     attach_numbers(0, places, 4 * (size_t)rows);
     ATTACH(1, queries, radii, keys, space, blocks);
+    ATTACH_NUMBERS(6, kept);
     attach_scratch(4096);
-    execute_groups(BEST_BLOCK_TOTAL / 4, rows, 1, 32, 1);
+    execute_groups(kept / 4, rows, 1, 32, 1);
 }
 
 static void select_best_inside_blocks(uint32_t rows, GpuLocation space, GpuLocation best)
@@ -4436,7 +4503,7 @@ static void compute_memory_scores(const uint32_t *places, uint32_t score_stride,
 }
 
 /* The places for which a later copy speaks leave the scores of these rows. 'stride' is how many scores a row has; 0: they are those inside its blocks. */
-static void exclude_hidden_places(int memory, uint32_t rows, uint32_t stride, GpuLocation scores, GpuLocation blocks)
+static void exclude_hidden_places(int memory, uint32_t rows, uint32_t stride, GpuLocation scores, GpuLocation blocks, uint32_t kept)
 {
     if (stride) {
         begin_operation(HIDE_MEMORIES);
@@ -4445,6 +4512,7 @@ static void exclude_hidden_places(int memory, uint32_t rows, uint32_t stride, Gp
     } else {
         begin_operation(HIDE_INSIDE_BLOCKS);
         ATTACH(0, scores, blocks);
+        ATTACH_NUMBERS(3, kept);
     }
     ATTACH(2, hidden_positions[memory != 3]);
     execute_threads((uint64_t)hidden_position_count[memory != 3], rows, 256);
@@ -4462,7 +4530,7 @@ static void append_memory_scores(int layer, int memory, uint32_t rows)
             continue;
         if (layer > 20 && is_long_conversation(memory, count))
             compute_scores_inside_blocks(&count, 1, queries, radii, long_memory_keys[memory], inside(page_output, BLOCK_SCORES_BYTES * row),
-                inside(best_blocks, 8192 * row));
+                inside(best_blocks, 8192 * row), BEST_BLOCK_TOTAL);
         else
             compute_memory_scores(&count, count, 1, queries, radii, long_memory_keys[memory], scores_of_memories(row));
     }
@@ -4473,9 +4541,9 @@ static void append_memory_scores(int layer, int memory, uint32_t rows)
         if (!count || !hidden_position_count[memory != 3])
             continue;
         if (layer > 20 && is_long_conversation(memory, count))
-            exclude_hidden_places(memory, 1, 0, inside(page_output, BLOCK_SCORES_BYTES * row), inside(best_blocks, 8192 * row));
+            exclude_hidden_places(memory, 1, 0, inside(page_output, BLOCK_SCORES_BYTES * row), inside(best_blocks, 8192 * row), BEST_BLOCK_TOTAL);
         else
-            exclude_hidden_places(memory, 1, count, scores_of_memories(row), NOWHERE);
+            exclude_hidden_places(memory, 1, count, scores_of_memories(row), NOWHERE, 0);
     }
 }
 
@@ -4520,7 +4588,8 @@ static void describe_sights(int layer, uint32_t rows)
     for (int row = 0; row < rows; row++) {
         enter_row(row);
         const uint32_t position = (uint32_t)evaluated_rows[row].position, reach = layer < LAYERS ? (uint32_t)visible_row_count : RECENT_ROWS + rows;
-        const uint32_t end = layer < LAYERS ? position + 1 : position - (uint32_t)row + rows, recent = end < reach ? end : reach;
+        const uint32_t end = layer < LAYERS ? position + 1 : position - (uint32_t)row + rows, known = end - (uint32_t)(layer < LOWER_LAYERS ? oldest_lower_row : oldest_upper_row);
+        const uint32_t recent = known < reach ? known : reach;
         const uint32_t selected = memory_of_layer(layer) < 0 ? 0 : selected_memory_count[row];
         memcpy(sights[row], (uint32_t[5]){recent, (end - recent) % RING_ROWS, selected, (recent + selected + 15) / 16, position}, sizeof sights[row]);
     }
@@ -5029,7 +5098,8 @@ static int choose_from_remaining_probability(const TokenChoice *large, const Tok
 }
 
 /* Tokens of a thought: every probability of the large model may move towards the small one's by a factor of at most
-   adjustment_limit. That lets more predictions stand and costs .017 nats a token at 2. The end of the thought keeps its own chance: how long a
+   adjustment_limit. That lets more predictions stand: at 1.5 it costs .0032 nats a token from the original and saves .8 ms; the step to 2 would cost .0068
+   more for .45 ms. The end of the thought keeps its own chance: how long a
    thought gets is not for the small model to say. */
 static const TokenChoice *adjust_towards_small_model(const TokenChoice *large, const TokenChoice *small)
 {
@@ -5293,7 +5363,7 @@ static void make_room_for(double needed)
 {
     observe_memory();
     const double gpu_room = ((double)gpu_device.recommendedMaxWorkingSetSize - (double)gpu_device.currentAllocatedSize) / GIBIBYTE;
-    const double lacking = needed + fmax(.5 - compute_spare_memory(), .1 - gpu_room);
+    const double lacking = needed + fmax(.5 - compute_spare_memory(), GPU_ROOM_OF_OTHERS_GIB - .25 - gpu_room);
     const int slots = slot_count - (1 + (int)(lacking / SHELF_GIB)) * EXPERTS_PER_SHELF;
     if (needed > 0 && lacking > 0 && slot_count > FEWEST_SLOTS)
         remove_shelves_down_to(slots > FEWEST_SLOTS ? slots : FEWEST_SLOTS);
@@ -6541,6 +6611,7 @@ static int reconsider_token(int position, int first, const TokenChoice *choice, 
     memset(row_is_inside_word, 0, sizeof row_is_inside_word);
     row_is_inside_word[0] = RECONSIDERED;
     row_importance[0] = row_reach_probability[0] = 1;
+    row_next_chance[0] = 0;
     row_importance[1] = 0;
     evaluate_rows(position, 1);
     row_is_inside_word[0] = 0;
@@ -6689,6 +6760,7 @@ static PreparedRound prepare_predictions(int position, int room, int first_row, 
         const int token = text_tokens[position + row], next = row < count ? text_tokens[position + row + 1] : refused;
         row_importance[first_row + row] = 3.2f * sqrtf(fmaxf(.01f, 1 - acceptance[row]));
         row_acceptance_probability[first_row + row] = row < count ? acceptance[row] : 0;
+        row_next_chance[first_row + row] = row >= count || (is_reconsidered && !row) || (!quoted && choices[row].id[0] != next) ? 0 : quoted ? acceptance[row] : choices[row].most;
         row_is_inside_word[first_row + row] = token_ends_inside_word[token] &&
             (next < 0 ? token_starts_without_space[token] : token_starts_with_letter[next]);
     }
@@ -6790,7 +6862,6 @@ static int generate_some_tokens(int position, int room)
         const PreparedRound round = prepare_predictions(position, row_limit, 0, source, length, kind, true, is_reconsidered);
         const double begun = current_milliseconds();
         evaluate_rows(position, round.n ? round.k : 1);
-        note_first_activity();
         memset(row_is_inside_word, 0, sizeof row_is_inside_word);
         memcpy(missing_cost_copy, missing_cost_of_row, sizeof missing_cost_copy);
         const double ms = current_milliseconds() - begun;
@@ -6928,7 +6999,7 @@ static void append_page_to_long_memory(int layer, int memory, int position, int 
 {
     const bool is_paired = layer != 20;
     const int odd = is_paired ? position % 2 : 0, places = is_paired ? (position + rows) / 2 - position / 2 : rows;
-    const uint64_t first_place = (uint64_t)(is_paired ? position / 2 : position), all = (uint64_t)places;
+    const int first_place = is_paired ? position / 2 : position, known = (is_paired ? remembered_position / 2 : remembered_position) - first_place;
     const GpuLocation ring = inside(pair_ring, PAIR_RING_BYTES * (uint64_t)memory);
     begin_overlap();
     for (int gate = 0; gate <= is_paired; gate++)
@@ -6940,9 +7011,9 @@ static void append_page_to_long_memory(int layer, int memory, int position, int 
         begin_operation(MERGE_PAIRS);
         ATTACH_NUMBERS(0, (uint32_t)odd);
         ATTACH(1, memory_rows, pair_inputs[0], pair_inputs[1], before, inside(before, PAIR_RING_BYTES * LONG_MEMORIES));
-        execute_threads(KEY_VALUE_WIDTH, all, 256);
+        execute_threads(KEY_VALUE_WIDTH, (uint64_t)places, 256);
     }
-    if (places) {
+    if (places > known) {
         const uint32_t step = is_paired + 1;
         normalize_rows(NORMALIZE, memory_rows, KEY_VALUE_WIDTH, memory_norm[layer], memory_rows, NOWHERE, (uint32_t)places);
         multiply_plain_page(PAGE_F16_MATRIX, search_key_matrix[layer], KEY_VALUE_WIDTH, memory_rows, SEARCH_WIDTH, search_keys, (uint32_t)places);
@@ -6951,7 +7022,9 @@ static void append_page_to_long_memory(int layer, int memory, int position, int 
         turn_by_position(memory_rows, KEY_VALUE_WIDTH, 1, position - odd, step, (uint32_t)places, false, later_layer_speeds);
         turn_by_position(search_keys, SEARCH_WIDTH, 1, position - odd, step, (uint32_t)places, false, later_layer_speeds);
         begin_overlap();
-        store_memories(memory, first_place, memory_rows, search_keys, (uint32_t)places);
+        const uint64_t skipped = known > 0 ? (uint64_t)known : 0;
+        store_memories(memory, (uint64_t)first_place + skipped, inside(memory_rows, skipped * KEY_VALUE_WIDTH * 4), inside(search_keys, skipped * SEARCH_WIDTH * 4),
+            (uint32_t)places - (uint32_t)skipped);
     }
     begin_overlap();
     for (int gate = 0; is_paired && gate < 2; gate++)
@@ -6959,30 +7032,82 @@ static void append_page_to_long_memory(int layer, int memory, int position, int 
     end_overlap();
 }
 
-/* Does this row lie in a page of an earlier answer of a tool (mark_earlier_tools)? */
-static bool earlier_tool_page(int position)
+/* How lightly is the page of this row read (mark_light_pages)? */
+static float lightness_of_page(int position)
 {
     const unsigned row = (unsigned)(position - chapter_at);
-    return row < CHAPTER_ROWS && ((earlier_tool_pages >> (row / PAGE_ROWS)) & 1u);
+    return row < CHAPTER_ROWS ? page_lightness[row / PAGE_ROWS] : 0;
 }
 
-static bool is_tool_page(int position)
+static float lightness_of_row(int position)
 {
-    return is_tool_output || earlier_tool_page(position);
+    return is_tool_output ? 1 : lightness_of_page(position);
 }
 
 /* So many places of the long memory the rows of half a page look at that ends here. */
 static uint32_t count_places_for_rows(int layer, int end)
 {
-    return layer < LOWER_LAYERS && (end <= far_words_end || earlier_tool_page(end-1)) ? tool_places : SELECTED_MEMORIES;
+    return layer < LOWER_LAYERS && (end <= far_words_end || lightness_of_page(end - 1) > 0) ? tool_places : SELECTED_MEMORIES;
+}
+
+/* What is read into a long conversation searches it in two steps (draw_search_lines in kernels.metal): one question a row names an eighth of all groups of
+   eight places, and only these get their exact scores. Layer 20 looks at twice the blocks that it keeps for the layers above it, or at more. */
+static uint32_t count_groups_to_score(int layer, uint32_t stored)
+{
+    const uint32_t share = (stored + 7) / 8 / (uint32_t)groups_for_one_scored, least = layer == 20 ? 2 * BEST_BLOCK_TOTAL : SELECTED_MEMORIES;
+    return (share > least ? share : least) + 3 & ~3u;
+}
+
+static bool is_searched_in_two_steps(int layer, uint32_t stored)
+{
+    return groups_for_one_scored && layer <= 20 && stored <= LONGEST_TEXT && 2 * count_groups_to_score(layer, stored) <= (stored + 7) / 8;
+}
+
+/* So much of search_scores a row takes: its line, the peaks, the chosen groups, their scores and, in layer 20, their peaks. */
+static uint32_t size_of_search_in_two_steps(int layer, uint32_t stored)
+{
+    return SEARCH_WIDTH * 2 + ((stored + 7) / 8 + 12 * count_groups_to_score(layer, stored)) * 4;
+}
+
+static void search_in_two_steps(int layer, int memory, const uint32_t *visible, uint32_t stored, uint32_t rows, GpuLocation radii, GpuLocation best, uint32_t places,
+    GpuLocation blocks, bool hides)
+{
+    const uint32_t groups = (stored + 7) / 8, kept = count_groups_to_score(layer, stored);
+    const GpuLocation lines = search_scores, peaks = inside(lines, (uint64_t)(rows + 31 & ~31u) * SEARCH_WIDTH * 2), chosen = inside(peaks, (uint64_t)rows * groups * 4);
+    const GpuLocation scores = inside(chosen, (uint64_t)rows * kept * 4), chosen_peaks = inside(scores, (uint64_t)rows * kept * 36);
+    end_overlap();
+    begin_operation(DRAW_SEARCH_LINES);
+    ATTACH(0, packed_queries, radii, lines);
+    execute_groups(rows, 1, 1, 32, 1);
+    begin_operation(FIND_PEAKS_ON_LINES);
+    attach_numbers(0, visible, 4 * (size_t)rows);
+    ATTACH_NUMBERS(1, rows, groups);
+    ATTACH(2, lines, long_memory_keys[memory], peaks);
+    attach_scratch(4096);
+    execute_groups((groups + 3) / 4, (rows + 31) / 32, 1, 32, 1);
+    select_best(peaks, groups, groups, chosen, kept, kept, rows, 1);
+    compute_scores_inside_blocks(visible, rows, packed_queries, radii, long_memory_keys[memory], scores, chosen, kept);
+    if (hides)
+        exclude_hidden_places(memory, rows, 0, scores, chosen, kept);
+    if (layer == 20) {
+        begin_operation(FIND_PEAKS_OF_CHOSEN);
+        attach_numbers(0, visible, 4 * (size_t)rows);
+        ATTACH_NUMBERS(1, kept);
+        ATTACH(2, scores, chosen_peaks);
+        execute_threads(kept, rows, 256);
+        select_best(chosen_peaks, kept, 2 * kept, blocks, BEST_BLOCK_TOTAL, BEST_BLOCK_TOTAL, rows, 4);
+    }
+    select_best(scores, 8 * kept, 9 * kept, best, places, SELECTED_MEMORIES, rows, 3);
 }
 
 /* Which 512 places of the long memory every row looks at, for as many rows at a time as search_scores has room for. */
 static void append_page_memory_selection(int layer, int memory, int position, int first_row, int rows, uint32_t stored)
 {
     const bool is_long = is_long_conversation(memory, stored), hides = pages_are_written && hidden_position_count[memory != 3];
+    const bool has_two_steps = is_searched_in_two_steps(layer, stored);
+    const int row_bytes = has_two_steps ? (int)size_of_search_in_two_steps(layer, stored) : 4 * (int)stored;
     int most = HALF_PAGE_ROWS;
-    while (most > (32 << 20) / (4 * (int)stored))
+    while (most > (32 << 20) / row_bytes)
         most /= 2;   /* the halves of a page stay whole: they have one number of places */
     begin_overlap();
     multiply_plain_page(PAGE_F16_MATRIX, search_query_matrix[layer], SHORT_QUERY_WIDTH, short_query, SEARCH_HEADS * SEARCH_WIDTH, search_queries, (uint32_t)rows);
@@ -7003,10 +7128,14 @@ static void append_page_memory_selection(int layer, int memory, int position, in
         convert_to_halves(inside(search_queries, (uint64_t)first * SEARCH_HEADS * SEARCH_WIDTH * 4), packed_queries, SEARCH_HEADS * SEARCH_WIDTH * count);
         if (layer > 20 && is_long) {
             end_overlap();
-            compute_scores_inside_blocks(visible, count, packed_queries, radii, long_memory_keys[memory], page_output, blocks);
+            compute_scores_inside_blocks(visible, count, packed_queries, radii, long_memory_keys[memory], page_output, blocks, BEST_BLOCK_TOTAL);
             if (hides)
-                exclude_hidden_places(memory, count, 0, page_output, blocks);
+                exclude_hidden_places(memory, count, 0, page_output, blocks, BEST_BLOCK_TOTAL);
             select_best_inside_blocks(count, page_output, best);
+            continue;
+        }
+        if (has_two_steps) {
+            search_in_two_steps(layer, memory, visible, stored, count, radii, best, places, blocks, hides);
             continue;
         }
         if (visible[0] < stored) {
@@ -7019,7 +7148,7 @@ static void append_page_memory_selection(int layer, int memory, int position, in
         end_overlap();
         compute_memory_scores(visible, stored, count, packed_queries, radii, long_memory_keys[memory], search_scores);
         if (hides)
-            exclude_hidden_places(memory, count, stored, search_scores, NOWHERE);
+            exclude_hidden_places(memory, count, stored, search_scores, NOWHERE, 0);
         if (layer == 20 && is_long) {
             select_best_blocks(0, stored, visible, count, search_scores, inside(page_output, 5 << 20), blocks);
             select_best_blocks(1, stored, visible, count, search_scores, inside(page_output, 5 << 20), blocks);
@@ -7034,33 +7163,13 @@ static void append_page_memory_selection(int layer, int memory, int position, in
     }
 }
 
-/* What a matrix has made of the rows becomes the keys and values that later rows see. */
-static void finish_page_keys(int layer, int position, uint32_t rows)
-{
-    normalize_rows(NORMALIZE, key_value_rows, KEY_VALUE_WIDTH, key_value_norm[layer], key_value_rows, NOWHERE, rows);
-    turn_by_position(key_value_rows, HEAD_WIDTH, 1, position, 1, rows, false, rotation_speeds(layer));
-    reduce_precision(key_value_rows, KEY_VALUE_WIDTH, rows, 1);
-}
-
-/* For the rows of a page that go no farther than layer 20: normalized_row holds them from first_row of the page on. */
-static void foretell_upper_keys(int first_row, int position, int rows)
-{
-    for (int layer = LOWER_LAYERS; layer < ALL_LAYERS; layer++) {
-        const GpuLocation matrix = {model_files[UPPER_KEYS].b, (uint64_t)(layer - LOWER_LAYERS) * KEY_VALUE_WIDTH * ROW_WIDTH * 2};
-        multiply_plain_page(PAGE_F16_MATRIX, matrix, ROW_WIDTH, inside(normalized_row, (uint64_t)first_row * ROW_WIDTH * 4), KEY_VALUE_WIDTH, key_value_rows,
-            (uint32_t)rows);
-        finish_page_keys(layer, position, (uint32_t)rows);
-        copy_into_ring(key_value_rows, recent_keys_values[layer], position, rows);
-    }
-}
-
 /* Half a page enters the ring of recent rows, then its two slices look back. */
 static void append_page_heads(int layer, int memory, int position, int first_row, int rows, uint32_t stored)
 {
     const uint32_t head_bytes = HEADS * HEAD_WIDTH * 4, is_selected = stored > SELECTED_MEMORIES;
     for (int half = 0; half < rows; half += HALF_PAGE_ROWS) {
         const int count = rows - half < HALF_PAGE_ROWS ? rows - half : HALF_PAGE_ROWS, begin = position + half;
-        const int reach = begin >= RECENT_ROWS ? begin - RECENT_ROWS + 1 : 0, oldest = layer >= 20 && reach < oldest_upper_row ? oldest_upper_row : reach;
+        const int reach = begin >= RECENT_ROWS ? begin - RECENT_ROWS + 1 : 0, known = layer < LOWER_LAYERS ? oldest_lower_row : oldest_upper_row;
         begin_overlap();
         copy_into_ring(inside(key_value_rows, (uint64_t)half * 2048), recent_keys_values[layer], begin, count);
         begin_overlap();
@@ -7069,7 +7178,7 @@ static void append_page_heads(int layer, int memory, int position, int first_row
             const uint64_t row = (uint64_t)(half + slice);
             const uint32_t visible = (uint32_t)(memory == 3 ? end : end / 2);
             begin_operation(PAGE_ATTEND);
-            ATTACH_NUMBERS(0, (uint32_t)oldest, (uint32_t)(begin + slice), RECENT_ROWS, memory < 0 ? 0 : is_selected ? count_places_for_rows(layer, begin + count) : visible,
+            ATTACH_NUMBERS(0, (uint32_t)(reach < known ? known : reach), (uint32_t)(begin + slice), RECENT_ROWS, memory < 0 ? 0 : is_selected ? count_places_for_rows(layer, begin + count) : visible,
                 memory < 0 || memory == 3 ? 1 : 2, is_selected);
             ATTACH(1, inside(query_rows, row * head_bytes), recent_keys_values[layer], memory < 0 ? recent_keys_values[layer] : long_memory_values[memory],
                 is_selected ? inside(chapter_memories, (row + (uint64_t)first_row) * 2048) : first_512_numbers, inside(head_outputs, row * head_bytes),
@@ -7119,8 +7228,10 @@ static void begin_page_attention(int layer, int position, int first_row, int cou
     combine_page_streams(streams, attention_mixer[layer], attention_mixer_scale[layer], attention_mixer_base[layer], shares, layer ? 24 : 4,
         attention_split, attention_norm[layer], rows);
     pack_page_rows(normalized_row, packed_rows, ROW_WIDTH, rows);
-    multiply_page(layer, L_KEYS, key_value_matrix[layer], 16, normalized_row, key_value_rows, rows);
-    finish_page_keys(layer, position, rows);
+    multiply_page(layer, L_KEYS, key_value_matrix[layer], 16, normalized_row, key_value_rows, rows);   /* they become the keys and values that later rows see */
+    normalize_rows(NORMALIZE, key_value_rows, KEY_VALUE_WIDTH, key_value_norm[layer], key_value_rows, NOWHERE, rows);
+    turn_by_position(key_value_rows, HEAD_WIDTH, 1, position, 1, rows, false, rotation_speeds(layer));
+    reduce_precision(key_value_rows, KEY_VALUE_WIDTH, rows, 1);
     if (writes_long_memory(layer))
         append_page_to_long_memory(layer, memory, position, count);
     multiply_page(layer, L_QUERY_A, query_matrix_a[layer], 8, normalized_row, short_query, rows);
@@ -7282,29 +7393,53 @@ static int find_result_end(int first, int end)
     return first;
 }
 
-static int mark_earlier_tools(int position, int length, int through)
+/* Where the answer of a tool ends that begins with this mark of the user, or the user's own message when it is a long one; the place itself for any other. */
+static int find_end_of_light_text(int first)
 {
-    chapter_at = position;
-    earlier_tool_pages = 0;
+    int last = first;
+    if (starts_tool_result(first, tool_message_start)) {
+        text_lightness = 1;
+        return find_result_end(first, tool_message_start);
+    }
+    text_lightness = .5f;
+    while (++last < tool_message_start && text_tokens[last] < FIRST_CONTROL_TOKEN)
+        continue;
+    return last - first > LONG_MESSAGE_ROWS ? last : first;
+}
+
+/* The pages that are read lightly although no tool has the last word: those inside earlier answers of tools, and those inside a long message of the user
+   behind its first 256 tokens (a fact there loses .6 of 9 nats and is answered wrongly no more often; with all of the bars 1.0: E138). The last window of such
+   a text and pages that cross its edges are read with every expert. Returns where the text ends that goes on behind this chapter. */
+static int mark_light_pages(int position, int length, int through)
+{
     const int end = position + length;
+    chapter_at = position;
+    memset(page_lightness, 0, sizeof page_lightness);
     if (is_tool_output || ds4_aside || has_picture_behind(position) || ingest_with_every_expert)
         return position;
-    if (through < 0 && end - position >= PAGE_ROWS) {
+    if (through < 0 && length >= PAGE_ROWS) {
         int at = position;
-        while (at > 0 && text_tokens[at-1] < FIRST_CONTROL_TOKEN) at--;
-        if (at && text_tokens[at-1] == USER && at-1 < tool_message_start && starts_tool_result(at-1, tool_message_start))
-            through = find_result_end(at-1, tool_message_start);
+        while (at > 0 && text_tokens[at - 1] < FIRST_CONTROL_TOKEN)
+            at--;
+        if (at && text_tokens[at - 1] == USER && at - 1 < tool_message_start)
+            through = find_end_of_light_text(at - 1);
     }
     for (int i = position; i < end && i < tool_message_start;) {
         if (i >= through) {
-            if (text_tokens[i] != USER || !starts_tool_result(i, tool_message_start)) { i++; continue; }
-            through = find_result_end(i, tool_message_start);
-            i++;
+            if (text_tokens[i] != USER) {
+                i++;
+                continue;
+            }
+            through = find_end_of_light_text(i++);
+            if (through > i && text_lightness < 1)
+                i += PAGE_ROWS;
         }
         int page = (i - position + PAGE_ROWS - 1) / PAGE_ROWS;
-        for (int next = position + (page+1)*PAGE_ROWS; next <= end && next + RECENT_ROWS <= through; next += PAGE_ROWS, page++)
-            if (next - PAGE_ROWS >= exact_ingestion_end) earlier_tool_pages |= 1u << page;
-        if (through > i) i = through;
+        for (int next = position + (page + 1) * PAGE_ROWS; next <= end && next + RECENT_ROWS <= through; next += PAGE_ROWS, page++)
+            if (next - PAGE_ROWS >= exact_ingestion_end)
+                page_lightness[page] = text_lightness;
+        if (through > i)
+            i = through;
     }
     return through > end ? through : end;
 }
@@ -7332,11 +7467,11 @@ static int decide_which_experts_to_bring(int layer, int rows, int position, int 
     const float cost_of_use = (is_lower ? 3 : 1) * 4e-6f / fmaxf(layer_importance[layer], 1e-12f);
     const float cost_of_expert = is_lower ? 20 * cost_of_use : 2;
     int count = 0;
-    const bool tool = is_tool_page(position);
+    const float lightness = lightness_of_row(position);
     for (int row = 0; row < rows; row++) {
         const bool is_last = position + row >= ingested_text_end - LAST_ROWS;
-        if (is_last || !is_lower || is_quick_ingestion || tool)
-            discard_minor_experts(names + 6 * row, weights + 6 * row, is_lower && tool && !is_last ? tool_minor_share * .001f / layer_importance[layer] : minor_share);
+        if (is_last || !is_lower || is_quick_ingestion || lightness > 0)
+            discard_minor_experts(names + 6 * row, weights + 6 * row, is_lower && lightness > 0 && !is_last ? lightness * tool_minor_bar[layer] : minor_share);
     }
     memset(expert_importance, 0, sizeof expert_importance);
     for (int name = 0; name < EXPERTS_PER_LAYER; name++)
@@ -7386,7 +7521,7 @@ static int decide_which_experts_to_bring(int layer, int rows, int position, int 
 
 static int affordable_new_experts(int rows, int position)
 {
-    return (int)((float)(rows + 42) / 43 * (is_tool_page(position) ? tool_generosity : generosity));
+    return (int)((float)(rows + 42) / 43 * (lightness_of_row(position) > 0 ? tool_generosity : generosity));
 }
 
 /* An expert computes four rows at a time. Where it is computed anyway and a group of four has a seat free, a use that was left out comes back,
@@ -7431,7 +7566,7 @@ static void choose_experts_for_page(int layer, int rows, int position, int page)
         names[use] = -1;
         weights[use] = 0;
     }
-    if (layer < LOWER_LAYERS && is_tool_page(position))
+    if (layer < LOWER_LAYERS && lightness_of_row(position) > 0)
         fill_free_seats(rows, names, weights);
     for (int row = 0; row < rows; row++) {
         float kept = 0;
@@ -7641,7 +7776,6 @@ static void wait_for_gpu_task(id<MTLCommandBuffer> task)
         look_around();
     if (task.status == MTLCommandBufferStatusError)
         abort_with_message("the GPU: %s", task.error.localizedDescription.UTF8String);
-    note_first_activity();
 }
 
 static void finish_gpu_tasks(void)
@@ -7661,7 +7795,7 @@ static void select_page_buffers(int number)
 
 static void insert_row_vector(float *streams, int position)
 {
-    const int picture = picture_containing(position);
+    const int picture = find_picture(position, position + 1);
     if (picture < 0 || !pictures_in_text[picture].rows) {
         insert_token_vector(streams, text_tokens[position]);
         return;
@@ -7682,68 +7816,6 @@ static int shorten_at_picture_border(int position, int rows)
     return rows;
 }
 
-/* ---- the last bookmark holds the recent rows of the lower layers at the end of the first chapter (half 0) and at the last page's
-   end that lies well before the end of the text (half 1). Whoever goes back a little begins there. */
-static void copy_page_into_bookmark(int layer, int position)
-{
-    enum { ROW = KEY_VALUE_WIDTH * 4 };
-    const int start = (position - RECENT_ROWS) % RING_ROWS, head = RING_ROWS - start < RECENT_ROWS ? RING_ROWS - start : RECENT_ROWS;
-    const GpuLocation rows = inside(bookmark_staging, (uint64_t)layer * RECENT_ROWS * ROW), ring = recent_keys_values[layer];
-    begin_overlap();
-    replicate_gpu_memory(inside(ring, (uint64_t)start * ROW), rows, (uint32_t)head * KEY_VALUE_WIDTH);
-    if (head < RECENT_ROWS)
-        replicate_gpu_memory(ring, inside(rows, (uint64_t)head * ROW), (uint32_t)(RECENT_ROWS - head) * KEY_VALUE_WIDTH);
-    end_overlap();
-}
-
-/* One half of a pair waits for the other one in a ring that the next page writes over: it is copied when its page begins. */
-static void copy_half_pair_into_bookmark(int layer, int position)
-{
-    enum { ROW = KEY_VALUE_WIDTH * 4 };
-    begin_overlap();
-    for (int gate = 0; gate < 2 && position % 2 && writes_long_memory(layer); gate++) {
-        const uint64_t memory = (uint64_t)memory_of_layer(layer), pool = sizeof bookmarks[0].span + (2 * memory + (uint64_t)gate) * ROW;
-        replicate_gpu_memory(inside(pair_ring, (memory + (uint64_t)gate * LONG_MEMORIES) * PAIR_RING_BYTES + (uint64_t)(position - 1) % RING_ROWS * ROW),
-            inside(bookmark_staging, pool), KEY_VALUE_WIDTH);
-    }
-    end_overlap();
-}
-
-static void store_page_bookmark(int half, int position, int offset)
-{
-    typeof(bookmarks[0]) *bookmark = &bookmarks[BOOKMARK_TOTAL - 1];
-    const uint32_t *rows = cpu_address(bookmark_staging);
-    uint16_t *halves = bookmark->key_value_rows[half * LOWER_LAYERS][0];
-    for (int i = 0; i < LOWER_LAYERS * RECENT_ROWS * KEY_VALUE_WIDTH; i++)   /* they have no more than sixteen bits */
-        halves[i] = (uint16_t)(rows[i] >> 16);
-    if (position % 2)
-        memcpy(bookmark->pool, (uint8_t *)rows + sizeof bookmark->span, sizeof bookmark->pool);
-    bookmark->at = 0;
-    if (half) {
-        last_page_end = position;
-        last_page_offset = offset;
-    } else {
-        inner_bookmark_position = position;
-    }
-}
-
-static void restore_page_bookmark(int position)
-{
-    typeof(bookmarks[0]) *bookmark = &bookmarks[BOOKMARK_TOTAL - 1];
-    for (int layer = 0; layer < LOWER_LAYERS; layer++)
-        for (int row = 0; row < RECENT_ROWS; row++) {
-            const uint16_t *from = bookmark->key_value_rows[(position == last_page_end ? LOWER_LAYERS : 0) + layer][row];
-            uint32_t *to = cpu_address(recent_keys_values[layer]) + (position - RECENT_ROWS + row) % RING_ROWS * KEY_VALUE_WIDTH;
-            for (int i = 0; i < KEY_VALUE_WIDTH; i++)
-                to[i] = (uint32_t)from[i] << 16;
-        }
-    for (int i = 0; position % 2 && i < 6; i++)
-        memcpy((uint8_t *)cpu_address(pair_ring) + (i / 2 + i % 2 * LONG_MEMORIES) * (size_t)PAIR_RING_BYTES + (size_t)(position - 1) % RING_ROWS * 2048,
-            bookmark->pool[i], 2048);
-    session_state.seen = oldest_rewind_position = position;
-    oldest_upper_row = scored_row_count = 0;
-}
-
 /* ---- the plan of a chapter */
 
 /* The last 128 rows of a text are never split. */
@@ -7754,22 +7826,11 @@ static int compute_chapter_length(int left)
     return left - HALF_PAGE_ROWS < chapter_limit ? left - HALF_PAGE_ROWS : chapter_limit;
 }
 
-/* Behind a bookmark a chapter goes on as if it had never been interrupted. *offset: so many of its rows are there. */
-static int compute_first_chapter(int position, int rows, bool is_resumed, int *offset)
-{
-    *offset = 0;
-    if (is_resumed && position == last_page_end)
-        *offset = last_page_offset % chapter_limit;
-    else if (is_resumed && position == inner_bookmark_position)
-        *offset = position % chapter_limit;
-    return compute_chapter_length(*offset + rows) - *offset;
-}
-
 /* As in the model's own code only the last 128 rows of a text go through the upper layers, and see one another there and the long
    memory of layer 20, which takes every row; fewer, when a tool has said it. */
 static int find_first_upper_row(int rows)
 {
-    const int most = is_tool_output ? tool_upper_rows : HALF_PAGE_ROWS;
+    const int most = is_tool_output && rows > HALF_PAGE_ROWS ? tool_upper_rows : HALF_PAGE_ROWS;
     return rows > most ? rows - most : 0;
 }
 
@@ -7788,7 +7849,7 @@ static int plan_pages(int position, int rows, bool is_last)
             page_plan[count].first_row = row;
             page_plan[count].row_count = size;
             page_plan[count].is_complete = layer < LOWER_LAYERS || (is_last && row >= first_upper_row);
-            page_plan[count].is_picture = picture_containing(position + row) >= 0;
+            page_plan[count].is_picture = find_picture(position + row, position + row + 1) >= 0;
             page_plan[count].has_choice = !ingest_with_every_expert && position + row + size > exact_ingestion_end;
             page_plan[count].looks_ahead = page_plan[count].has_choice && (layer + 1 < LOWER_LAYERS || (is_last && layer + 1 < LAYERS && row + size == rows));
             count++;
@@ -7798,7 +7859,7 @@ static int plan_pages(int position, int rows, bool is_last)
 
 /* ---- the parts of a page. Three are under way: one begins, one looks back, one gets its experts. So the GPU and the processor's units have something to
    do at every moment: the units make the queries of the first and the answers of the second. */
-static void begin_page(int number, bool is_ahead, int position, int first_upper_row, int first_hidden_row, int bookmark_position)
+static void begin_page(int number, bool is_ahead, int position, int first_upper_row)
 {
     typeof(page_plan[0]) *page = &page_plan[number];
     const int layer = page->layer, row = page->first_row, rows = page->row_count;
@@ -7811,12 +7872,6 @@ static void begin_page(int number, bool is_ahead, int position, int first_upper_
     if (layer >= 37)
         give_rows_to_small_model(inside(chapter_rows, (uint64_t)row * STREAMS_WIDTH * 4), layer, row - first_upper_row, (uint32_t)rows);
     begin_page_attention(layer, position + row, row, rows, !page->is_complete);
-    if (layer < LOWER_LAYERS && position + row + rows == bookmark_position)
-        copy_half_pair_into_bookmark(layer, bookmark_position);
-    if (!page->is_complete && is_tool_output && row + rows > first_hidden_row) {
-        const int from = first_hidden_row > row ? first_hidden_row : row;
-        foretell_upper_keys(from - row, position + from, row + rows - from);
-    }
     page_begun_task[number % PAGES_UNDER_WAY] = gpu_task;
     send_gpu_task();
     asked_page_count += !page->has_units && asked_page_count == number;
@@ -7832,15 +7887,13 @@ static bool may_begin(int number, int unsent)
 }
 
 /* Returns whether the units make its answers. */
-static bool look_back_with_page(int number, int position, int bookmark_position, bool with_units)
+static bool look_back_with_page(int number, int position, bool with_units)
 {
     const typeof(page_plan[0]) *page = &page_plan[number];
     const int layer = page->layer, row = page->first_row, rows = page->row_count;
     select_page_buffers(number);
     page_is_picture = page->is_picture;
     append_page_heads_of_rows(layer, position + row, row, rows, page->has_units ? &unit_queries[number % 2] : NULL);
-    if (layer < LOWER_LAYERS && position + row + rows == bookmark_position)
-        copy_page_into_bookmark(layer, bookmark_position);
     atomic_store(&looking_page, number);
     while (page->has_units && asked_page_count <= number)
         look_around();
@@ -7925,7 +7978,7 @@ static void begin_ingesting(int position, int rows)
 static void finish_ingesting(void)
 {
     is_ingesting_pages = false;
-    earlier_tool_pages = 0;
+    memset(page_lightness, 0, sizeof page_lightness);
     far_words_end = 0;   /* what is written has no far words, wherever it stands */
     pages_are_written = false;
     memset(phrase_plans, 0, sizeof phrase_plans);
@@ -7933,43 +7986,31 @@ static void finish_ingesting(void)
     ticket_number = gpu_flag_value / 2 + 1;
 }
 
-/* Reads the tokens from this position on, of a text that ends at text_end. Returns the position behind the last one that was read, or
-   -1 when it was stopped. It may pause behind a chapter when other conversations wait. */
-static int ingest_chapters(int position, int rows, int text_end, bool is_resumed, bool may_pause)
+/* Reads the tokens from this position on, of a text that ends at text_end. Returns the position behind the last chapter that was read, or -1 minus
+   that position when it was stopped. It may pause behind a chapter when other conversations wait. */
+static int ingest_chapters(int position, int rows, int text_end, bool may_pause)
 {
-    const int end = position + rows, bookmark_end = has_picture_behind(position) || rows < 2 * PAGE_ROWS ? 0 : position + (rows - PAGE_ROWS) / PAGE_ROWS * PAGE_ROWS;
-    int earlier_end = -1;
+    const int end = position + rows;
+    int light_end = -1;
     double page_begun = 0;
     bool is_paused = false, is_stopped = false;
     ensure_long_memory(end + 2);
     units_help = unit_count > 0;
     gpu_idle_ms = 0;
     text_begun = current_milliseconds();
-    if (!position)
-        inner_bookmark_position = last_page_end = 0;
-    if (position < last_page_end)
-        last_page_end = 0;
     for (bool is_first = true; position < end && !is_paused; is_first = false) {
-        int offset = 0;
         chapter_limit = may_pause && others_are_generating() ? shared_chapter_limit : CHAPTER_ROWS;
-        const int length = is_first ? compute_first_chapter(position, rows, is_resumed, &offset) : compute_chapter_length(end - position);
-        /* The request can have started with an uncached conversation. A late switch
-           must still write every early key the last rows will need. */
-        if (is_first || (!is_tool_output && end - position >= tool_upper_rows + RECENT_ROWS))
-            is_tool_output = tool_message_start <= position + (is_first ? OWN_WORDS_BEFORE_TOOL : 0) && !ds4_aside && !has_picture_behind(position) &&
-                position >= exact_ingestion_end && !ingest_with_every_expert;
-        earlier_end = mark_earlier_tools(position, length, earlier_end);
+        const int length = compute_chapter_length(end - position);
+        is_tool_output = tool_message_start <= position + (is_first ? OWN_WORDS_BEFORE_TOOL : 0) && !ds4_aside && !has_picture_behind(position) &&
+            position >= exact_ingestion_end && !ingest_with_every_expert;
+        light_end = mark_light_pages(position, length, light_end);
         const int next = position + length, first_upper_row = find_first_upper_row(length);
         const bool is_last = next == end;
-        const int first_hidden_row = end - position - tool_upper_rows - RECENT_ROWS;   /* from here on later rows see those that stop at layer 20 */
-        const int bookmark_position = !position && bookmark_end >= chapter_limit ? chapter_limit : position >= bookmark_end ? 0 : bookmark_end < next ? bookmark_end : next;
         plan_phrases(phrase_side, next, is_last ? 0 : compute_chapter_length(end - next));   /* where the last chapter's were */
         begin_ingesting(position, length);
         best_blocks_first_row = first_upper_row;
-        if (is_tool_output)
-            oldest_upper_row = is_first && is_resumed ? position : 0;   /* the rows before them have keys, foretold or their own */
-        else
-            oldest_upper_row = is_first && !is_resumed && !first_upper_row ? 0 : position + first_upper_row;
+        if (first_upper_row)
+            oldest_upper_row = position + first_upper_row;
         begun_page_count = asked_page_count = 0;
         far_words_end = is_tool_output ? end - RECENT_ROWS : 0;
         const int page_count = plan_pages(position, length, is_last);
@@ -7978,7 +8019,7 @@ static int ingest_chapters(int position, int rows, int text_end, bool is_resumed
             while (begun_page_count == page && !may_begin(page, unsent))
                 give_page_its_experts(unsent++, position);
             if (begun_page_count == page)
-                begin_page(begun_page_count++, false, position, first_upper_row, first_hidden_row, bookmark_position);
+                begin_page(begun_page_count++, false, position, first_upper_row);
             if (!page_plan[page].first_row) {
                 if (display_listener)
                     display_listener(display_listener_context, "prefill_display", position + length * page / page_count, text_end);
@@ -7989,13 +8030,13 @@ static int ingest_chapters(int position, int rows, int text_end, bool is_resumed
             if (page_begun > 0)
                 reduce_gpu_power(page_begun);
             page_begun = current_milliseconds();
-            const bool with_units = look_back_with_page(page, position, bookmark_position, units_help && unsent < page);
+            const bool with_units = look_back_with_page(page, position, units_help && unsent < page);
             if (!with_units)
                 answer_page(page, position, false);
             while (unsent < page)
                 give_page_its_experts(unsent++, position);
             for (; begun_page_count < page_count && begun_page_count < page + PAGES_UNDER_WAY && may_begin(begun_page_count, unsent); begun_page_count++)
-                begin_page(begun_page_count, true, position, first_upper_row, first_hidden_row, bookmark_position);
+                begin_page(begun_page_count, true, position, first_upper_row);
             if (with_units)
                 answer_page(page, position, true);
         }
@@ -8009,8 +8050,6 @@ static int ingest_chapters(int position, int rows, int text_end, bool is_resumed
         select_page_buffers(0);
         if (is_stopped)
             break;
-        if (bookmark_position)
-            store_page_bookmark(position > 0, bookmark_position, offset + bookmark_position - position);
         if (is_last)
             append_score_operations(inside(chapter_rows, (uint64_t)(length - LAST_ROWS) * STREAMS_WIDTH * 4), inside(chapter_splits, (uint64_t)(length - LAST_ROWS) * SPLIT_BYTES), LAST_ROWS);
         for (int row = first_upper_row; is_last && row < length; row += ROWS_PER_EVALUATION) {
@@ -8020,10 +8059,12 @@ static int ingest_chapters(int position, int rows, int text_end, bool is_resumed
         }
         finish_gpu_tasks();
         position = next;
+        if (!is_last)
+            oldest_upper_row = next;
         is_paused = !is_last && may_pause && !has_picture_behind(position) && number_of_waiting_conversations();
     }
     finish_ingesting();
-    return is_stopped ? -1 : position;
+    return is_stopped ? -1 - position : position;
 }
 
 /* A certain token and a long quotation behind it, through all layers at once. Every row says something of its own here, so the rule of
@@ -8427,19 +8468,32 @@ static int recent_row_count(int length)
     return length < RECENT_ROWS ? length : RECENT_ROWS;
 }
 
-/* The recent rows have sixteen bits a number, the upper ones of a float. */
+/* The recent rows have sixteen bits a number, the upper ones of a float. A row that the upper layers do not know is stored as zeros; so a stored conversation
+   says by itself where its known rows begin. */
 static void copy_rings_into_bookmark(int number)
 {
     const int position = bookmarks[number].at, rows = recent_row_count(position);
     for (int layer = 0; layer < ALL_LAYERS; layer++) {
         const uint32_t *ring = cpu_address(recent_keys_values[layer]);
-        for (int row = 0; row < rows; row++)
+        for (int row = 0; row < rows; row++) {
+            const bool is_known = position - rows + row >= (layer < LOWER_LAYERS ? oldest_lower_row : oldest_upper_row);
             for (int i = 0; i < KEY_VALUE_WIDTH; i++)
-                bookmarks[number].key_value_rows[layer][row][i] = (uint16_t)(ring[(position - rows + row) % RING_ROWS * KEY_VALUE_WIDTH + i] >> 16);
+                bookmarks[number].key_value_rows[layer][row][i] = is_known ? (uint16_t)(ring[(position - rows + row) % RING_ROWS * KEY_VALUE_WIDTH + i] >> 16) : 0;
+        }
     }
     for (int i = 0; i < 6; i++)   /* half a pair may wait for the other half */
         memcpy(bookmarks[number].pool[i], (uint8_t *)cpu_address(pair_ring) + (i / 2 + i % 2 * LONG_MEMORIES) * (size_t)PAIR_RING_BYTES +
             ((position - 1) & (RING_ROWS - 2)) * (size_t)2048, 2048);
+}
+
+/* Rows that are not known are kept as noughts. */
+static int find_first_known_row(int number, int layer)
+{
+    const int position = bookmarks[number].at;
+    int first = position - recent_row_count(position);
+    for (const uint16_t *row = bookmarks[number].key_value_rows[layer][0]; first < position && !*row && !memcmp(row, row + 1, 2 * (KEY_VALUE_WIDTH - 1)); row += KEY_VALUE_WIDTH)
+        first++;
+    return first;
 }
 
 static void copy_bookmark_into_rings(int number)
@@ -8455,21 +8509,33 @@ static void copy_bookmark_into_rings(int number)
         memcpy((uint8_t *)cpu_address(pair_ring) + (i / 2 + i % 2 * LONG_MEMORIES) * (size_t)PAIR_RING_BYTES +
             ((position - 1) & (RING_ROWS - 2)) * (size_t)2048, bookmarks[number].pool[i], 2048);
     session_state.seen = oldest_rewind_position = position;
-    oldest_upper_row = 0;
+    oldest_lower_row = find_first_known_row(number, 0);
+    oldest_upper_row = find_first_known_row(number, LOWER_LAYERS);
+}
+
+/* A question is often asked again with other words: the place where they begin lies a little in front of the bookmark behind the old ones. Returns where the
+   reading begins, two or three tokens in front of the place (the last pair of rows is made again), or 0. */
+static int find_start_in_front_of(int number, int position)
+{
+    const int start = (position - 2) & ~1;
+    if (bookmarks[number].at <= position || start <= 0 || bookmarks[number].at - start > RECENT_ROWS - least_known_rows || find_picture(start, position) >= 0)
+        return 0;
+    const int lower = find_first_known_row(number, 0), upper = find_first_known_row(number, LOWER_LAYERS);
+    return (!lower || start - lower >= least_known_rows) && (!upper || start - upper >= least_known_rows) ? start : 0;
 }
 
 /* The one that would be missed least, by what would have to be read again; going far back is rarer than going back a little. So they lie
-   dense near the end and thin at the beginning. The last one is kept for the two places inside a read. */
+   dense near the end and thin at the beginning. */
 static int choose_bookmark_to_replace(void)
 {
     double least = INFINITY;
     int chosen = 0;
-    for (int i = 0; i < BOOKMARK_TOTAL - 1; i++) {
+    for (int i = 0; i < BOOKMARK_TOTAL; i++) {
         const int position = bookmarks[i].at;
         int before = 0, behind = text_length;
         if (position == text_length || !position)
             return i;
-        for (int j = 0; j < BOOKMARK_TOTAL - 1; j++) {
+        for (int j = 0; j < BOOKMARK_TOTAL; j++) {
             if (bookmarks[j].at < position && bookmarks[j].at > before)
                 before = bookmarks[j].at;
             if (bookmarks[j].at > position && bookmarks[j].at < behind)
@@ -8492,30 +8558,45 @@ static int save_bookmark(void)
     return number;
 }
 
-/* Returns the position from which the text has to be read again to have this one. */
+/* Returns the position from which the text has to be read again to have this one: the place itself as long as its recent rows are there, else what a bookmark
+   close by leaves to read, else 512 tokens in front of it. The long memory keeps every place, so nothing but the recent rows has to be made again, and behind so many tokens
+   they are what the whole text would have left (1,094 words at twelve such places: .0032 nats away, .0030 when 2,048 tokens are read again; E128). */
 static int rewind_to_position(int position)
 {
-    int nearest = -1;
-    interrupted_position = 0;
-    if (position <= branch_position)
-        branch_position = 0;
-    if (position < last_page_end)
-        last_page_end = 0;
-    if (position < inner_bookmark_position)
-        inner_bookmark_position = 0;
+    const int begin = position - reread_rows;
+    const bool is_there = position >= oldest_rewind_position;
+    int nearest = -1, behind = -1, start = 0;
+    remembered_position = 0;
     for (int i = 0; i < BOOKMARK_TOTAL; i++) {
-        if (bookmarks[i].at > position)
-            bookmarks[i].at = 0;
-        else if (bookmarks[i].at && (nearest < 0 || bookmarks[i].at > bookmarks[nearest].at))
+        const int at = bookmarks[i].at;
+        if (at > position && (behind < 0 || at < bookmarks[behind].at))
+            behind = i;
+        if (at && at <= position && (nearest < 0 || at > bookmarks[nearest].at))
             nearest = i;
     }
-    if (position >= oldest_rewind_position)
+    if (!is_there && behind >= 0 && (nearest < 0 || position - bookmarks[nearest].at > 16) && (start = find_start_in_front_of(behind, position)))
+        copy_bookmark_into_rings(behind);
+    for (int i = 0; i < BOOKMARK_TOTAL; i++)
+        if (bookmarks[i].at > position)
+            bookmarks[i].at = 0;
+    if (oldest_upper_row > position)
+        oldest_upper_row = position;
+    if (is_there)
         return position;
+    scored_row_count = 0;
+    if (start) {
+        oldest_rewind_position = position;
+        return start;
+    }
+    if (begin > 0 && (nearest < 0 || bookmarks[nearest].at < begin) && find_picture(begin, position) < 0) {
+        remembered_position = position;
+        oldest_lower_row = begin;
+        return begin;
+    }
     if (nearest < 0) {
-        oldest_rewind_position = oldest_upper_row = session_state.seen = 0;
+        oldest_rewind_position = oldest_lower_row = oldest_upper_row = session_state.seen = 0;
         return 0;
     }
-    scored_row_count = 0;
     copy_bookmark_into_rings(nearest);
     return bookmarks[nearest].at;
 }
@@ -8544,29 +8625,22 @@ static void forget_scores(void)
 
 /* ---- reading */
 
-/* What has been read whole stays, and the same text goes on behind it: a client with a time limit began at the first token every time. */
-static void keep_interrupted_text(int start, int end, bool was_resumed, bool may_pause)
+/* The chapters that have been read whole stay, and the same text goes on behind them: a client with a time limit began at the first token every time. */
+static void keep_interrupted_text(int length, int end)
 {
-    const int page_end = last_page_end ? last_page_end : inner_bookmark_position;
     forget_scores();
-    session_state.seen = end + RING_ROWS;
-    oldest_rewind_position = end;
-    if (!may_pause || has_picture_behind(page_end) || page_end < start + !was_resumed) {
-        text_length = rewind_to_position(start);
-        return;
-    }
-    restore_page_bookmark(page_end);
-    oldest_rewind_position = page_end + 1;   /* the upper layers have not seen it: only a read may go on from here */
-    text_length = interrupted_position = page_end;
+    text_length = length > remembered_position ? length : remembered_position;
+    session_state.seen = text_length ? end + RING_ROWS : 0;
+    oldest_rewind_position = text_length ? end + 1 : 0;   /* none of its recent rows is there */
+    remembered_position = 0;
 }
 
 /* Reads the tokens from 'start' to 'end': sixteen and more in chapters, whose last page gives the scores, fewer in rows. Returns false
    when it was stopped. */
-static bool ingest_tokens(int start, int end, bool is_resumed, bool may_pause, bool prefix_only)
+static bool ingest_tokens(int start, int end, bool may_pause, bool prefix_only)
 {
     int position = start;
-    bool goes_on = is_resumed;
-    if (may_pause && !is_resumed && start) {   /* a new message begins here, and may be replaced by another one */
+    if (may_pause && start && start >= oldest_rewind_position) {   /* a new message begins here, and may be replaced by another one */
         text_length = start;
         save_bookmark();
     }
@@ -8584,17 +8658,16 @@ static bool ingest_tokens(int start, int end, bool is_resumed, bool may_pause, b
         exact_ingestion_end = exact_token_count < end ? exact_token_count : end;
         while (ds4_whole && exact_ingestion_end < end && text_tokens[exact_ingestion_end] != USER)
             exact_ingestion_end++;
-        position = ingest_chapters(position, end - position, end, goes_on, may_pause);
+        position = ingest_chapters(position, end - position, end, may_pause);
         is_tool_output = false;
         if (position < 0) {
-            keep_interrupted_text(start, end, is_resumed, may_pause);
+            keep_interrupted_text(may_pause ? -1 - position : start, end);
             return false;
         }
         if (position == end)
             break;
         session_state.live = false;
         let_others_generate(&session_state, current_milliseconds() - begun);
-        goes_on = true;
     }
     if (end - start > HALF_PAGE_ROWS)
         oldest_rewind_position = prefix_only ? end : end - LAST_ROWS;
@@ -8603,6 +8676,7 @@ static bool ingest_tokens(int start, int end, bool is_resumed, bool may_pause, b
         scored_position = end - LAST_ROWS;
         scored_row_count = LAST_ROWS;
     }
+    memset(row_next_chance, 0, sizeof row_next_chance);      /* the last round has left here how sure its words were; these rows know nothing of it */
     price_factor = .03f;
     for (int count; position < end; position += count) {
         const int left = end - position;
@@ -8618,7 +8692,7 @@ static bool ingest_tokens(int start, int end, bool is_resumed, bool may_pause, b
     price_factor = 1;
     logical_rows += (uint64_t)(end - start);
     text_length = end;
-    interrupted_position = 0;
+    remembered_position = 0;
     session_state.seen = end + !prefix_only;
     remember_overwritten_rows(session_state.seen);
     session_state.live = !prefix_only;
@@ -8628,9 +8702,9 @@ static bool ingest_tokens(int start, int end, bool is_resumed, bool may_pause, b
 
 static bool ingest_last_tokens(int start, int end)
 {
-    if (start && interrupted_position)
+    if (start && text_length < oldest_rewind_position)
         start = rewind_to_position(start);
-    return ingest_tokens(start, end, false, false, false);
+    return ingest_tokens(start, end, false, false);
 }
 
 /* ---- who has the engine: whoever computes has it for himself, and the next one in line waits for his end. Whoever only looks or sets
@@ -8723,47 +8797,18 @@ bool ds4_session_checkpoint_valid(const ds4_session *session)
     return text_length > 0;
 }
 
-/* The end of a page behind which 'length' tokens may be read again, or 0. */
-static int find_page_bookmark(int common, int length)
-{
-    const int least = HALF_PAGE_ROWS + 2;   /* the upper layers need a whole window behind it */
-    if (last_page_end && common >= last_page_end && length >= last_page_end + least && !has_picture_behind(last_page_end))
-        return last_page_end;
-    return inner_bookmark_position && common >= inner_bookmark_position && length >= inner_bookmark_position + least &&
-        !has_picture_behind(inner_bookmark_position) ? inner_bookmark_position : 0;
-}
-
-/* Where a text that shares 'common' tokens would be read from by the bookmark inside of the last read; 0 when another one is nearer. */
-int ds4_session_interior(ds4_session *session, int common, int count)
+/* For whoever chooses between sessions: from which token on this one would have to read a text that shares so many tokens with it. */
+int ds4_session_reach(ds4_session *session, int common)
 {
     VISIT(session);
-    /* The same text once more, behind an answer: nothing has to be read again but one token. */
-    if (count > 0 && common == count && count == own_text_start && count < text_length) {
-        if (count >= oldest_rewind_position)
-            return count;
-        for (int i = 0; i < BOOKMARK_TOTAL; i++)
-            if (bookmarks[i].at == count)
-                return count;
-    }
-    const int page_end = find_page_bookmark(common, count - 1);
+    int position = common > reread_rows ? common - reread_rows : 0;
     if (common >= oldest_rewind_position)
-        return 0;
-    for (int i = 0; i < BOOKMARK_TOTAL; i++)
-        if (bookmarks[i].at >= page_end && bookmarks[i].at <= common && page_end)
-            return 0;
-    return page_end;
-}
-
-/* For whoever chooses between sessions: from which token on this one would have to read. */
-int ds4_session_reach(ds4_session *session, int common, int count)
-{
-    int position = ds4_session_interior(session, common, count);
-    VISIT(session);
-    if (!interrupted_position && common >= oldest_rewind_position)
         return common;
-    for (int i = 0; i < BOOKMARK_TOTAL; i++)
-        if (bookmarks[i].at <= common && bookmarks[i].at > position)
-            position = bookmarks[i].at;
+    for (int i = 0; i < BOOKMARK_TOTAL; i++) {
+        const int start = bookmarks[i].at <= common ? bookmarks[i].at : find_start_in_front_of(i, common);
+        if (start > position)
+            position = start;
+    }
     return position;
 }
 
@@ -8773,8 +8818,7 @@ void ds4_session_invalidate(ds4_session *session)
     OWN_GPU(session);
     rebuild_token_memory(0);
     forget_scores();
-    branch_position = inner_bookmark_position = last_page_end = interrupted_position = 0;
-    text_length = token_list.len = picture_count = oldest_rewind_position = oldest_upper_row = session->seen = 0;
+    text_length = token_list.len = picture_count = oldest_rewind_position = oldest_lower_row = oldest_upper_row = remembered_position = session->seen = 0;
     for (int i = 0; i < BOOKMARK_TOTAL; i++)
         bookmarks[i].at = 0;
 }
@@ -8801,15 +8845,8 @@ void ds4_session_rewind(ds4_session *session, int length)
         synchronize_token_list(length);
         return;
     }
-    const int own_start = own_text_start < length ? own_text_start : length;
-    int from = rewind_to_position(length);
+    const int own_start = own_text_start < length ? own_text_start : length, from = rewind_to_position(length);
     forget_scores();
-    const int page_end = find_page_bookmark(length, length);
-    const bool is_resumed = page_end > from;
-    if (is_resumed) {
-        restore_page_bookmark(page_end);
-        from = page_end;
-    }
     if (from < length) {
         rebuild_token_memory(from);
         text_length = from;
@@ -8818,7 +8855,7 @@ void ds4_session_rewind(ds4_session *session, int length)
                 synchronize_token_list(from);   /* the caller has to bring it once more */
                 return;
             }
-        if (!ingest_tokens(from, length, is_resumed, false, false)) {
+        if (!ingest_tokens(from, length, false, false)) {
             rebuild_token_memory(text_length);
             synchronize_token_list(0);
             return;
@@ -8874,7 +8911,7 @@ static int find_movable_bookmark(const ds4_tokens *tokens, int common)
 {
     for (int below = text_length + 1;;) {
         int number = -1, best = 0;
-        for (int i = 0; i < BOOKMARK_TOTAL - 1; i++)
+        for (int i = 0; i < BOOKMARK_TOTAL; i++)
             if (bookmarks[i].at < below && bookmarks[i].at > common + shortest_movable_text && (number < 0 || bookmarks[i].at > bookmarks[number].at))
                 number = i;
         if (number < 0)
@@ -9053,20 +9090,38 @@ static void move_piece(int number, int first_set_aside)
 
 static void turn_bookmark(int places)
 {
+    /* The pieces run from the end back. Only the surviving rows of the old window have keys here.
+       A deletion moves an earlier piece to the right within the window. Take the later pieces first. */
     float turn[64], pair[2];
-    for (int layer = 0; layer < ALL_LAYERS; layer++) {
-        compute_turn(turn, places, rotation_speeds(layer));
-        for (int row = 0; row < RECENT_ROWS; row++)
-            for (int k = 0; k < 64; k += 2) {
-                uint16_t *halves = relocated_bookmark->key_value_rows[layer][row] + KEY_VALUE_WIDTH - 64 + k;
-                uint32_t bits[2] = {(uint32_t)halves[0] << 16, (uint32_t)halves[1] << 16};
-                memcpy(pair, bits, 8);
-                turn_pair(&pair[0], &pair[1], turn + k);
-                memcpy(bits, pair, 8);
-                for (int i = 0; i < 2; i++)
-                    halves[i] = (uint16_t)((bits[i] + 0x7fff + (bits[i] >> 16 & 1)) >> 16);
-            }
+    int end = RECENT_ROWS;
+    for (int p = 0; p < movable_piece_count && end; p++) {
+        const int distance = movable_pieces[p].from - movable_pieces[p].to, shift = places - distance;
+        const int first = end - movable_pieces[p].n > shift ? end - movable_pieces[p].n : shift;
+        if (first >= end)
+            break;
+        for (int layer = 0; layer < ALL_LAYERS; layer++) {
+            uint16_t (*rows)[KEY_VALUE_WIDTH] = relocated_bookmark->key_value_rows[layer];
+            if (shift)
+                memmove(rows + first, rows + first - shift, (size_t)(end - first) * sizeof *rows);
+            compute_turn(turn, distance, rotation_speeds(layer));
+            for (int row = first; row < end; row++)
+                for (int k = 0; k < 64; k += 2) {
+                    uint16_t *halves = rows[row] + KEY_VALUE_WIDTH - 64 + k;
+                    if (!(halves[0] | halves[1]))
+                        continue;   /* missing rows must stay all bits zero, including the sign */
+                    uint32_t bits[2] = {(uint32_t)halves[0] << 16, (uint32_t)halves[1] << 16};
+                    memcpy(pair, bits, 8);
+                    turn_pair(&pair[0], &pair[1], turn + k);
+                    memcpy(bits, pair, 8);
+                    for (int i = 0; i < 2; i++)
+                        halves[i] = (uint16_t)((bits[i] + 0x7fff + (bits[i] >> 16 & 1)) >> 16);
+                }
+        }
+        end = first;
     }
+    if (end)
+        for (int layer = 0; layer < ALL_LAYERS; layer++)
+            memset(relocated_bookmark->key_value_rows[layer], 0, (size_t)end * KEY_VALUE_WIDTH * sizeof(uint16_t));
 }
 
 /* The new text has been read up to the first piece. */
@@ -9085,22 +9140,6 @@ static void relocate_rows(void)
 }
 
 /* ---- the text of a conversation becomes this one: what both share stays, the rest is read */
-
-/* The same conversation with another last message, for the second time: what they share is read whole first and leaves a bookmark, so that the
-   next one begins right behind it. That costs three seconds once. Returns where it ends, or 0. */
-static int find_branch(int from, int common, int length)
-{
-    int position = length - 1;
-    if (common - from <= HALF_PAGE_ROWS + 2 || common >= length - 1)
-        return 0;
-    while (position > from + HALF_PAGE_ROWS + 2 && position >= length - HALF_PAGE_ROWS && text_tokens[position] != USER)
-        position--;
-    if (position <= from + HALF_PAGE_ROWS + 2 || position >= common || text_tokens[position] != USER)
-        return 0;
-    const bool is_known = position == branch_position;
-    branch_position = position;
-    return is_known ? position : 0;
-}
 
 /* ds4-agent begins every conversation with the same words but for one, the level of thinking. What the full model keeps of them in its long memory lies in the
    pack (how many words, how many levels, the words, those of the levels; then for each level values and keys of each memory) and takes the place of what this
@@ -9139,25 +9178,18 @@ static int synchronize_text(ds4_session *session, const ds4_tokens *tokens, char
         return explain_failure(message, message_room, "this Mac has no memory left for a text of %d tokens", length);
     if (!text_length)
         ds4_session_restore_system(session, tokens, false);
-    int common = ds4_session_common_prefix(session, tokens), page_end = ds4_session_interior(session, common, length);
-    if (page_end == length) {
+    int common = ds4_session_common_prefix(session, tokens);
+    if (common == length && common < text_length) {   /* the same text once more, behind an answer */
         ds4_session_rewind(session, length);
-        page_end = 0;
+        common = ds4_session_common_prefix(session, tokens);
     }
-    if (common == length && common == text_length) {
+    if (common == length) {
         ensure_token_scores(session);
         return 0;
     }
-    if (common == length)
-        common--;
-    const int moved = find_movable_rows(tokens, common);
-    int from = common < text_length || !session->live ? rewind_to_position(common) : common;
-    if (page_end) {
-        restore_page_bookmark(page_end);
-        from = page_end;
-    }
-    const bool is_cut = from < text_length, is_message_replaced = common < own_text_start;
-    if (is_cut)
+    const int moved = find_movable_rows(tokens, common), begin = common < text_length || !session->live ? rewind_to_position(common) : common;
+    const int from = moved == common && moved ? moved : begin;
+    if (from < text_length)
         rebuild_token_memory(from);
     pending_exit_position = certain_next_token = -1;
     text_length = from;
@@ -9168,7 +9200,7 @@ static int synchronize_text(ds4_session *session, const ds4_tokens *tokens, char
     if (ingest_listener)
         ingest_listener(ingest_listener_context, "prefill_chunk", from, length);
     synchronize_token_list(from);
-    int stop = moved ? moved : is_cut && is_message_replaced && !has_picture_behind(from) ? find_branch(from, common, length) : 0;
+    int stop = moved;
     /* Read a new header on its own. The second read saves its starting state
        before any user text is ingested, even if that text is many pages long. */
     bool prefix_only = false;
@@ -9181,11 +9213,11 @@ static int synchronize_text(ds4_session *session, const ds4_tokens *tokens, char
             prefix_only = true;
         }
     }
-    bool is_read = from >= (stop ? stop : length) || ingest_tokens(from, stop ? stop : length, page_end != 0, true, prefix_only);
+    bool is_read = from >= (stop ? stop : length) || ingest_tokens(from, stop ? stop : length, true, prefix_only);
     if (is_read && moved)
         relocate_rows();
     if (is_read && stop && text_length < length)
-        is_read = ingest_tokens(text_length, length, false, true, false);
+        is_read = ingest_tokens(text_length, length, true, false);
     if (!is_read) {
         if (relocation_owner == active_conversation)
             discard_moved_rows();
@@ -9215,12 +9247,9 @@ static bool is_same_picture(int number, const ds4_vision_span *span)
            !memcmp(pictures_in_text[number].sign, span->embedding.fingerprint, sizeof pictures_in_text[number].sign);
 }
 
-/* The places of pictures look alike in the text: what tells them apart is the picture's fingerprint. */
-int ds4_session_sync_multimodal(ds4_session *session, const ds4_tokens *tokens, const ds4_vision_span *spans, size_t count, char *message, size_t message_room)
+/* A picture at position j cannot change the state before j. A missing image and a moved one both count. */
+static int picture_prefix(const ds4_vision_span *spans, size_t count)
 {
-    OWN_GPU(session);
-    if (count > PICTURE_LIMIT)
-        return explain_failure(message, message_room, "more than %d pictures", PICTURE_LIMIT);
     int same = 0;
     while (same < picture_count && same < (int)count && pictures_in_text[same].at == (int)spans[same].token_start && is_same_picture(same, &spans[same]))
         same++;
@@ -9229,8 +9258,29 @@ int ds4_session_sync_multimodal(ds4_session *session, const ds4_tokens *tokens, 
         unchanged = pictures_in_text[same].at;
     if (same < (int)count && (int)spans[same].token_start < unchanged)
         unchanged = (int)spans[same].token_start;
-    if (unchanged < text_length)
-        ds4_session_rewind(session, unchanged);
+    return unchanged;
+}
+
+int ds4_session_content_reach(ds4_session *session, int common, const ds4_vision_span *spans, size_t count)
+{
+    VISIT(session);
+    if (!common || count > PICTURE_LIMIT)
+        return 0;
+    const int images = picture_prefix(spans, count);
+    return ds4_session_reach(session, common < images ? common : images);
+}
+
+/* The places of pictures look alike in the text: what tells them apart is the picture's fingerprint. */
+int ds4_session_sync_multimodal(ds4_session *session, const ds4_tokens *tokens, const ds4_vision_span *spans, size_t count, char *message, size_t message_room)
+{
+    OWN_GPU(session);
+    if (count > PICTURE_LIMIT)
+        return explain_failure(message, message_room, "more than %d pictures", PICTURE_LIMIT);
+    const int unchanged = picture_prefix(spans, count);
+    if (unchanged < text_length) {
+        const int shared = ds4_session_common_prefix(session, tokens);
+        ds4_session_rewind(session, shared < unchanged ? shared : unchanged);
+    }
     picture_count = (int)count;
     for (size_t i = 0; i < count; i++) {
         pictures_in_text[i].at = (int)spans[i].token_start;
@@ -9350,7 +9400,7 @@ static void leave_conversation(void)
     if (!scores_owner)
         return;
     active_conversation = scores_owner;
-    if (session_state.live)
+    if (session_state.live || scored_row_count)
         memcpy(preserved_scores, scores_of_row(0), size_of_live_scores());
     scores_owner = NULL;
 }
@@ -9362,7 +9412,7 @@ static void enter_conversation(const ds4_session *session)
     if (conversation != scores_owner) {
         leave_conversation();
         active_conversation = scores_owner = conversation;
-        if (session_state.live)
+        if (session_state.live || scored_row_count)
             memcpy(cpu_address(token_scores), preserved_scores, size_of_live_scores());
         next_phrase_position = announced_phrase_position = -1;
     }
@@ -9668,7 +9718,7 @@ static uint64_t compute_saved_size(int length, bool is_live, uint64_t bytes_per_
 uint64_t ds4_session_payload_bytes(ds4_session *session)
 {
     VISIT(session);
-    if (!text_length || interrupted_position)
+    if (!text_length || text_length < oldest_rewind_position)
         return 0;
     return compute_saved_size(text_length, session->live, MEMORY_VALUE_BYTES + MEMORY_KEY_BYTES) + (session->live && certain_next_token >= 0 ? sizeof rule_of_next_token : 0) +
            SAVED_PICTURE_BYTES * (uint64_t)count_pictures_before(text_length);
@@ -9739,10 +9789,11 @@ static bool transfer_pictures(FILE *file, int count, bool is_loading)
     return is_right;
 }
 
+/* The conversation is at rest and its memory its own: nobody has to wait for the GPU (a short question beside a long reading stood for six seconds). */
 int ds4_session_save_payload(ds4_session *session, FILE *file, char *message, size_t message_room)
 {
-    OWN_GPU(session);
-    if (!text_length || interrupted_position)
+    VISIT(session);
+    if (!text_length || text_length < oldest_rewind_position)
         return explain_failure(message, message_room, "nothing to save");
     const int bookmark = save_bookmark(), next = session->live ? certain_next_token + 1 : 0, pictures = count_pictures_before(text_length);
     const bool has_exit = pending_exit_position == text_length;
@@ -9750,7 +9801,7 @@ int ds4_session_save_payload(ds4_session *session, FILE *file, char *message, si
     uint32_t header[8] = {SAVED_FILE_SIGNATURE, next ? SAVED_FILE_VERSION : PACKED_VERSION, (uint32_t)text_length, VOCABULARY_SIZE, (uint32_t)(session->live + 2 * pictures), (uint32_t)next,
         (uint32_t)own_text_start, has_exit ? (uint32_t)pending_exit_start + 1 : 0};
     if (transfer(file, header, sizeof header, false) &&
-        transfer_conversation(file, bookmark, text_length, session->live ? (float *)scores_of_row(session->row) : NULL, false, true, &exit) &&
+        transfer_conversation(file, bookmark, text_length, !session->live ? NULL : active_conversation == scores_owner ? (float *)scores_of_row(session->row) : preserved_scores[session->row], false, true, &exit) &&
         (!next || transfer(file, &rule_of_next_token, sizeof rule_of_next_token, false)) && transfer_pictures(file, pictures, false))
         return 0;
     return explain_failure(message, message_room, "the conversation cannot be written: %s", strerror(errno));
@@ -9842,63 +9893,6 @@ int ds4_session_load_payload(ds4_session *session, FILE *file, uint64_t bytes, c
     return 0;
 }
 
-/* A short, unrelated request can take over the only session. On eviction keep
-   the checkpoint before the first user, and only that checkpoint. The next
-   handover can exchange it with the one that is about to leave. */
-bool ds4_session_exchange_system(ds4_session *session, const ds4_tokens *request)
-{
-    OWN_GPU(session);
-    if (picture_count || interrupted_position || steering_strength || curved_strength ||
-        user_attention_strength || user_expert_strength)
-        return false;
-    if (aside_owner != active_conversation)
-        aside_bytes = 0;
-    aside_owner = active_conversation;
-    uint8_t *last = aside_room[aside_side];
-    const uint64_t held = aside_bytes;
-    uint32_t length = 0;
-    if (held)
-        memcpy(&length, last + SAVED_LENGTH * sizeof length, sizeof length);
-    const int n = (int)length;
-    const bool hit = n && n < request->len && request->v[n] == USER &&
-                     !memcmp(last + 32, request->v, 4ull * n);
-    int end = 0;
-    while (end < text_length && text_tokens[end] != USER && text_tokens[end] != ASSISTANT)
-        end++;
-    if (hit)
-        aside_bytes = 0;
-    if (end >= RECENT_ROWS && end < text_length && text_tokens[end] == USER) {
-        for (int i = 0; i < BOOKMARK_TOTAL - 1; i++) {
-            if (bookmarks[i].at != end)
-                continue;
-            const uint64_t bytes = compute_saved_size(end, false, MEMORY_VALUE_BYTES + MEMORY_KEY_BYTES);
-            if (bytes > ASIDE_ROOM)
-                break;
-            FILE *file = fmemopen(aside_room[!aside_side], bytes + 1, "wb");
-            if (file) {
-                uint32_t header[8] = {SAVED_FILE_SIGNATURE, PACKED_VERSION, (uint32_t)end,
-                                      VOCABULARY_SIZE, 0, 0, (uint32_t)end, 0};
-                double exit = 0;
-                bool saved = transfer(file, header, sizeof header, false) &&
-                        transfer_conversation(file, i, end, NULL, false, true, &exit) &&
-                        ftello(file) == (off_t)bytes;
-                if (!fclose(file) && saved) {
-                    aside_side = !aside_side;
-                    aside_bytes = bytes;
-                }
-            }
-            break;
-        }
-    }
-    if (!hit)
-        return false;
-    FILE *file = fmemopen(last, held, "rb");
-    char why[128];
-    bool loaded = file && !ds4_session_load_payload(session, file, held, why, sizeof why);
-    if (file) fclose(file);
-    if (!loaded) ds4_session_invalidate(session);
-    return loaded;
-}
 /* Optional, system-only post-prefill states from this pack: the agent's whole instructions at each level, then its tools alone, for whoever has instructions of
    his own. The payload is the usual session payload. A different prompt, effort, or mode falls through to the normal read. Never take a user's turn from disk here. */
 bool ds4_session_restore_system(ds4_session *session, const ds4_tokens *tokens, bool exact)
@@ -10153,8 +10147,6 @@ void ds4_session_free(ds4_session *session)
         return;
     OWN_GPU(session);
     ds4_session_invalidate(session);
-    if (aside_owner == active_conversation)
-        aside_bytes = 0;
     open_conversation_count--;
     active_conversation->is_open = false;
 }
@@ -10446,20 +10438,17 @@ const char *ds4_inside(void)
 {
     const double waited = waiting_ms - previous_waiting_ms;
     const uint64_t predicted = count_since_last_report(1, prediction_count), accepted = count_since_last_report(2, accepted_prediction_count);
-    lending_figures_wanted = true;
     previous_waiting_ms = waiting_ms;
     observe_memory();
     snprintf(inside_report, sizeof inside_report,
         "%llu passes to write; %llu words guessed by the draft model, %llu of them kept (%.0f in 100); %llu words judged again with all their experts; a "
         "repetition held down at %llu words, left %llu times; experts left out as too light %llu, waited for %llu, fetched from the SSD %llu (%.2f GB), %.2f s "
-        "of waiting for it; room for %d experts, %.1f GiB of them in the swap or the compressor now; lent %llu times, %llu experts gone by it, %.1f GiB out of "
-        "memory when they were fetched back (at most %.1f at once), %.0f ms to fetch them, %.0f ms until the first work behind it was done; swap %.1f GiB (%.1f "
+        "of waiting for it; room for %d experts, %.1f GiB of them in the swap or the compressor now; swap %.1f GiB (%.1f "
         "when the engine began), compressor %.1f, held %.1f",
         count_since_last_report(0, generation_round_count), predicted, accepted, predicted ? 100. * (double)accepted / (double)predicted : 0,
         count_since_last_report(3, reconsidered_token_count), count_since_last_report(4, ensured_exit_count), count_since_last_report(5, taken_exit_count),
         count_since_last_report(6, skipped_expert_count), count_since_last_report(7, awaited_expert_count), count_since_last_report(8, experts_brought),
-        (double)count_since_last_report(9, bytes_brought) / 1e9, waited / 1e3, slot_count, compute_swapped_out_memory(), lending_count,
-        experts_lost_by_lending, swapped_out_total, swapped_out_most, reclaiming_ms, first_activity_ms, memory_figures.swapped, swap_at_start,
+        (double)count_since_last_report(9, bytes_brought) / 1e9, waited / 1e3, slot_count, compute_swapped_out_memory(), memory_figures.swapped, swap_at_start,
         memory_figures.squeezed, memory_figures.wired);
     return inside_report;
 }

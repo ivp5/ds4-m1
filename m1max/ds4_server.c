@@ -4342,6 +4342,13 @@ static bool json_tool_choice(const char **p, request *r, bool *none) {
     return *(*p)++ == '}';
 }
 
+static void request_settle_sampling(ds4_engine *e, request *r) {
+    ds4_apply_qwen4_sampling_defaults(e, r->think_mode, &r->sampling);
+    if (!ds4_think_mode_enabled(r->think_mode) || r->ignore_eos) return;
+    r->sampling.temperature = DS4_DEFAULT_TEMPERATURE;
+    if (r->sampling.top_p < .95f) r->sampling.top_p = .95f;
+}
+
 static bool parse_chat_request(ds4_engine *e, server *s, const char *body, int def_tokens,
                                int ctx_size, request *r, char *err, size_t errlen) {
     request_init(r, REQ_CHAT, def_tokens);
@@ -4497,7 +4504,7 @@ static bool parse_chat_request(ds4_engine *e, server *s, const char *body, int d
     if (!got_thinking && model_alias_enables_thinking(r->model)) thinking_enabled = true;
     r->think_mode = ds4_think_mode_for_context(
         think_mode_from_enabled(!mark_begun_answer(&msgs) && thinking_enabled && !r->tool_forced, reasoning_effort), ctx_size);
-    ds4_apply_qwen4_sampling_defaults(e, r->think_mode, &r->sampling);
+    request_settle_sampling(e, r);
     kv_cache_restore_tool_memory_for_messages(s, &msgs);
     tool_memory_attach_to_messages(s, &msgs, &r->tool_replay);
     const char *active_tool_schemas = r->has_tools ? tool_schemas : NULL;
@@ -4651,7 +4658,7 @@ static bool parse_anthropic_request(ds4_engine *e, server *s, const char *body, 
     if (!got_thinking && model_alias_enables_thinking(r->model)) thinking_enabled = true;
     r->think_mode = ds4_think_mode_for_context(
         think_mode_from_enabled(!mark_begun_answer(&msgs) && thinking_enabled && !r->tool_forced, reasoning_effort), ctx_size);
-    ds4_apply_qwen4_sampling_defaults(e, r->think_mode, &r->sampling);
+    request_settle_sampling(e, r);
     if (!anthropic_validate_tool_results(s, &msgs,
                                          &r->anthropic_requires_live_tool_state,
                                          err, errlen))
@@ -5638,7 +5645,7 @@ static bool parse_responses_request(ds4_engine *e, server *s, const char *body, 
     if (!got_thinking && model_alias_enables_thinking(r->model)) thinking_enabled = true;
     r->think_mode = ds4_think_mode_for_context(
         think_mode_from_enabled(thinking_enabled && !r->tool_forced, reasoning_effort), ctx_size);
-    ds4_apply_qwen4_sampling_defaults(e, r->think_mode, &r->sampling);
+    request_settle_sampling(e, r);
     if (!responses_validate_tool_outputs(s, &msgs, r->think_mode,
                                          &r->responses_requires_live_tool_state,
                                          &r->responses_requires_live_reasoning,
@@ -5813,7 +5820,7 @@ static bool parse_completion_request(ds4_engine *e, const char *body, int def_to
     if (!got_thinking && model_alias_enables_thinking(r->model)) thinking_enabled = true;
     r->think_mode = ds4_think_mode_for_context(
         think_mode_from_enabled(thinking_enabled && !r->tool_forced, reasoning_effort), ctx_size);
-    ds4_apply_qwen4_sampling_defaults(e, r->think_mode, &r->sampling);
+    request_settle_sampling(e, r);
     chat_msgs msgs = {0};
     chat_msg sys = {0};
     sys.role = xstrdup("system");
@@ -11448,6 +11455,7 @@ static bool join_live_and_rest(server *s, server_slot *slot, const request *req,
 
 static int kv_cache_try_load_text(server *s, server_slot *slot, const request *req,
                                   const char *prompt_text,
+                                  const ds4_tokens *prompt,
                                   ds4_tokens *effective_prompt,
                                   char **loaded_path_out,
                                   uint8_t *loaded_ext_flags_out,
@@ -11459,7 +11467,7 @@ static int kv_cache_try_load_text(server *s, server_slot *slot, const request *r
     ds4_kvstore_trailer_hooks hooks = kv_cache_tool_map_hooks(s, NULL);
     one_enter(&s->kv_door);
     int loaded = ds4_kvstore_try_load_text(&s->kv, s->engine, slot->session,
-                                           prompt_text, effective_prompt, &lr,
+                                           prompt_text, prompt, effective_prompt, &lr,
                                            &hooks, responses_protocol);
     one_leave(&s->kv_door);
     if (loaded > 0 && req && req->image_count &&
@@ -11480,28 +11488,19 @@ static int kv_cache_try_load(server *s, server_slot *slot, const request *req,
                              char **loaded_path_out,
                              uint8_t *loaded_ext_flags_out) {
     return kv_cache_try_load_text(s, slot, req, req ? req->prompt_text : NULL,
+                                  req && !req->image_count ? &req->prompt : NULL,
                                   effective_prompt,
                                   loaded_path_out,
                                   loaded_ext_flags_out,
                                   req && req->api == API_RESPONSES);
 }
 
-static int end_of_line_before(ds4_engine *e, const ds4_tokens *tokens, int n) {
-    for (int i = n; i > 0 && i > n - 64; i--) {
-        size_t len = 0;
-        char *piece = ds4_token_text(e, tokens->v[i - 1], &len);
-        const bool ends = piece && len && (piece[len - 1] == '\n' || ds4_text_is_mark(piece));
-        free(piece);
-        if (ends) return i;
-    }
-    return n;
-}
-
 static int kv_cache_holds(server *s, server_slot *slot, const request *req) {
-    if (!s->kv.enabled || !req->prompt_text) return 0;
-    const int found = ds4_kvstore_find_text_prefix(&s->kv, req->prompt_text, ds4_engine_model_id(s->engine),
-                                                   ds4_engine_routed_quant_bits(s->engine), ds4_session_ctx(slot->session));
-    return found < 0 ? 0 : (int)s->kv.entry[found].tokens;
+    int held = 0;
+    if (s->kv.enabled)
+        ds4_kvstore_find_text(&s->kv, req->prompt_text, req->image_count ? 0 : req->prompt.len, ds4_engine_model_id(s->engine),
+                              ds4_engine_routed_quant_bits(s->engine), ds4_session_ctx(slot->session), &held);
+    return held;
 }
 
 static int live_prefix_rewind_target(bool backend_can_rewind,
@@ -11646,8 +11645,8 @@ changed:
         }
     }
 
-    if (!req->image_count && token_image_prefix) {
-        const int reach = ds4_session_reach(slot->session, common, req->prompt.len);
+    if (!req->image_count) {
+        const int reach = ds4_session_content_reach(slot->session, common, req->images, req->image_count);
         if (reach && ((s->slot_count == 1 && !s->kv.enabled) || reach > live_pos / 2)) pr.kind = REUSE_MEMORY_TOKEN, pr.reuse_tokens = reach;
     }
     return pr;
@@ -12851,7 +12850,7 @@ static void canonicalize_tool_checkpoint(server *s, server_slot *slot,
         ds4_tokens effective = {0};
         int loaded = kv_cache_try_load_text(s, slot, NULL,
                                             rendered.ptr ? rendered.ptr : "",
-                                            &effective, &path, NULL, false);
+                                            &canonical, &effective, &path, NULL, false);
         if (loaded == 0) {
             ds4_session_invalidate(slot->session);
         }
@@ -13126,8 +13125,8 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
             cached = 0;
             break;
         }
-        const int further = ds4_session_reach(slot->session, ds4_session_common_prefix(slot->session, &effective_prompt), effective_prompt.len);
-        if (further) cached = further;
+        const int further = ds4_session_reach(slot->session, ds4_session_common_prefix(slot->session, &effective_prompt));
+        if (further > cached) cached = further;
         request_live_state_clear(s, slot);
         live_materialized = true;
         thinking_live_continuation = true;
@@ -13208,7 +13207,7 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
     }
     if (!cached && !live_materialized) {
 
-        const int reach = live_vision_match ? ds4_session_reach(slot->session, common, prompt_for_sync->len) : 0;
+        const int reach = ds4_session_content_reach(slot->session, common, j->req.images, j->req.image_count);
         if (kv_cache_holds(s, slot, &j->req) > reach) {
             disk_cached = kv_cache_try_load(s, slot, &j->req, &effective_prompt,
                                             &disk_cache_path,
@@ -13228,11 +13227,6 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
         ds4_session_restore_system(slot->session, prompt_for_sync, false)) {
         cached = ds4_session_pos(slot->session);
         cache_source = "system";
-    }
-    if (s->slot_count == 1 && !s->kv.enabled && old_pos > 0 && !cached && !live_materialized &&
-        ds4_session_exchange_system(slot->session, prompt_for_sync)) {
-        cached = ds4_session_pos(slot->session);
-        cache_source = "previous-system";
     }
     const bool responses_reasoning_state_preserved =
         cached > 0 &&
@@ -13333,11 +13327,6 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
                          anchor : kv_cache_store_len(&s->kv, prompt_for_sync->len);
         if (multimodal && cold_store_len > (int)j->req.images[0].token_start) cold_store_len = 0;
     }
-
-    const int parting = s->kv.enabled && common < old_pos ? end_of_line_before(s->engine, &j->req.prompt, common) : 0;
-    if (parting >= cached + 256 && parting > cold_store_len && parting < prompt_for_sync->len &&
-        !memcmp(prompt_for_sync->v, j->req.prompt.v, (size_t)parting * sizeof(int)) &&
-        (!multimodal || parting <= (int)j->req.images[0].token_start)) cold_store_len = parting;
     int suppressed_continued_last = -1;
     if (cold_store_len >= s->kv.opt.min_tokens) {
         /* A cold checkpoint can land exactly on the continued-checkpoint

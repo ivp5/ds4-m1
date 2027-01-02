@@ -2,6 +2,22 @@
 
 To update: `git pull`, then `make deepseek-setup`. Only new or changed model files are downloaded.
 
+## 2 January 2027: long texts are read faster, and a second question about them starts after one second
+
+- **Long pasted messages are read 30% faster:** 384 instead of 297 tokens per second, measured with 12 messages of about 7,800 tokens on an M1 Max with 64 GB. 96 questions about details of these texts were answered as well as before.
+- **Very long conversations are read faster:** behind 430,000 tokens a new text takes 15 to 26% less time, behind 230,000 tokens 8 to 12% less. The engine now searches a long conversation in two steps. 56 questions about early parts of such a conversation were answered as well as before.
+- **The next question about a long text starts after about 1 second.** Before this change the last 400 to 500 tokens of the text were read again each time, which took 5 seconds.
+- **A chat that is started again from one of its first messages is found again,** for example after you edit an early message in a chat program. Only about 500 tokens are read again, however long the old chat was.
+- **The model sees short command output whole.** When fewer than about 1,500 tokens would be hidden, `ds4-agent` no longer hides them. This saves the model a second command.
+- **The engine no longer lands in macOS's compressed memory.** After two seconds without work the engine used to offer its memory to macOS. macOS then compressed this memory, which saved almost nothing, and the next answer came later. Now the engine keeps its memory locked and gives memory back step by step as soon as macOS starts to compress the memory of any program. Test with another program that takes 8 GB within two seconds: the next answer began after 0.6 seconds instead of 1.7.
+- **Fewer loops with programs that ask for temperature 0:** while the model thinks, `ds4-server` now uses temperature 1, like DeepSeek's own API. At temperature 0 a model repeats itself more easily, and some coding programs send 0 without being asked.
+- **Fixed: a short question could wait up to 5 seconds** while `ds4-server` saved another conversation.
+- **Fixed: after the agent had summed up a long conversation, up to 104 removed tokens could come back** at the place where the summary joins the newest messages.
+- **Reads closer to the full model:** the engine leaves out fewer parts of the model where they matter.
+- **121 MB less to download** for new users. Nobody has to download anything again.
+- **More graphics memory for other programs:** macOS limits how much memory the graphics chip may hold, to about 48 GB on a Mac with 64 GB. The engine used to fill this up to the last 0.4 GB. Now the engine leaves 5 GB to the windows of other programs. This may be why windows flickered or turned pink on a Mac. Reported in issue #9, thank you. If you still see this, please tell us.
+- **Raising the graphics memory limit is no longer recommended.** An earlier version of the details page advised `sudo sysctl -w iogpu.wired_limit_mb=59808`. A restart of the Mac brings the normal limit back.
+
 ## 2 January 2027: a fault in reading is fixed, a long conversation comes back in one second
 
 - **Fixed, please update: the version published earlier today read the end of longer texts inexactly.** In texts of more than about 640 tokens, one of the model's 40 layers used wrong numbers for up to 256 tokens at the end. The answers in our tests were still right, but the odds of the next word were off: clearly at one of five places we compared. Only the version published earlier on 2 January has this fault.
