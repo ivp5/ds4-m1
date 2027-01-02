@@ -660,14 +660,20 @@ void ds4_kvstore_close(ds4_kvstore *kc) {
 }
 
 bool ds4_kvstore_shield_marks;
+static ds4_vision_span kv_pictures[DS4_MAX_PICTURES];
 
-char *ds4_kvstore_render_tokens_text(ds4_engine *engine,
-                                     const ds4_tokens *tokens,
-                                     size_t *out_len) {
+void ds4_kvstore_picture_name(const uint8_t fingerprint[32], char name[DS4_PICTURE_NAME_BYTES]) {
+    int n = snprintf(name, DS4_PICTURE_NAME_BYTES, DS4_PICTURE_NAME);
+    for (int i = 0; i < 12; i++) n += snprintf(name + n, DS4_PICTURE_NAME_BYTES - n, "%02x", fingerprint[i]);
+    snprintf(name + n, DS4_PICTURE_NAME_BYTES - n, "\x1f");
+}
+
+static char *render_text(ds4_engine *engine, const ds4_tokens *tokens, const ds4_vision_span *pictures, size_t count, size_t *out_len) {
     kv_buf b = {0}, run = {0};
     for (int i = 0; i <= tokens->len; i++) {
         size_t len = 0;
-        char *piece = i < tokens->len ? ds4_token_text(engine, tokens->v[i], &len) : NULL;
+        const bool is_picture = count && pictures->token_start == (uint32_t)i;
+        char *piece = i < tokens->len && !is_picture ? ds4_token_text(engine, tokens->v[i], &len) : NULL;
         const bool mark = !piece || (ds4_kvstore_shield_marks && ds4_text_is_mark(piece));
         if (mark) {
             for (size_t j = 0; j < run.len; j++) {
@@ -678,10 +684,29 @@ char *ds4_kvstore_render_tokens_text(ds4_engine *engine,
         }
         if (piece) kv_buf_append(mark ? &b : &run, piece, len);
         free(piece);
+        if (is_picture) {
+            char name[DS4_PICTURE_NAME_BYTES];
+            ds4_kvstore_picture_name(pictures->embedding.fingerprint, name);
+            kv_buf_append(&b, name, strlen(name));
+            i += (int)pictures->embedding.token_count - 1;
+            pictures++;
+            count--;
+        }
     }
     free(run.ptr);
     if (out_len) *out_len = b.len;
     return kv_buf_take(&b);
+}
+
+char *ds4_kvstore_render_tokens_text(ds4_engine *engine, const ds4_tokens *tokens, size_t *out_len) {
+    return render_text(engine, tokens, NULL, 0, out_len);
+}
+
+char *ds4_kvstore_render_session_text(ds4_engine *engine, ds4_session *session, size_t *out_len) {
+    const ds4_tokens *tokens = ds4_session_tokens(session);
+    const size_t count = ds4_session_pictures(session, kv_pictures, DS4_MAX_PICTURES);
+    if (!tokens || (count && kv_pictures[count - 1].token_start + kv_pictures[count - 1].embedding.token_count > (uint32_t)tokens->len)) return NULL;
+    return render_text(engine, tokens, kv_pictures, count, out_len);
 }
 
 bool ds4_kvstore_byte_prefix_match(const char *text, size_t text_len,
@@ -1005,7 +1030,11 @@ bool ds4_kvstore_store_live_prefix_text(ds4_kvstore *kc,
         text = kv_xstrdup(cache_text_override);
         text_len = strlen(text);
     } else {
-        text = ds4_kvstore_render_tokens_text(engine, &store_tokens, &text_len);
+        text = ds4_kvstore_render_session_text(engine, session, &text_len);
+        if (!text) {
+            ds4_tokens_free(&store_tokens);
+            return false;
+        }
     }
     if (text_len > UINT32_MAX) {
         kv_logf(kc, DS4_KVSTORE_LOG_KVCACHE,
@@ -1040,23 +1069,13 @@ bool ds4_kvstore_store_live_prefix_text(ds4_kvstore *kc,
         return true;
     }
 
-    ds4_session_payload_file staged = {0};
-    if (ds4_session_stage_payload(session, &staged,
-                                  save_err, sizeof(save_err)) != 0) {
-        kv_logf(kc, DS4_KVSTORE_LOG_KVCACHE,
-                "%s: kv cache skipped tokens=%d reason=%s because KV payload staging failed: %s",
-                kv_log_name(kc),
-                store_tokens.len,
-                reason,
-                save_err[0] ? save_err : "unknown error");
-        if (err && err_len) snprintf(err, err_len, "%s",
-                                     save_err[0] ? save_err : "unknown error");
+    const uint64_t payload_bytes = ds4_session_payload_bytes(session);
+    if (!payload_bytes) {
         free(text);
         free(path);
         ds4_tokens_free(&store_tokens);
         return false;
     }
-    uint64_t payload_bytes = staged.bytes;
 
     uint64_t est_file_bytes = 0, est_required_bytes = 0;
     if (!ds4_kvstore_file_size_fits(kc, (uint64_t)text_len, payload_bytes,
@@ -1070,7 +1089,6 @@ bool ds4_kvstore_store_live_prefix_text(ds4_kvstore *kc,
                 (double)est_file_bytes / (1024.0 * 1024.0),
                 (double)est_required_bytes / (1024.0 * 1024.0),
                 (double)kc->budget_bytes / (1024.0 * 1024.0));
-        ds4_session_payload_file_free(&staged);
         free(text);
         free(path);
         ds4_tokens_free(&store_tokens);
@@ -1097,7 +1115,6 @@ bool ds4_kvstore_store_live_prefix_text(ds4_kvstore *kc,
                 "%s: kv cache failed to create %s: %s save=%.1f ms",
                 kv_log_name(kc), tmp, strerror(errno),
                 (kv_now_sec() - save_t0) * 1000.0);
-        ds4_session_payload_file_free(&staged);
         free(tmp);
         free(text);
         free(path);
@@ -1120,8 +1137,8 @@ bool ds4_kvstore_store_live_prefix_text(ds4_kvstore *kc,
     bool ok = fwrite(h, 1, sizeof(h), fp) == sizeof(h) &&
               fwrite(tb, 1, sizeof(tb), fp) == sizeof(tb) &&
               fwrite(text, 1, text_len, fp) == text_len &&
-              ds4_session_write_staged_payload(&staged, fp,
-                                               save_err, sizeof(save_err)) == 0 &&
+              ds4_session_save_payload(session, fp, save_err, sizeof(save_err)) == 0 &&
+              (uint64_t)ftello(fp) == sizeof(h) + sizeof(tb) + text_len + payload_bytes &&
               kv_trailer_write(hooks, fp, text, &trailer_bytes) &&
               fflush(fp) == 0;
     int saved_errno = errno;
@@ -1181,7 +1198,6 @@ bool ds4_kvstore_store_live_prefix_text(ds4_kvstore *kc,
                 (double)(DS4_KVSTORE_FIXED_HEADER + 4ull + text_len + payload_bytes + trailer_bytes) / (1024.0 * 1024.0),
                 save_ms);
     }
-    ds4_session_payload_file_free(&staged);
     free(tmp);
     free(text);
     free(path);
@@ -1308,6 +1324,7 @@ int ds4_kvstore_try_load_text(ds4_kvstore *kc,
     }
     char err[160] = {0};
     int loaded = 0;
+    size_t offset = text_bytes;
     if (header_ok &&
         ds4_session_load_payload(session, fp, hdr.payload_bytes, err, sizeof(err)) == 0)
     {
@@ -1319,7 +1336,6 @@ int ds4_kvstore_try_load_text(ds4_kvstore *kc,
                  * the exact token history stored in the payload.  Build the
                  * prompt from that exact history and tokenize only the text
                  * suffix after the byte prefix. */
-                size_t offset = text_bytes;
                 if (hdr.ext_flags & (DS4_KVSTORE_EXT_RESPONSES_VISIBLE |
                                      DS4_KVSTORE_EXT_THINKING_VISIBLE)) {
                     offset = ds4_kvstore_visible_suffix_offset(
@@ -1368,6 +1384,7 @@ int ds4_kvstore_try_load_text(ds4_kvstore *kc,
         if (result) {
             result->tokens = loaded;
             result->text_bytes = text_bytes;
+            result->text_offset = offset;
             result->quant_bits = hdr.quant_bits;
             result->ext_flags = hdr.ext_flags;
             result->load_ms = load_ms;

@@ -107,15 +107,14 @@ To fit into 64 GB, the model had to be made smaller. We compared the small versi
 
 **2 January 2027**
 
-- **Please update: a crash is fixed.** The server could end at a short message after a long break.
-- **Reads files and command output 40% faster:** about 450 instead of 320 tokens per second.
+- **Please update: two faults are fixed.** The server could crash after a long break. The last version read the end of long texts inexactly.
+- **Reads files and command output 40% faster:** about 450 tokens per second.
+- **Long conversations survive subagents and restarts of the server:** back in 1 second instead of minutes.
 - **Looks at a screenshot in about 5 seconds instead of 30.**
 
 **1 January 2027**
 
 - **`ds4-server` answers in JSON on request.**
-- **A new conversation in OpenCode starts about 30 seconds sooner.**
-- **The agent's first start takes about 3 seconds instead of 17.**
 
 [All changes](m1max/CHANGES.md)
 

@@ -105,6 +105,7 @@ typedef struct {
     uint8_t ext_flags;
     double load_ms;
     char *path;
+    size_t text_offset;
 } ds4_kvstore_load_result;
 
 ds4_kvstore_options ds4_kvstore_default_options(void);
@@ -124,6 +125,12 @@ extern bool ds4_kvstore_shield_marks;
 char *ds4_kvstore_render_tokens_text(ds4_engine *engine,
                                      const ds4_tokens *tokens,
                                      size_t *out_len);
+
+#define DS4_PICTURE_NAME "\036DS4_IMAGE_"
+enum { DS4_PICTURE_NAME_BYTES = 64 };
+void ds4_kvstore_picture_name(const uint8_t fingerprint[32], char name[DS4_PICTURE_NAME_BYTES]);
+
+char *ds4_kvstore_render_session_text(ds4_engine *engine, ds4_session *session, size_t *out_len);
 bool ds4_kvstore_byte_prefix_match(const char *text, size_t text_len,
                                    const char *prefix, size_t prefix_len);
 size_t ds4_kvstore_visible_suffix_offset(ds4_engine *engine, const ds4_tokens *kv,

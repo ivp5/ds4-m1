@@ -2,6 +2,16 @@
 
 To update: `git pull`, then `make deepseek-setup`. Only new or changed model files are downloaded.
 
+## 2 January 2027: a fault in reading is fixed, a long conversation comes back in one second
+
+- **Fixed, please update: the version published earlier today read the end of longer texts inexactly.** In texts of more than about 640 tokens, one of the model's 40 layers used wrong numbers for up to 256 tokens at the end. The answers in our tests were still right, but the odds of the next word were off: clearly at one of five places we compared. Only the version published earlier on 2 January has this fault.
+- **`ds4-server` no longer reads a long conversation again after a side request.** The server holds one conversation at a time. A subagent of Claude Code, a title request of OpenCode or a second window takes that place. Before this change the long conversation then had to be read again: about 100 seconds for 30,000 tokens on an M1 Max with 64 GB. Now the server keeps the displaced conversation on the SSD, and the next answer starts after about 1 second. This also works after a restart of the server.
+- **A new conversation in Claude Code starts sooner.** Claude Code sends the rules of the project (`CLAUDE.md`) and other fixed text with every new conversation. Before this change the server read all of that again. Now the server notices which part two conversations share, and keeps it: with 160 lines of rules the third conversation began to answer after 1.5 seconds instead of 16.
+- **Where the conversations are kept:** in the folder `~/.ds4/server-kv`, 4 GB at most; 30,000 tokens take 32 MB. `--kv-disk-dir off` turns this off, `--kv-disk-dir FOLDER` chooses another folder, `--kv-disk-space-mb N` sets the limit.
+- **Conversations with pictures are kept too,** in the server and in the agent. Before this change a conversation with a picture was read again after every restart of the server and after every `/switch` of the agent. Reported in issue #7, thank you.
+- **Up to 256 pictures in one conversation,** before 64.
+- **The engine takes 0.25 GB less memory.** This needs one new model file of 7 MB.
+
 ## 2 January 2027: a crash is fixed, files are read 40% faster
 
 - **Fixed, please update: `ds4-server` and `ds4-agent` could crash at a short message after a long break.** All versions since 31 December had this fault. The crash needed an idle server that programs had contacted some dozens of times, and then a message of fewer than 16 tokens. The conversation in memory was lost. Reported in issue #7, thank you.

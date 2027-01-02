@@ -232,7 +232,7 @@ static char *json_minify_raw_value(const char *json) {
     return buf_take(&b);
 }
 
-#define SERVER_IMAGE_MARKER_BYTES 64
+#define SERVER_IMAGE_MARKER_BYTES DS4_PICTURE_NAME_BYTES
 
 typedef struct {
     char marker[SERVER_IMAGE_MARKER_BYTES];
@@ -314,7 +314,7 @@ static bool server_image_inputs_push_base64(server_image_inputs *images,
     }
     static const char hex[] = "0123456789abcdef";
     size_t pos = (size_t)snprintf(image.marker, sizeof(image.marker),
-                                  "\036" "DS4_IMAGE_");
+                                  DS4_PICTURE_NAME);
     for (size_t i = 0; i < sizeof(nonce) && pos + 2 < sizeof(image.marker); i++) {
         image.marker[pos++] = hex[nonce[i] >> 4];
         image.marker[pos++] = hex[nonce[i] & 15];
@@ -3719,7 +3719,17 @@ static char *render_chat_prompt_text_for_syntax(server_model_syntax syntax,
                                             tool_orders, think_mode);
 }
 
-static void render_request_chat(ds4_engine *e, request *r, const chat_msgs *msgs, const char *schemas) {
+static void system_before_user(chat_msgs *msgs) {
+    for (int i = 0, to = 0; i < msgs->len && strcmp(msgs->v[i].role, "assistant"); i++) {
+        if (!role_is_system(msgs->v[i].role)) continue;
+        const chat_msg one = msgs->v[i];
+        memmove(msgs->v + to + 1, msgs->v + to, (size_t)(i - to) * sizeof(one));
+        msgs->v[to++] = one;
+    }
+}
+
+static void render_request_chat(ds4_engine *e, request *r, chat_msgs *msgs, const char *schemas) {
+    system_before_user(msgs);
     tool_advice_now = tool_advice && !r->tool_forced;
     if (ds4_engine_is_qwen4_35b(e)) {
         bool has_images = false;
@@ -3741,7 +3751,16 @@ static DS4_SERVER_MAYBE_UNUSED char *render_chat_prompt_text(
 }
 
 /* Per-request image cap; session and TP image state is sized dynamically. */
-#define SERVER_MAX_IMAGES 256
+#define SERVER_MAX_IMAGES DS4_MAX_PICTURES
+
+static void name_picture(request *r, size_t i) {
+    char *const texts[] = {r->prompt_text, r->responses_live_suffix_text, r->anthropic_live_suffix_text};
+    char name[DS4_PICTURE_NAME_BYTES];
+    ds4_kvstore_picture_name(r->images[i].embedding.fingerprint, name);
+    for (int t = 0; t < 3; t++)
+        for (char *at = texts[t]; at && (at = strstr(at, r->image_markers[i])); ) memcpy(at, name, strlen(name));
+    memcpy(r->image_markers[i], name, sizeof(name));
+}
 
 static bool request_tokenize_multimodal_prompt(ds4_engine *e, server *s,
                                                request *r,
@@ -3822,6 +3841,7 @@ static bool request_tokenize_multimodal_prompt(ds4_engine *e, server *s,
         cursor = marker + strlen(inputs[i]->marker);
     }
     if (ok) ds4_tokenize_rendered_chat(e, cursor, &r->prompt);
+    for (size_t i = 0; i < r->image_count; i++) name_picture(r, i);
 
 done:
     for (size_t i = 0; i < count; i++)
@@ -10065,46 +10085,6 @@ typedef struct {
     uint64_t scan_clock;
 } tool_memory;
 
-/* Image markers have request-local nonces. Normalize only actual marker spans
- * for visible-history matching, and retain their byte offsets so literal text
- * cannot impersonate an image. Full fingerprints are checked against live KV
- * before any prefix is reused. Normalization preserves all byte offsets. */
-typedef struct {
-    size_t count;
-    size_t offsets[SERVER_MAX_IMAGES];
-} visible_image_key;
-
-static char *visible_prompt_key(const request *req, const char *text,
-                                 visible_image_key *images) {
-    memset(images, 0, sizeof(*images));
-    if (!req || !text || req->image_count > SERVER_MAX_IMAGES ||
-        (req->image_count && !req->image_markers)) return NULL;
-    char *key = xstrdup(text);
-    const char *cursor = text;
-    for (size_t i = 0; i < req->image_count; i++) {
-        const char *marker = strstr(cursor, req->image_markers[i]);
-        size_t len = strlen(req->image_markers[i]);
-        if (!marker || !len) {
-            free(key);
-            return NULL;
-        }
-        images->offsets[images->count++] = (size_t)(marker - text);
-        memset(key + (marker - text), '\036', len);
-        cursor = marker + len;
-    }
-    return key;
-}
-
-static bool visible_image_prefix_matches(const visible_image_key *incoming,
-                                           const visible_image_key *old,
-                                           size_t boundary) {
-    if (incoming->count < old->count) return false;
-    for (size_t i = 0; i < old->count; i++)
-        if (incoming->offsets[i] != old->offsets[i]) return false;
-    return incoming->count == old->count ||
-           incoming->offsets[old->count] >= boundary;
-}
-
 typedef struct {
     bool valid;
     /* Token frontier of a live assistant tool-call turn. Continuing from this
@@ -10116,7 +10096,6 @@ typedef struct {
      * Anthropic currently uses only the call-id side of the state. */
     char *visible_text;
     size_t visible_len;
-    visible_image_key images;
     /* Tool-call ids generated at the same live frontier. A following tool
      * result for these ids is a direct protocol continuation and should not
      * trigger prompt-prefix matching or checkpoint canonicalization. */
@@ -10132,7 +10111,6 @@ typedef struct {
     int live_tokens;
     char *visible_text;
     size_t visible_len;
-    visible_image_key images;
     /* Keep exact disk replay for clients that preserve reasoning. Switch to
      * the visible key once a request actually continues without reasoning. */
     bool token_text_disk_key;
@@ -10575,7 +10553,6 @@ static void live_tool_state_clear(live_tool_state *st) {
     free(st->visible_text);
     st->visible_text = NULL;
     st->visible_len = 0;
-    memset(&st->images, 0, sizeof(st->images));
     st->valid = false;
     st->live_tokens = 0;
 }
@@ -10592,7 +10569,6 @@ static void visible_live_clear(visible_live_state *st) {
     free(st->visible_text);
     st->visible_text = NULL;
     st->visible_len = 0;
-    memset(&st->images, 0, sizeof(st->images));
     st->live_tokens = 0;
     st->valid = false;
     st->token_text_disk_key = false;
@@ -10631,36 +10607,30 @@ static void past_here(server_slot *slot, const char *text, size_t n, int at) {
 }
 
 static void thinking_live_remember(server *s, server_slot *slot,
-                                   const char *visible_text, const request *req) {
+                                   const char *visible_text) {
     if (!s || !slot || !visible_text || !visible_text[0]) return;
-    visible_image_key images;
-    char *key = visible_prompt_key(req, visible_text, &images);
     visible_live_clear(&slot->thinking_live);
-    slot->thinking_live.visible_text = key;
-    slot->thinking_live.visible_len = key ? strlen(key) : 0;
-    slot->thinking_live.images = images;
+    slot->thinking_live.visible_text = xstrdup(visible_text);
+    slot->thinking_live.visible_len = strlen(visible_text);
     slot->thinking_live.live_tokens = ds4_session_pos(slot->session);
-    slot->thinking_live.valid = key != NULL;
-    if (!req->image_count) past_here(slot, visible_text, ds4_kvstore_visible_suffix_offset(s->engine, ds4_session_tokens(slot->session), visible_text, strlen(visible_text)), slot->thinking_live.live_tokens);
+    slot->thinking_live.valid = true;
+    past_here(slot, visible_text, ds4_kvstore_visible_suffix_offset(s->engine, ds4_session_tokens(slot->session), visible_text, strlen(visible_text)), slot->thinking_live.live_tokens);
 }
 
 static void responses_live_remember(server *s, server_slot *slot,
                                     const char *visible_text,
-                                    const tool_calls *calls, const request *req) {
+                                    const tool_calls *calls) {
     if (!s || !slot || !visible_text || !visible_text[0]) return;
-    visible_image_key images;
-    char *key = visible_prompt_key(req, visible_text, &images);
     live_tool_state_clear(&slot->responses_live);
-    slot->responses_live.visible_text = key;
-    slot->responses_live.visible_len = key ? strlen(key) : 0;
-    slot->responses_live.images = images;
+    slot->responses_live.visible_text = xstrdup(visible_text);
+    slot->responses_live.visible_len = strlen(visible_text);
     if (calls) {
         for (int i = 0; i < calls->len; i++) {
             id_list_push_unique(&slot->responses_live.call_ids, calls->v[i].id);
         }
     }
     slot->responses_live.live_tokens = ds4_session_pos(slot->session);
-    slot->responses_live.valid = key != NULL;
+    slot->responses_live.valid = true;
 }
 
 static void anthropic_live_remember(server *s, server_slot *slot,
@@ -11222,16 +11192,26 @@ static void kv_cache_log_cb(void *ud, ds4_kvstore_log_type type, const char *msg
 
 static bool kv_cache_open(kv_disk_cache *kc, const char *dir, uint64_t budget_mb,
                           bool reject_different_quant, kv_cache_options opt) {
-    return ds4_kvstore_open(kc, dir, budget_mb, reject_different_quant, opt,
-                            "ds4-server", kv_cache_log_cb, NULL);
+    if (!ds4_kvstore_open(kc, dir, budget_mb, reject_different_quant, opt,
+                          "ds4-server", kv_cache_log_cb, NULL)) return false;
+
+    char mark[4200];
+    bool older = false;
+    for (int i = 1; i <= DS4_SYSTEM_READ_AS; i++) {
+        snprintf(mark, sizeof(mark), "%s/read-as-%d", dir, i);
+        if (i < DS4_SYSTEM_READ_AS) older |= !unlink(mark);
+    }
+    while (older && kc->len) {
+        unlink(kc->entry[--kc->len].path);
+        ds4_kvstore_entry_free(&kc->entry[kc->len]);
+    }
+    FILE *fp = fopen(mark, "w");
+    if (fp) fclose(fp);
+    return true;
 }
 
 static void kv_cache_close(kv_disk_cache *kc) {
     ds4_kvstore_close(kc);
-}
-
-static char *render_tokens_text(ds4_engine *engine, const ds4_tokens *tokens, size_t *out_len) {
-    return ds4_kvstore_render_tokens_text(engine, tokens, out_len);
 }
 
 static bool byte_prefix_match(const char *text, size_t text_len,
@@ -11308,14 +11288,6 @@ static bool kv_cache_store_live_prefix_text(server *s, server_slot *slot,
     if (!s || !slot) return false;
     char err[160] = {0};
     ds4_kvstore_trailer_hooks hooks = kv_cache_tool_map_hooks(s, NULL);
-    /* The payload contains image-conditioned KV rows, but the disk key and
-     * trailer do not contain image fingerprints. Never let generic image
-     * placeholder tokens become a cache hit for a different image.
-     * sync_image_count covers progress-callback writes during prefill;
-     * checkpoint_image_count covers completed sessions. */
-    if (ds4_session_has_vision_state(slot->session)) {
-        return false;
-    }
     one_enter(&s->kv_door);
     bool ok = ds4_kvstore_store_live_prefix_text(&s->kv, s->engine,
                                                   slot->session,
@@ -11439,7 +11411,42 @@ static void kv_cache_maybe_store_continued(server *s, server_slot *slot) {
     }
 }
 
-static int kv_cache_try_load_text(server *s, server_slot *slot,
+static bool join_live_and_rest(server *s, server_slot *slot, const request *req, int keep, const char *suffix, ds4_tokens *out) {
+    static ds4_vision_span spans[SERVER_MAX_IMAGES];
+    const ds4_tokens *live = ds4_session_tokens(slot->session);
+    if (!live || !suffix || keep > live->len) return false;
+    const int wrapper = ds4_engine_is_glm_dsa(s->engine) ? 1 : 0;
+    size_t old = ds4_session_pictures(slot->session, spans, SERVER_MAX_IMAGES), fresh = 0;
+    while (old && spans[old - 1].token_start + spans[old - 1].embedding.token_count > (uint32_t)keep) old--;
+    for (const char *at = suffix; (at = strstr(at, DS4_PICTURE_NAME)); at++) fresh++;
+    if (old + fresh != req->image_count) return false;
+    for (size_t i = 0; i < old; i++)
+        if (spans[i].embedding.token_count != req->images[i].embedding.token_count ||
+            memcmp(spans[i].embedding.fingerprint, req->images[i].embedding.fingerprint, sizeof(spans[i].embedding.fingerprint))) return false;
+    ds4_tokens prompt = {0};
+    ds4_kvstore_tokens_copy_prefix(&prompt, live, keep);
+    for (size_t i = old; i < req->image_count; i++) {
+        const char *marker = strstr(suffix, req->image_markers[i]);
+        const int64_t start = (int64_t)req->images[i].token_start - wrapper, end = start + 2 * wrapper + req->images[i].embedding.token_count;
+        if (!marker || start < 0 || end > req->prompt.len) {
+            ds4_tokens_free(&prompt);
+            return false;
+        }
+        char *text = xstrndup(suffix, (size_t)(marker - suffix));
+        ds4_tokenize_rendered_chat(s->engine, text, &prompt);
+        free(text);
+        spans[i].token_start = (uint32_t)(prompt.len + wrapper);
+        for (int64_t p = start; p < end; p++) ds4_tokens_push(&prompt, req->prompt.v[p]);
+        suffix = marker + strlen(req->image_markers[i]);
+    }
+    ds4_tokenize_rendered_chat(s->engine, suffix, &prompt);
+    for (size_t i = 0; i < req->image_count; i++) req->images[i].token_start = spans[i].token_start;
+    ds4_tokens_free(out);
+    *out = prompt;
+    return true;
+}
+
+static int kv_cache_try_load_text(server *s, server_slot *slot, const request *req,
                                   const char *prompt_text,
                                   ds4_tokens *effective_prompt,
                                   char **loaded_path_out,
@@ -11450,17 +11457,16 @@ static int kv_cache_try_load_text(server *s, server_slot *slot,
     if (loaded_ext_flags_out) *loaded_ext_flags_out = 0;
     ds4_kvstore_load_result lr = {0};
     ds4_kvstore_trailer_hooks hooks = kv_cache_tool_map_hooks(s, NULL);
-    /* Disk payloads intentionally carry no image identity. If this slot held
-     * vision state, discard it before restoring a text-only checkpoint so the
-     * next sync does not reject the fresh payload as a stale image match. */
-    if (ds4_session_has_vision_state(slot->session)) {
-        ds4_session_invalidate(slot->session);
-    }
     one_enter(&s->kv_door);
     int loaded = ds4_kvstore_try_load_text(&s->kv, s->engine, slot->session,
                                            prompt_text, effective_prompt, &lr,
                                            &hooks, responses_protocol);
     one_leave(&s->kv_door);
+    if (loaded > 0 && req && req->image_count &&
+        !join_live_and_rest(s, slot, req, loaded, prompt_text + lr.text_offset, effective_prompt)) {
+        ds4_session_invalidate(slot->session);
+        loaded = 0;
+    }
     if (loaded > 0) {
         if (loaded_path_out && lr.path) *loaded_path_out = xstrdup(lr.path);
         if (loaded_ext_flags_out) *loaded_ext_flags_out = lr.ext_flags;
@@ -11473,62 +11479,29 @@ static int kv_cache_try_load(server *s, server_slot *slot, const request *req,
                              ds4_tokens *effective_prompt,
                              char **loaded_path_out,
                              uint8_t *loaded_ext_flags_out) {
-    return kv_cache_try_load_text(s, slot, req ? req->prompt_text : NULL,
+    return kv_cache_try_load_text(s, slot, req, req ? req->prompt_text : NULL,
                                   effective_prompt,
                                   loaded_path_out,
                                   loaded_ext_flags_out,
                                   req && req->api == API_RESPONSES);
 }
 
-/* A text-only suffix tokenizer would turn image markers into literal text.
- * Keep the exact live tokens and splice each new image's already-built token
- * block into the suffix. Historical image positions follow the live frontier,
- * which may retain reasoning omitted from a client's visible replay. */
-static bool build_live_prompt_suffix(server *s, server_slot *slot,
-                                      const request *req, const char *suffix,
-                                      ds4_tokens *out) {
-    const ds4_tokens *live = ds4_session_tokens(slot->session);
-    if (!live || !suffix || req->image_count > SERVER_MAX_IMAGES) return false;
-    ds4_vision_span spans[SERVER_MAX_IMAGES];
-    size_t old_count = req->image_count;
-    for (size_t i = 0; i < req->image_count; i++) {
-        if (!req->image_markers) return false;
-        spans[i] = req->images[i];
-        if (old_count == req->image_count &&
-            strstr(suffix, req->image_markers[i])) old_count = i;
+static int end_of_line_before(ds4_engine *e, const ds4_tokens *tokens, int n) {
+    for (int i = n; i > 0 && i > n - 64; i--) {
+        size_t len = 0;
+        char *piece = ds4_token_text(e, tokens->v[i - 1], &len);
+        const bool ends = piece && len && (piece[len - 1] == '\n' || ds4_text_is_mark(piece));
+        free(piece);
+        if (ends) return i;
     }
-    if (!ds4_session_rebase_vision_state(slot->session, spans, old_count)) return false;
-    ds4_tokens prompt = {0};
-    ds4_tokens_copy(&prompt, live);
-    const char *cursor = suffix;
-    const int wrapper = ds4_engine_is_glm_dsa(s->engine) ? 1 : 0;
-    for (size_t i = old_count; i < req->image_count; i++) {
-        const char *marker = strstr(cursor, req->image_markers[i]);
-        int64_t start = (int64_t)req->images[i].token_start - wrapper;
-        uint64_t end = (uint64_t)req->images[i].token_start +
-                        req->images[i].embedding.token_count + wrapper;
-        if (!marker || start < 0 || end > (uint64_t)req->prompt.len) {
-            ds4_tokens_free(&prompt);
-            return false;
-        }
-        char *text = xstrndup(cursor, (size_t)(marker - cursor));
-        ds4_tokenize_rendered_chat(s->engine, text, &prompt);
-        free(text);
-        spans[i].token_start = (uint32_t)(prompt.len + wrapper);
-        for (int64_t p = start; p < (int64_t)end; p++)
-            ds4_tokens_push(&prompt, req->prompt.v[p]);
-        cursor = marker + strlen(req->image_markers[i]);
-    }
-    ds4_tokenize_rendered_chat(s->engine, cursor, &prompt);
-    if (!ds4_session_vision_prefix_matches(slot->session, spans, req->image_count)) {
-        ds4_tokens_free(&prompt);
-        return false;
-    }
-    for (size_t i = 0; i < req->image_count; i++)
-        req->images[i].token_start = spans[i].token_start;
-    ds4_tokens_free(out);
-    *out = prompt;
-    return true;
+    return n;
+}
+
+static int kv_cache_holds(server *s, server_slot *slot, const request *req) {
+    if (!s->kv.enabled || !req->prompt_text) return 0;
+    const int found = ds4_kvstore_find_text_prefix(&s->kv, req->prompt_text, ds4_engine_model_id(s->engine),
+                                                   ds4_engine_routed_quant_bits(s->engine), ds4_session_ctx(slot->session));
+    return found < 0 ? 0 : (int)s->kv.entry[found].tokens;
 }
 
 static int live_prefix_rewind_target(bool backend_can_rewind,
@@ -11556,7 +11529,7 @@ typedef struct {
 static void past_note(server_slot *slot, const request *req, int input_end) {
     static const struct { const char *text; int tokens; } open[] = {{"<｜Assistant｜><think>", 2}, {"<｜Assistant｜></think>", 2}, {"<｜Assistant｜>", 1}};
     const char *text = req->prompt_text;
-    if (!text || req->image_count) return;
+    if (!text) return;
     const size_t whole = strlen(text);
     size_t n = 0;
     int at = 0;
@@ -11584,53 +11557,25 @@ static slot_reuse slot_probe_reuse(server *s, server_slot *slot,
     const ds4_tokens *live = ds4_session_tokens(slot->session);
     if (!live || live->len <= 0) return pr;
     const int live_pos = live->len;
-    /* Vision gate: live KV rows may be conditioned on images whose
-     * fingerprints are invisible to text/token prefixes, so no live tier
-     * may be selected when the request's images do not extend the slot's.
-     * Fingerprint-prefix (not exact state, not token positions) lets a text
-     * checkpoint serve a request appending new images and tolerates shifts
-     * from hidden reasoning -- build_live_prompt_suffix() rebases positions
-     * and re-validates at materialization, turning mismatches into a safe
-     * miss. Baking the check into the probe keeps routing and execution in
-     * agreement and stops image-mismatched requests from evicting good
-     * checkpoints. */
+    const char *ptext = req->prompt_text;
+    const size_t plen = ptext ? strlen(ptext) : 0;
+    const int common = ds4_session_common_prefix(slot->session, &req->prompt);
+    const bool token_image_prefix = ds4_session_vision_prefix_matches(
+        slot->session, req->images, req->image_count);
+
     if (!ds4_session_vision_fingerprint_prefix_matches(slot->session,
                                                        req->images,
                                                        req->image_count))
-        return pr;
-    const char *ptext = req->prompt_text;
-    const size_t plen = ptext ? strlen(ptext) : 0;
+        goto changed;
 
-    /* Visible tiers use upstream 81a7658 normalization: image markers carry
-     * request-local nonces, so the remembered visible transcript is stored
-     * with markers masked to \036 (visible_prompt_key) plus byte offsets.
-     * Compare in that normalized space and require image-offset prefix
-     * match; raw memcmp would miss whenever nonces differ.  Normalization
-     * preserves byte offsets, so suffix_off applies to the raw prompt_text. */
-    if (req->api == API_RESPONSES && ptext) {
-        visible_image_key vimages;
-        char *vkey = visible_prompt_key(req, ptext, &vimages);
-        if (vkey) {
-            size_t vlen = strlen(vkey);
-            bool ok = slot->responses_live.valid &&
-                      slot->responses_live.live_tokens == live_pos &&
-                      slot->responses_live.visible_text &&
-                      slot->responses_live.visible_len < vlen &&
-                      visible_image_prefix_matches(&vimages,
-                          &slot->responses_live.images,
-                          slot->responses_live.visible_len) &&
-                      byte_prefix_match(vkey, vlen,
-                          slot->responses_live.visible_text,
-                          slot->responses_live.visible_len);
-            if (ok) {
-                pr.kind = REUSE_RESPONSES_VISIBLE;
-                pr.reuse_tokens = live_pos;
-                pr.suffix_off = slot->responses_live.visible_len;
-                free(vkey);
-                return pr;
-            }
-            free(vkey);
-        }
+    if (req->api == API_RESPONSES && ptext && slot->responses_live.valid &&
+        slot->responses_live.live_tokens == live_pos && slot->responses_live.visible_text &&
+        slot->responses_live.visible_len < plen &&
+        byte_prefix_match(ptext, plen, slot->responses_live.visible_text, slot->responses_live.visible_len)) {
+        pr.kind = REUSE_RESPONSES_VISIBLE;
+        pr.reuse_tokens = live_pos;
+        pr.suffix_off = slot->responses_live.visible_len;
+        return pr;
     }
 
     if (req->api == API_RESPONSES && req->responses_live_suffix_text &&
@@ -11657,9 +11602,6 @@ static slot_reuse slot_probe_reuse(server *s, server_slot *slot,
         return pr;
     }
 
-    const int common = ds4_session_common_prefix(slot->session, &req->prompt);
-    const bool token_image_prefix = ds4_session_vision_prefix_matches(
-        slot->session, req->images, req->image_count);
     const int rewind_to = live_prefix_rewind_target(
         ds4_engine_is_glm_dsa(s->engine), live_pos, req->prompt.len, common);
     if (rewind_to >= 0 && token_image_prefix) {
@@ -11673,30 +11615,14 @@ static slot_reuse slot_probe_reuse(server *s, server_slot *slot,
         return pr;
     }
 
-    if (req->kind == REQ_CHAT && req->api != API_RESPONSES && ptext) {
-        visible_image_key vimages;
-        char *vkey = visible_prompt_key(req, ptext, &vimages);
-        if (vkey) {
-            size_t vlen = strlen(vkey);
-            bool ok = slot->thinking_live.valid &&
-                      slot->thinking_live.live_tokens == live_pos &&
-                      slot->thinking_live.visible_text &&
-                      slot->thinking_live.visible_len < vlen &&
-                      visible_image_prefix_matches(&vimages,
-                          &slot->thinking_live.images,
-                          slot->thinking_live.visible_len) &&
-                      byte_prefix_match(vkey, vlen,
-                          slot->thinking_live.visible_text,
-                          slot->thinking_live.visible_len);
-            if (ok) {
-                pr.kind = REUSE_THINKING_VISIBLE;
-                pr.reuse_tokens = live_pos;
-                pr.suffix_off = slot->thinking_live.visible_len;
-                free(vkey);
-                return pr;
-            }
-            free(vkey);
-        }
+    if (req->kind == REQ_CHAT && req->api != API_RESPONSES && ptext && slot->thinking_live.valid &&
+        slot->thinking_live.live_tokens == live_pos && slot->thinking_live.visible_text &&
+        slot->thinking_live.visible_len < plen &&
+        byte_prefix_match(ptext, plen, slot->thinking_live.visible_text, slot->thinking_live.visible_len)) {
+        pr.kind = REUSE_THINKING_VISIBLE;
+        pr.reuse_tokens = live_pos;
+        pr.suffix_off = slot->thinking_live.visible_len;
+        return pr;
     }
 
     if (ptext && slot->live_text && slot->live_text_pos == live_pos &&
@@ -11709,7 +11635,8 @@ static slot_reuse slot_probe_reuse(server *s, server_slot *slot,
         return pr;
     }
 
-    if (ptext && !req->image_count && token_image_prefix) {
+changed:
+    if (ptext) {
         const int k = past_place(slot, ptext, live);
         if (k >= 0 && slot->past[k].token > common) {
             pr.kind = REUSE_PAST_INPUT;
@@ -11719,9 +11646,9 @@ static slot_reuse slot_probe_reuse(server *s, server_slot *slot,
         }
     }
 
-    if (!req->image_count && token_image_prefix && !s->kv.enabled) {
+    if (!req->image_count && token_image_prefix) {
         const int reach = ds4_session_reach(slot->session, common, req->prompt.len);
-        if (reach && (s->slot_count == 1 || reach > live_pos / 2)) pr.kind = REUSE_MEMORY_TOKEN, pr.reuse_tokens = reach;
+        if (reach && ((s->slot_count == 1 && !s->kv.enabled) || reach > live_pos / 2)) pr.kind = REUSE_MEMORY_TOKEN, pr.reuse_tokens = reach;
     }
     return pr;
 }
@@ -11752,7 +11679,7 @@ static void slot_refresh_live_text(server *s, server_slot *slot) {
     }
     const ds4_tokens *live = ds4_session_tokens(slot->session);
     if (!live || live->len <= 0) return;
-    slot->live_text = render_tokens_text(s->engine, live, &slot->live_text_len);
+    slot->live_text = ds4_kvstore_render_session_text(s->engine, slot->session, &slot->live_text_len);
     if (slot->live_text) slot->live_text_pos = live->len;
 }
 
@@ -12793,7 +12720,7 @@ static void remember_thinking_checkpoint(server *s, server_slot *slot,
     char *visible = build_thinking_visible_text(&j->req, content);
     if (!visible) return;
 
-    thinking_live_remember(s, slot, visible, &j->req);
+    thinking_live_remember(s, slot, visible);
     slot->thinking_live.token_text_disk_key =
         j->req.prompt_preserves_reasoning && !visible_continuation;
     server_log(DS4_LOG_KVCACHE,
@@ -12839,7 +12766,7 @@ static bool remember_qwen_tool_turn_visible_checkpoint(server *s, server_slot *s
     char *visible = build_qwen_tool_turn_visible_text(&j->req, finish,
                                                      inside_thinking, content, calls);
     if (!visible) return false;
-    thinking_live_remember(s, slot, visible, &j->req);
+    thinking_live_remember(s, slot, visible);
     server_log(DS4_LOG_KVCACHE,
                "ds4-server: qwen tool-turn visible checkpoint remembered ctx=%s live=%d visible=%zu",
                ctx, ds4_session_pos(slot->session),
@@ -12872,10 +12799,8 @@ static void canonicalize_tool_checkpoint(server *s, server_slot *slot,
     if (common == live_len && canonical.len == live_len) goto done;
 
     size_t live_text_len = 0;
-    char *live_text = render_tokens_text(s->engine,
-                                         ds4_session_tokens(slot->session),
-                                         &live_text_len);
-    if (live_text_len == rendered.len &&
+    char *live_text = ds4_kvstore_render_session_text(s->engine, slot->session, &live_text_len);
+    if (live_text && live_text_len == rendered.len &&
         (live_text_len == 0 || memcmp(live_text, rendered.ptr, live_text_len) == 0))
     {
         /* The graph already represents the bytes the next request will render.
@@ -12924,7 +12849,7 @@ static void canonicalize_tool_checkpoint(server *s, server_slot *slot,
          * a very long conversation from token zero. */
         char *path = NULL;
         ds4_tokens effective = {0};
-        int loaded = kv_cache_try_load_text(s, slot,
+        int loaded = kv_cache_try_load_text(s, slot, NULL,
                                             rendered.ptr ? rendered.ptr : "",
                                             &effective, &path, NULL, false);
         if (loaded == 0) {
@@ -13122,7 +13047,7 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
     bool live_materialized = false;
     switch (reuse.kind) {
     case REUSE_RESPONSES_VISIBLE:
-        if (!build_live_prompt_suffix(s, slot, &j->req,
+        if (!join_live_and_rest(s, slot, &j->req, old_pos,
             j->req.prompt_text + reuse.suffix_off, &effective_prompt)) {
             cached = 0;
             cache_source = "none";
@@ -13141,7 +13066,7 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
         prompt_for_sync = &effective_prompt;
         break;
     case REUSE_RESPONSES_TOOL_OUTPUT:
-        if (!build_live_prompt_suffix(s, slot, &j->req,
+        if (!join_live_and_rest(s, slot, &j->req, old_pos,
             j->req.responses_live_suffix_text, &effective_prompt)) {
             cached = 0;
             cache_source = "none";
@@ -13155,7 +13080,7 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
         prompt_for_sync = &effective_prompt;
         break;
     case REUSE_ANTHROPIC_TOOL_OUTPUT:
-        if (!build_live_prompt_suffix(s, slot, &j->req,
+        if (!join_live_and_rest(s, slot, &j->req, old_pos,
             j->req.anthropic_live_suffix_text, &effective_prompt)) {
             cached = 0;
             cache_source = "none";
@@ -13197,9 +13122,10 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
         break;
     }
     case REUSE_PAST_INPUT: {
-        const ds4_tokens *live = ds4_session_tokens(slot->session);
-        for (int i = 0; i < reuse.reuse_tokens; i++) ds4_tokens_push(&effective_prompt, live->v[i]);
-        ds4_tokenize_rendered_chat(s->engine, j->req.prompt_text + reuse.suffix_off, &effective_prompt);
+        if (!join_live_and_rest(s, slot, &j->req, reuse.reuse_tokens, j->req.prompt_text + reuse.suffix_off, &effective_prompt)) {
+            cached = 0;
+            break;
+        }
         const int further = ds4_session_reach(slot->session, ds4_session_common_prefix(slot->session, &effective_prompt), effective_prompt.len);
         if (further) cached = further;
         request_live_state_clear(s, slot);
@@ -13210,12 +13136,16 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
         break;
     }
     case REUSE_MEMORY_TOKEN:
+        if (s->kv.enabled && cached < old_pos) {
+            cached = 0;
+            break;
+        }
         live_materialized = true;
         cache_source = cached == old_pos ? "memory-token" :
                        cached == j->req.prompt.len ? "memory-rewind" : "memory-stretch";
         break;
     case REUSE_THINKING_VISIBLE:
-        if (!build_live_prompt_suffix(s, slot, &j->req,
+        if (!join_live_and_rest(s, slot, &j->req, old_pos,
             j->req.prompt_text + reuse.suffix_off, &effective_prompt)) {
             cached = 0;
             cache_source = "none";
@@ -13227,7 +13157,7 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
         prompt_for_sync = &effective_prompt;
         break;
     case REUSE_MEMORY_TEXT:
-        if (!build_live_prompt_suffix(s, slot, &j->req,
+        if (!join_live_and_rest(s, slot, &j->req, old_pos,
             j->req.prompt_text + reuse.suffix_off, &effective_prompt)) {
             cached = 0;
             cache_source = "none";
@@ -13253,10 +13183,6 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
         }
         return;
     }
-    if (!cached && !multimodal && live_vision_match && !s->kv.enabled && !live_materialized) {
-        cached = ds4_session_reach(slot->session, common, prompt_for_sync->len);
-        if (cached) cache_source = "memory-stretch";
-    }
     int disk_cached = 0;
     char *disk_cache_path = NULL;
     uint8_t disk_cache_ext_flags = 0;
@@ -13273,30 +13199,37 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
                    "ds4-server: multimodal live kv hit images=%zu cached=%d prompt=%d identity=fingerprint-match",
                    j->req.image_count, cached, prompt_for_sync->len);
     }
-    if (cached == 0) slot->continued_last_store_tokens = 0;
-    if (!multimodal && s->kv.enabled && cached == 0 &&
+    if (s->kv.enabled && cached == 0 &&
         old_pos >= s->kv.opt.min_tokens) {
         /* Loading a disk snapshot replaces the live Metal session.  Persist the
          * current checkpoint first, otherwise a cache hit for an older prefix
          * would silently discard the newer conversation state. */
         kv_cache_store_current(s, slot, "evict");
     }
-    if (!multimodal && cached == 0) {
-        disk_cached = kv_cache_try_load(s, slot, &j->req, &effective_prompt,
-                                        &disk_cache_path,
-                                        &disk_cache_ext_flags);
-        if (disk_cached > 0) {
-            cached = disk_cached;
-            cache_source = "disk-text";
-            prompt_for_sync = &effective_prompt;
+    if (!cached && !live_materialized) {
+
+        const int reach = live_vision_match ? ds4_session_reach(slot->session, common, prompt_for_sync->len) : 0;
+        if (kv_cache_holds(s, slot, &j->req) > reach) {
+            disk_cached = kv_cache_try_load(s, slot, &j->req, &effective_prompt,
+                                            &disk_cache_path,
+                                            &disk_cache_ext_flags);
+            if (disk_cached > 0) {
+                cached = disk_cached;
+                cache_source = "disk-text";
+                prompt_for_sync = &effective_prompt;
+            }
+        } else if (reach) {
+            cached = reach;
+            cache_source = "memory-stretch";
         }
     }
-    if (!cached && !multimodal && !old_pos && !live_materialized &&
+    if (slot->continued_last_store_tokens > cached) slot->continued_last_store_tokens = cached;
+    if (!cached && !old_pos && !live_materialized &&
         ds4_session_restore_system(slot->session, prompt_for_sync, false)) {
         cached = ds4_session_pos(slot->session);
         cache_source = "system";
     }
-    if (s->slot_count == 1 && !s->kv.enabled && old_pos > 0 && !cached && !multimodal && !live_materialized &&
+    if (s->slot_count == 1 && !s->kv.enabled && old_pos > 0 && !cached && !live_materialized &&
         ds4_session_exchange_system(slot->session, prompt_for_sync)) {
         cached = ds4_session_pos(slot->session);
         cache_source = "previous-system";
@@ -13387,7 +13320,7 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
     ds4_session_set_display_progress(slot->session, server_progress_cb, &progress);
 
     int cold_store_len = 0;
-    if (!multimodal && cached == 0 &&
+    if (cached == 0 &&
         s->kv.enabled &&
         prompt_for_sync->len >= s->kv.opt.min_tokens &&
         s->kv.opt.cold_max_tokens > 0 &&
@@ -13398,7 +13331,13 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
                                                     ds4_token_assistant(s->engine));
         cold_store_len = anchor >= s->kv.opt.min_tokens ?
                          anchor : kv_cache_store_len(&s->kv, prompt_for_sync->len);
+        if (multimodal && cold_store_len > (int)j->req.images[0].token_start) cold_store_len = 0;
     }
+
+    const int parting = s->kv.enabled && common < old_pos ? end_of_line_before(s->engine, &j->req.prompt, common) : 0;
+    if (parting >= cached + 256 && parting > cold_store_len && parting < prompt_for_sync->len &&
+        !memcmp(prompt_for_sync->v, j->req.prompt.v, (size_t)parting * sizeof(int)) &&
+        (!multimodal || parting <= (int)j->req.images[0].token_start)) cold_store_len = parting;
     int suppressed_continued_last = -1;
     if (cold_store_len >= s->kv.opt.min_tokens) {
         /* A cold checkpoint can land exactly on the continued-checkpoint
@@ -13417,10 +13356,7 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
     {
         ds4_tokens prefix = {0};
         tokens_copy_prefix(&prefix, prompt_for_sync, cold_store_len);
-        extern bool ds4_whole;
-        ds4_whole = true;
         const int unread = server_session_sync(s, slot, &prefix, err, sizeof(err));
-        ds4_whole = false;
         if (unread != 0) {
             ds4_tokens_free(&prefix);
             ds4_tokens_free(&effective_prompt);
@@ -13428,7 +13364,7 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
             ds4_session_set_display_progress(slot->session, NULL, NULL);
             kv_cache_slot_restore_suppressed(slot, suppressed_continued_last,
                                              cold_store_len);
-            kv_cache_discard_failed_disk_entry(s, slot, disk_cache_path);
+            if (!job_cancelled(j)) kv_cache_discard_failed_disk_entry(s, slot, disk_cache_path);
             free(disk_cache_path);
             if (job_cancelled(j)) {
                 request_live_state_clear(s, slot);
@@ -13462,7 +13398,7 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
         ds4_session_set_display_progress(slot->session, NULL, NULL);
         kv_cache_slot_restore_suppressed(slot, suppressed_continued_last,
                                          cold_store_len);
-        kv_cache_discard_failed_disk_entry(s, slot, disk_cache_path);
+        if (!job_cancelled(j)) kv_cache_discard_failed_disk_entry(s, slot, disk_cache_path);
         free(disk_cache_path);
         if (job_cancelled(j)) {
             request_live_state_clear(s, slot);
@@ -13489,7 +13425,7 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
     if (!thinking_live_continuation) thinking_live_clear(s, slot);
     ds4_session_set_progress(slot->session, NULL, NULL);
     ds4_session_set_display_progress(slot->session, NULL, NULL);
-    if (!multimodal) kv_cache_maybe_store_continued(s, slot);
+    kv_cache_maybe_store_continued(s, slot);
     server_log(DS4_LOG_PREFILL,
                "ds4-server: %s ctx=%s%s%s prompt done %.3fs",
                j->req.kind == REQ_CHAT ? "chat" : "completion",
@@ -13498,7 +13434,7 @@ static void generate_job_inner(server *s, server_slot *slot, job *j) {
                req_flags,
                now_sec() - t0);
     if (cold_store_len == prompt_for_sync->len) {
-        if (!multimodal && kv_cache_store_live_prefix(s, slot, prompt_for_sync,
+        if (kv_cache_store_live_prefix(s, slot, prompt_for_sync,
                                        cold_store_len, "cold")) {
             kv_cache_slot_note_store(slot, cold_store_len);
             suppressed_continued_last = -1;
@@ -13643,7 +13579,7 @@ decode_again:
             dsml_tracker.decode : DSML_DECODE_OUTSIDE;
         const bool in_tool_call = dsml_decode_state_is_tool(dsml_state);
         if (!(j->req.kind == REQ_CHAT && j->req.has_tools && (saw_tool_start || in_tool_call))) {
-            if (!multimodal) kv_cache_maybe_store_continued(s, slot);
+            kv_cache_maybe_store_continued(s, slot);
         }
         float temperature = j->req.sampling.temperature;
         int top_k = j->req.sampling.top_k;
@@ -14286,7 +14222,7 @@ decode_again:
             buf_puts(&visible, j->req.prompt_text ? j->req.prompt_text : "");
             buf_puts(&visible, visible_suffix ? visible_suffix : "");
             responses_live_remember(s, slot, visible.ptr ? visible.ptr : "",
-                                    parsed_calls.len ? &parsed_calls : NULL, &j->req);
+                                    parsed_calls.len ? &parsed_calls : NULL);
             buf_free(&visible);
             free(visible_suffix);
         } else {
@@ -15634,6 +15570,12 @@ int main(int argc, char **argv) {
         }
     }
 
+    char kept[4096];
+    if (!cfg.kv_disk_dir && getenv("HOME")) {
+        snprintf(kept, sizeof kept, "%s/.ds4/server-kv", getenv("HOME"));
+        cfg.kv_disk_dir = kept;
+    }
+    if (cfg.kv_disk_dir && !strcmp(cfg.kv_disk_dir, "off")) cfg.kv_disk_dir = NULL;
     char e5b_dir[4096];
     if (cfg.kv_disk_dir && *ds4_e5b_cache_tag()) {
         int n=snprintf(e5b_dir,sizeof e5b_dir,"%s%s",cfg.kv_disk_dir,ds4_e5b_cache_tag());

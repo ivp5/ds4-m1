@@ -156,9 +156,13 @@ OPENCODE_CONFIG_CONTENT='{"provider":{"ds4":{"npm":"@ai-sdk/openai-compatible","
 - **How long the model thinks:** your program can send `reasoning_effort` with a number from 1 to 100, or with `low` (50), `high` (75) or `max` (100). A request without `reasoning_effort` gets level 25, like in the agent. Lower levels are faster.
 - **JSON answers:** a chat request with `response_format` of type `json_object` or `json_schema` gets JSON. The server writes the requested form into the model's instructions in the words the model was trained with. In our test 8 of 8 answers were plain JSON, and 4 of 4 had exactly the fields of the schema. The server does not force the form with a grammar, so a program should still check the answer.
 - **Repeated text:** the server reads a text only once. A repeated request, or a new question about a text the server has already read, is answered at once.
+- **Subagents, titles, a second window:** when another request needs the place of a long conversation, the server keeps the long one on the SSD. The next answer in the long conversation starts after about 1 second, also after a restart of the server. The conversations lie in `~/.ds4/server-kv`, 4 GB at most. `--kv-disk-dir off` turns this off.
+- **New conversations:** what every conversation of a program begins with (instructions, tools, the rules of your project) is read once and kept. From the third conversation on the server reads only your own words.
 - **`--tool-advice` (on by default)** adds one sentence to the tool list of your program: call a tool only when the tool is wanted and the inputs are known. With that sentence the model decided right in 16 of 18 cases, without that sentence in 12 of 18 cases.
 
 ## Several conversations
+
+Without an option the server works on one request at a time. With `--batched-session N` the server writes the answers of N conversations at the same time:
 
 ```sh
 ~/ds4-m1/m1max/ds4-server --port 8000 --batched-session 2

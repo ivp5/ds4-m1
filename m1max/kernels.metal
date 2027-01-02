@@ -2146,7 +2146,7 @@ kernel void decode_phrases(device const uchar *rows [[buffer(0)]], device float 
 }
 
 /* The matrix has eight bits a number: a sign, four bits of exponent and three of the fraction. 32 x 32 of them have a power of two in common. */
-enum { PHRASE_OUTPUTS = 25600, PHRASE_FOURS = PHRASE_WIDTH / 4, PHRASE_SCALES = PHRASE_WIDTH / 32 };
+enum { PHRASE_OUTPUTS = ROW_WIDTH, PHRASE_FOURS = PHRASE_WIDTH / 4, PHRASE_SCALES = PHRASE_WIDTH / 32 };
 static float4 decode_eight_bits(char4 codes, int scale)
 {
     const uint4 bits = uint4(as_type<uchar4>(codes)), size = bits & 127u;
@@ -2233,35 +2233,33 @@ kernel void page_phrase_matrix(constant uint &rows [[buffer(0)]], device const u
     }
 }
 
-/* What the matrix has found is four keys, one for each stream, and a value. Every stream takes as much of the value as it agrees with
-   its key. group: the row and the stream. */
-kernel void add_phrases(device float *streams [[buffer(0)]], device const float *keys [[buffer(1)]], device const float *query_weight [[buffer(2)]],
-    device const float *key_weight [[buffer(3)]], threadgroup float *room [[threadgroup(0)]], THREAD)
+/* The phrases have a key for each stream and a value; every stream takes as much of the value as it agrees with its key. The keys themselves are not computed:
+   PHRASE_LOOKS numbers of each side say how far they agree, half as many more how long the key is. They lie along the few directions that both sides use.
+   group: the row and the stream. */
+enum { PHRASE_LOOKS = 32, PHRASE_NUMBERS = PHRASE_LOOKS * 3 / 2 };
+kernel void add_phrases(device float *streams [[buffer(0)]], device const float *values [[buffer(1)]], device const float *all_numbers [[buffer(2)]],
+    device const half4 *all_directions [[buffer(3)]], constant float2 *length_rule [[buffer(4)]], threadgroup float *room [[threadgroup(0)]], THREAD)
 {
-    threadgroup float *query = room, *key = room + 1024, *weight = room + 2048, *other_weight = room + 3072, *gate = room + 4096;
-    const uint stream = group.y;
+    const uint stream = group.y, look = team % 8;
     device float *to = streams + (group.x * STREAMS + stream) * ROW_WIDTH;
-    device const float *own_key = keys + (group.x * 5 + stream) * ROW_WIDTH, *value = keys + (group.x * 5 + 4) * ROW_WIDTH;
-    float query_square = 0, key_square = 0, product = 0;
-    for (uint begin = 0; begin < ROW_WIDTH; begin += 1024) {
-        const uint i = begin + member;
-        query[member] = to[i];
-        key[member] = in_16_bits(own_key[i]);
-        weight[member] = query_weight[stream * ROW_WIDTH + i];
-        other_weight[member] = key_weight[stream * ROW_WIDTH + i];
-        WAIT_FOR_GROUP;
-        for (uint k = lane; team == 0 && k < 1024; k += 32) {
-            query_square += query[k] * query[k];
-            key_square += key[k] * key[k];
-            product += query[k] * (weight[k] * other_weight[k]) * key[k];
-        }
-        WAIT_FOR_GROUP;
+    device const float *value = values + group.x * ROW_WIDTH, *numbers = all_numbers + (group.x * STREAMS + stream) * PHRASE_NUMBERS;
+    device const half4 *directions = all_directions + stream * ROW_WIDTH * 8 + look;
+    threadgroup float *gate = room + 64;
+    float4 found = 0;
+    float square = 0;
+    for (uint i = team / 8 * 32 + lane; i < ROW_WIDTH; i += 128) {
+        found += to[i] * float4(directions[i * 8]);
+        square += to[i] * to[i];
     }
+    found = simd_sum(found);
+    room[team] = dot(found, float4(numbers[look * 4], numbers[look * 4 + 1], numbers[look * 4 + 2], numbers[look * 4 + 3]));
+    room[32 + team] = simd_sum(square) * 0.125f;      /* eight teams add up the same */
+    WAIT_FOR_GROUP;
     if (team == 0) {
-        query_square = simd_sum(query_square);
-        key_square = simd_sum(key_square);
-        product = simd_sum(product) * rsqrt(query_square / ROW_WIDTH + SMALLEST_SQUARE) * rsqrt(key_square / ROW_WIDTH + SMALLEST_SQUARE) *
-                  rsqrt(float(ROW_WIDTH));
+        const float all = simd_sum(room[lane]), stream_square = simd_sum(room[32 + lane]);
+        const float half_length = lane < PHRASE_LOOKS / 2 ? numbers[PHRASE_LOOKS + lane] : 0.0f;
+        const float key_square = max(length_rule[stream].x * simd_sum(half_length * half_length) + length_rule[stream].y, 1.0e-3f);
+        const float product = all * rsqrt(stream_square / ROW_WIDTH + SMALLEST_SQUARE) * rsqrt(key_square / ROW_WIDTH) * rsqrt(float(ROW_WIDTH));
         if (lane == 0)
             *gate = 1.0f / (1.0f + exp(-copysign(sqrt(max(abs(product), 1.0e-6f)), product)));
     }

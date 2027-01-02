@@ -203,6 +203,7 @@ typedef struct {
     uint32_t token_start;
     ds4_vision_embedding embedding;
 } ds4_vision_span;
+#define DS4_MAX_PICTURES 256
 
 typedef void (*ds4_token_emit_fn)(void *ud, int token);
 typedef void (*ds4_generation_done_fn)(void *ud);
@@ -506,14 +507,8 @@ bool ds4_session_vision_state_matches(const ds4_session *s,
 bool ds4_session_vision_fingerprint_prefix_matches(const ds4_session *s,
                                                    const ds4_vision_span *images,
                                                    size_t image_count);
-/* Restore image positions from an independently authenticated live continuation
- * (for example, matching tool-call IDs). Checks every fingerprint and row count;
- * on failure, leaves spans unchanged. This does not verify the text history. */
-bool ds4_session_rebase_vision_state(const ds4_session *s,
-                                     ds4_vision_span *images, size_t image_count);
-/* True while a session contains, or is actively syncing, image-conditioned
- * state. Such state must not be written to the text-keyed disk KV cache. */
-bool ds4_session_has_vision_state(const ds4_session *s);
+
+size_t ds4_session_pictures(const ds4_session *s, ds4_vision_span *images, size_t room);
 bool ds4_session_rewrite_requires_rebuild(int live_len, int canonical_len, int common);
 ds4_session_rewrite_result ds4_session_rewrite_from_common(
         ds4_session *s, const ds4_tokens *prompt, int common,

@@ -206,7 +206,7 @@ static const char *const kernel_names[KERNELS] = {KERNEL_LIST(AS_TEXT)};
 static id<MTLComputePipelineState> pipelines[KERNELS];
 
 /* ======== FILES ======== */
-enum { CORE, SPARK, PAIRS, FOLLOWERS, TAUGHT, BEGINNING, DENSE, DRAFT, FIRST_LOOK, UPPER_KEYS, FILES };   /* from DENSE on the GPU reads them */
+enum { CORE, SPARK, PAIRS, FOLLOWERS, TAUGHT, BEGINNING, DENSE, DRAFT, FIRST_LOOK, UPPER_KEYS, PHRASE_GATES, FILES };   /* from DENSE on the GPU reads them */
 static struct {
     const char *name;
     uint8_t *at;
@@ -221,7 +221,8 @@ static struct {
     [DENSE] = {"dense/dense6_q4s8e.bin"},
     [DRAFT] = {"dense/draft9_q4s8e.bin"},
     [FIRST_LOOK] = {"dense/joint_q2s.bin"},
-    [UPPER_KEYS] = {"dense/upper_keys.bin"}};
+    [UPPER_KEYS] = {"dense/upper_keys.bin"},
+    [PHRASE_GATES] = {"dense/phrase_gates.bin"}};
 static char model_folder[1024], problem_message[512];
 static int expert_files[LAYERS], phrase_file;
 static const uint8_t *header_cursor, *header_end, *header_tokens, *header_merges;
@@ -276,7 +277,11 @@ typedef struct {   /* of a layer, in taught2.bin */
 
 /* ======== PHRASES ======== the rows of two tables, chosen by hashes of the last four tokens */
 enum { PHRASE_GROUPS = PHRASE_COLUMNS / 8, RAW_PHRASE_ROWS = 4096, PHRASE_TABLE_SIZE = 2 * RAW_PHRASE_ROWS,
-       PHRASE_MATRIX_BYTES = PHRASE_COLUMNS * PHRASE_WIDTH * 5 * ROW_WIDTH };
+       PHRASE_INPUTS = PHRASE_COLUMNS * PHRASE_WIDTH, PHRASE_MATRIX_BYTES = PHRASE_INPUTS * ROW_WIDTH,
+       /* how far a stream agrees with the key of its phrase: numbers of each side, and with them those that say how long the key is; for each table the matrix that
+          asks the phrases, the directions along which the streams are looked at, and a line from the numbers to the length */
+       PHRASE_LOOKS = 32, PHRASE_NUMBERS = STREAMS * PHRASE_LOOKS * 3 / 2, PHRASE_DIRECTIONS_BYTES = STREAMS * ROW_WIDTH * PHRASE_LOOKS * 2,
+       PHRASE_GATES_BYTES = PHRASE_NUMBERS * PHRASE_INPUTS * 2 + PHRASE_DIRECTIONS_BYTES + STREAMS * 8 };
 static uint64_t phrase_row_counts[PHRASE_TABLES], phrase_primes[PHRASE_TABLES][PHRASE_COLUMNS];
 static uint64_t phrase_factors[PHRASE_TABLES][4], phrase_column_offsets[PHRASE_TABLES][PHRASE_COLUMNS];
 static uint32_t phrase_token_of[VOCABULARY_SIZE], phrase_vocabulary_size, phrase_blank;
@@ -467,8 +472,8 @@ static GpuLocation search_queries, search_radii, search_scores, search_keys, sel
 static GpuLocation memory_rows, pair_rows, first_512_numbers, packed_queries, best_blocks;
 static GpuLocation router_scores, router_probabilities, chosen_experts, chosen_weights, not_first_token;
 static GpuLocation shared_middle, bit_planes_a, bit_planes_b, expert_middle, expert_outputs, expert_outputs_b;
-static GpuLocation layer_output, page_output, phrase_vectors, token_scores;
-static GpuLocation compressed_router[LAYERS], compressed_phrase_projection[PHRASE_TABLES];
+static GpuLocation layer_output, page_output, phrase_vectors, phrase_numbers, token_scores;
+static GpuLocation compressed_router[LAYERS], compressed_phrase_projection[PHRASE_TABLES], phrase_directions[PHRASE_TABLES];
 enum { ROUTER_BYTES = EXPERTS_PER_LAYER * ROW_WIDTH / 32 * 33 };   /* behind the router of a layer stand the maps that foretell the routers two and four layers later */
 static int best_blocks_first_row;                           /* the row of the chapter whose blocks stand first */
 enum { PAIR_RING_BYTES = (RING_ROWS + 8) * 2048, PARTIAL_HEADS_BYTES = 40 * HEADS * 516 * 4,
@@ -575,7 +580,7 @@ static const float initial_acceptance[2][5][10] = {
             0.999f}}};
 
 /* ======== A CONVERSATION ======== ds4-server may hold several; the engine works for one at a time */
-enum { PICTURE_LIMIT = 64, CONVERSATION_LIMIT = 64, BOOKMARK_TOTAL = 12,
+enum { PICTURE_LIMIT = DS4_MAX_PICTURES, CONVERSATION_LIMIT = 64, BOOKMARK_TOTAL = 12,
        LISTING_ROOM = 1 << 19, LISTING_TABLE_SIZE = 1 << 18, LISTING_KEY_LENGTH = 8 };
 /* token_flags */
 enum {
@@ -1020,8 +1025,8 @@ static const struct {
     ROOM(position_of_row, PAGE_ROWS * 4), ROOM(not_first_token, 257 * 4), ROOM(router_mailbox, 4096), ROOM(gpu_flag, 64), ROOM(gpu_flag_echo, 64),
     ROOM(expert_work_lists, TICKET_TOTAL * 2 * WORK_LIST_LENGTH * 4), ROOM(gate_addresses, EXPERT_ADDRESSES), ROOM(up_addresses, EXPERT_ADDRESSES),
     ROOM(down_addresses, EXPERT_ADDRESSES), ROOM(bit_planes_a, 4 << 20), ROOM(bit_planes_b, 1 << 20), ROOM(expert_middle, 16 << 20),
-    ROOM(expert_outputs, 32 << 20), ROOM(expert_outputs_b, 16 << 20), ROOM(phrase_vectors, PHRASE_TABLES * PAGE_ROWS * PHRASE_COLUMNS * PHRASE_WIDTH * 4),
-    ROOMS(raw_phrase_rows, RAW_PHRASE_ROWS * PHRASE_COLUMNS * PHRASE_BYTES), ROOMS(compressed_phrase_projection, PHRASE_MATRIX_BYTES + PHRASE_MATRIX_BYTES / 1024),
+    ROOM(expert_outputs, 32 << 20), ROOM(expert_outputs_b, 16 << 20), ROOM(phrase_vectors, PHRASE_TABLES * PAGE_ROWS * PHRASE_COLUMNS * PHRASE_WIDTH * 4), ROOM(phrase_numbers, PAGE_ROWS * PHRASE_NUMBERS * 4),
+    ROOMS(raw_phrase_rows, RAW_PHRASE_ROWS * PHRASE_COLUMNS * PHRASE_BYTES), ROOMS(compressed_phrase_projection, PHRASE_MATRIX_BYTES + PHRASE_MATRIX_BYTES / 1024), ROOMS(phrase_directions, PHRASE_DIRECTIONS_BYTES),
     ROOM(token_scores, ROWS_PER_EVALUATION * VOCABULARY_SIZE * 4), ROOMS(compressed_router, (1 + PREDICTION_MAPS) * ROUTER_BYTES),
     ROOMS(correction_vectors, sizeof(((LayerCorrections *)0)->directions)), ROOM(correction_amount_rows, CORRECTION_KINDS * PAGE_ROWS * 64),
     ROOM(steering_directions, LAYER_DIRECTIONS), ROOM(user_directions, LAYER_DIRECTIONS),
@@ -4244,12 +4249,17 @@ static void multiply_pair_of_matrices(uint32_t rows, GpuLocation matrix_a, uint3
 }
 
 /* What the phrases mean is added to the streams in front of layers 1 and 14. */
-static void add_phrases_to_streams(int layer, GpuLocation streams, uint32_t rows)
+static GpuLocation phrase_gates(int table, uint64_t offset)
+{
+    return (GpuLocation){model_files[PHRASE_GATES].b, (uint64_t)table * PHRASE_GATES_BYTES + offset};
+}
+
+static void add_phrases_to_streams(int table, GpuLocation streams, uint32_t rows)
 {
     begin_operation(ADD_PHRASES);
-    ATTACH(0, streams, query_rows, phrase_query_norm[layer], phrase_key_norm[layer]);
-    attach_scratch(16400);
-    execute_groups(rows, 4, 1, 1024, 1);
+    ATTACH(0, streams, query_rows, phrase_numbers, phrase_directions[table], phrase_gates(table, PHRASE_GATES_BYTES - STREAMS * 8));
+    attach_scratch(272);
+    execute_groups(rows, STREAMS, 1, 1024, 1);
 }
 
 static void append_phrase_operations(int layer, uint32_t rows)
@@ -4261,12 +4271,15 @@ static void append_phrase_operations(int layer, uint32_t rows)
     decode_phrases(table, phrase_first_row, (int)rows);
     distribute_to_streams(rows, stream_rows[1], expert_split, stream_rows[0]);
     end_overlap();
+    const GpuLocation vectors = inside(phrase_vectors, (uint64_t)table * PAGE_ROWS * PHRASE_INPUTS * 4);
+    begin_overlap();
     begin_operation(FOR_ROWS(PHRASE_MATRIX_2, rows));
     ATTACH_NUMBERS(0, rows);
-    ATTACH(1, compressed_phrase_projection[table], inside(compressed_phrase_projection[table], PHRASE_MATRIX_BYTES),
-        inside(phrase_vectors, (uint64_t)table * PAGE_ROWS * PHRASE_COLUMNS * PHRASE_WIDTH * 4), query_rows);
-    execute_groups(1600, 1, 1, 32, 4);
-    add_phrases_to_streams(layer, stream_rows[0], rows);
+    ATTACH(1, compressed_phrase_projection[table], inside(compressed_phrase_projection[table], PHRASE_MATRIX_BYTES), vectors, query_rows);
+    execute_groups(ROW_WIDTH / 16, 1, 1, 32, 4);
+    multiply_plain_rows(F16_MATRIX_2, PHRASE_INPUTS, PHRASE_NUMBERS, phrase_gates(table, 0), vectors, phrase_numbers, rows, 4);
+    end_overlap();
+    add_phrases_to_streams(table, stream_rows[0], rows);
 }
 
 /* ---- the long memory */
@@ -5372,7 +5385,7 @@ static uint64_t units_of_half_float(uint32_t bits)
    and a power of two for every 32 by 32. Returns false if it did not. */
 static bool compress_phrase_matrix(const uint16_t *matrix, uint8_t *codes, int8_t *exponents)
 {
-    enum { INPUTS = PHRASE_COLUMNS * PHRASE_WIDTH, OUTPUTS = 5 * ROW_WIDTH };
+    enum { INPUTS = PHRASE_INPUTS, OUTPUTS = ROW_WIDTH };
     for (int first_row = 0; first_row < OUTPUTS; first_row += 32)
         for (int first_column = 0; first_column < INPUTS; first_column += 32) {
             uint32_t peak = 0;
@@ -5416,8 +5429,14 @@ static const char *prepare_phrases(void)
             phrase_column_offsets[table][column] = offset;
             offset += phrase_primes[table][column] * PHRASE_BYTES;
         }
-        if (!compress_phrase_matrix(phrase_projection[table], compressed, (int8_t *)compressed + PHRASE_MATRIX_BYTES))
+        if (!compress_phrase_matrix(phrase_projection[table] + (size_t)STREAMS * ROW_WIDTH * PHRASE_INPUTS, compressed, (int8_t *)compressed + PHRASE_MATRIX_BYTES))
             return "the matrix of the phrases does not fit into a byte a number";
+        /* the weights that stream and key are normalized with belong to the directions */
+        const int layer = table ? 14 : 1;
+        const float *stream_weight = (const float *)cpu_address(phrase_query_norm[layer]), *key_weight = (const float *)cpu_address(phrase_key_norm[layer]);
+        const __fp16 *directions = (const __fp16 *)(model_files[PHRASE_GATES].at + (size_t)table * PHRASE_GATES_BYTES + PHRASE_NUMBERS * PHRASE_INPUTS * 2);
+        for (int i = 0; i < STREAMS * ROW_WIDTH * PHRASE_LOOKS; i++)
+            ((__fp16 *)cpu_address(phrase_directions[table]))[i] = (__fp16)((float)directions[i] * stream_weight[i / PHRASE_LOOKS] * key_weight[i / PHRASE_LOOKS]);
     }
     return NULL;
 }
@@ -6895,12 +6914,13 @@ static void append_page_phrases(int layer, int first_row, GpuLocation streams, u
         begin_operation(PAGE_PHRASE_MATRIX);
         ATTACH_NUMBERS(0, QUARTER_PAGE_ROWS);
         ATTACH(1, compressed_phrase_projection[table], inside(compressed_phrase_projection[table], PHRASE_MATRIX_BYTES),
-            inside(packed_rows, first * width * 2), inside(query_rows, first * 5 * ROW_WIDTH * 4));
+            inside(packed_rows, first * width * 2), inside(query_rows, first * ROW_WIDTH * 4));
         attach_scratch(9216);
-        execute_groups(400, 1, 1, 128, 1);
+        execute_groups(ROW_WIDTH / 64, 1, 1, 128, 1);
     }
+    multiply_plain_page(PAGE_F16_MATRIX, phrase_gates((int)table, 0), PHRASE_INPUTS, vectors, PHRASE_NUMBERS, phrase_numbers, rows);
     end_overlap();
-    add_phrases_to_streams(layer, streams, rows);
+    add_phrases_to_streams((int)table, streams, rows);
 }
 
 /* Layer 20 writes every row into its long memory; the others make one place of two rows, and keep what the next page needs. */
@@ -7802,12 +7822,13 @@ static void begin_page(int number, bool is_ahead, int position, int first_upper_
     asked_page_count += !page->has_units && asked_page_count == number;
 }
 
-/* A page may begin when the GPU has been sent everything that writes what it reads: unsent is the first page whose experts are not chosen yet. */
+/* A page may begin when the GPU has been sent everything that writes what it reads, and the page that had its buffers has got its experts: unsent is the
+   first page whose experts are not chosen yet. */
 static bool may_begin(int number, int unsent)
 {
     const typeof(page_plan[0]) *page = &page_plan[number], *before = &page_plan[unsent];
-    return number <= unsent || page->layer == before->layer ||
-           (page->layer == before->layer + 1 && page->first_row + page->row_count <= before->first_row);
+    return number <= unsent || (number < unsent + PAGES_UNDER_WAY && (page->layer == before->layer ||
+           (page->layer == before->layer + 1 && page->first_row + page->row_count <= before->first_row)));
 }
 
 /* Returns whether the units make its answers. */
@@ -9624,8 +9645,18 @@ static void let_others_generate(const ds4_session *session, double chapter_ms)
     enter_conversation(session);
 }
 
-/* ======== A CONVERSATION AS A FILE ======== eight numbers, the text, the last recent rows, the long memory, the scores of the next token */
-enum { SAVED_LENGTH = 2, SAVED_VOCABULARY, SAVED_LIVE, SAVED_NEXT_TOKEN, SAVED_OWN_START, SAVED_EXIT_START };
+/* ======== A CONVERSATION AS A FILE ======== eight numbers, the text, the last recent rows, the long memory, the scores of the next token, its rule,
+   the pictures. SAVED_LIVE: 1 with scores, and 2 for every picture. */
+enum { SAVED_LENGTH = 2, SAVED_VOCABULARY, SAVED_LIVE, SAVED_NEXT_TOKEN, SAVED_OWN_START, SAVED_EXIT_START, SAVED_PICTURE_BYTES = 40 };
+
+/* While a text is read, the pictures further on are known already. */
+static int count_pictures_before(int position)
+{
+    int count = picture_count;
+    while (count && pictures_in_text[count - 1].at >= position)
+        count--;
+    return count;
+}
 
 static uint64_t compute_saved_size(int length, bool is_live, uint64_t bytes_per_place)
 {
@@ -9639,7 +9670,8 @@ uint64_t ds4_session_payload_bytes(ds4_session *session)
     VISIT(session);
     if (!text_length || interrupted_position)
         return 0;
-    return compute_saved_size(text_length, session->live, MEMORY_VALUE_BYTES + MEMORY_KEY_BYTES) + (session->live && certain_next_token >= 0 ? sizeof rule_of_next_token : 0);
+    return compute_saved_size(text_length, session->live, MEMORY_VALUE_BYTES + MEMORY_KEY_BYTES) + (session->live && certain_next_token >= 0 ? sizeof rule_of_next_token : 0) +
+           SAVED_PICTURE_BYTES * (uint64_t)count_pictures_before(text_length);
 }
 
 /* One function for both directions, so that a part which is left out is left out in both. */
@@ -9698,19 +9730,28 @@ static bool transfer_conversation(FILE *file, int bookmark, int length, float *s
     return is_right && (!scores || transfer(file, scores, 4 * VOCABULARY_SIZE, is_loading));
 }
 
+static bool transfer_pictures(FILE *file, int count, bool is_loading)
+{
+    bool is_right = true;
+    for (int i = 0; i < count; i++)
+        is_right = is_right && transfer(file, &pictures_in_text[i].at, 8, is_loading) &&
+                   transfer(file, pictures_in_text[i].sign, sizeof pictures_in_text[i].sign, is_loading);
+    return is_right;
+}
+
 int ds4_session_save_payload(ds4_session *session, FILE *file, char *message, size_t message_room)
 {
     OWN_GPU(session);
     if (!text_length || interrupted_position)
         return explain_failure(message, message_room, "nothing to save");
-    const int bookmark = save_bookmark(), next = session->live ? certain_next_token + 1 : 0;
+    const int bookmark = save_bookmark(), next = session->live ? certain_next_token + 1 : 0, pictures = count_pictures_before(text_length);
     const bool has_exit = pending_exit_position == text_length;
     double exit = has_exit ? pending_exit_probability : 0;
-    uint32_t header[8] = {SAVED_FILE_SIGNATURE, next ? SAVED_FILE_VERSION : PACKED_VERSION, (uint32_t)text_length, VOCABULARY_SIZE, session->live, (uint32_t)next,
+    uint32_t header[8] = {SAVED_FILE_SIGNATURE, next ? SAVED_FILE_VERSION : PACKED_VERSION, (uint32_t)text_length, VOCABULARY_SIZE, (uint32_t)(session->live + 2 * pictures), (uint32_t)next,
         (uint32_t)own_text_start, has_exit ? (uint32_t)pending_exit_start + 1 : 0};
     if (transfer(file, header, sizeof header, false) &&
         transfer_conversation(file, bookmark, text_length, session->live ? (float *)scores_of_row(session->row) : NULL, false, true, &exit) &&
-        (!next || transfer(file, &rule_of_next_token, sizeof rule_of_next_token, false)))
+        (!next || transfer(file, &rule_of_next_token, sizeof rule_of_next_token, false)) && transfer_pictures(file, pictures, false))
         return 0;
     return explain_failure(message, message_room, "the conversation cannot be written: %s", strerror(errno));
 }
@@ -9762,18 +9803,25 @@ int ds4_session_load_payload(ds4_session *session, FILE *file, uint64_t bytes, c
         return explain_failure(message, message_room, "missing saved session header");
     if ((header[0] == SAVED_FILE_SIGNATURE && header[1] < OLDEST_SAVED_VERSION) || (header[0] == DS4_SESSION_PAYLOAD_MAGIC && header[1] == DS4_SESSION_PAYLOAD_VERSION))
         return ingest_old_file(session, file, header, bytes, message, message_room);
-    const uint32_t length = header[SAVED_LENGTH];
-    const bool is_live = header[SAVED_LIVE] == 1, has_rule = header[1] % 2 && header[SAVED_NEXT_TOKEN], is_packed = header[1] >= PACKED_VERSION;
+    const uint32_t length = header[SAVED_LENGTH], pictures = header[SAVED_LIVE] / 2;
+    const bool is_live = header[SAVED_LIVE] % 2, has_rule = header[1] % 2 && header[SAVED_NEXT_TOKEN], is_packed = header[1] >= PACKED_VERSION;
     if (header[0] != SAVED_FILE_SIGNATURE || header[1] > SAVED_FILE_VERSION || header[SAVED_VOCABULARY] != VOCABULARY_SIZE ||
-        !length || length > (uint32_t)session->ctx || header[SAVED_LIVE] > 1 || header[SAVED_NEXT_TOKEN] > VOCABULARY_SIZE ||
+        !length || length > (uint32_t)session->ctx || pictures > PICTURE_LIMIT || header[SAVED_NEXT_TOKEN] > VOCABULARY_SIZE ||
         header[SAVED_OWN_START] > length || header[SAVED_EXIT_START] > length ||
-        compute_saved_size((int)length, is_live, is_packed ? MEMORY_VALUE_BYTES + MEMORY_KEY_BYTES : 2 * (KEY_VALUE_WIDTH + SEARCH_WIDTH)) + (has_rule ? sizeof rule_of_next_token : 0) != bytes)
+        compute_saved_size((int)length, is_live, is_packed ? MEMORY_VALUE_BYTES + MEMORY_KEY_BYTES : 2 * (KEY_VALUE_WIDTH + SEARCH_WIDTH)) + (has_rule ? sizeof rule_of_next_token : 0) +
+            SAVED_PICTURE_BYTES * (uint64_t)pictures != bytes)
         return explain_failure(message, message_room, "this conversation was saved by another engine");
     if (!extend_long_memory((int)length))
         return explain_failure(message, message_room, "this Mac has no memory left for a text of %u tokens", length);
     if (!transfer_conversation(file, 0, (int)length, is_live ? (float *)scores_of_row(0) : NULL, true, is_packed, &exit) ||
-        (has_rule && !transfer(file, &rule_of_next_token, sizeof rule_of_next_token, true)))
+        (has_rule && !transfer(file, &rule_of_next_token, sizeof rule_of_next_token, true)) || !transfer_pictures(file, (int)pictures, true))
         return explain_failure(message, message_room, "the saved conversation is cut short");
+    for (uint32_t i = 0; i < pictures; i++) {
+        if (pictures_in_text[i].at < 0 || pictures_in_text[i].n < 1 || (uint32_t)pictures_in_text[i].at > length || (uint32_t)pictures_in_text[i].n > length - (uint32_t)pictures_in_text[i].at)
+            return explain_failure(message, message_room, "invalid picture in the saved conversation");
+        pictures_in_text[i].rows = NULL;
+    }
+    picture_count = (int)pictures;
     for (uint32_t i = 0; i < length; i++)
         if ((uint32_t)text_tokens[i] >= VOCABULARY_SIZE || (token_evidence[i] & 0x7fffffffu) > i)
             return explain_failure(message, message_room, "invalid conversation row");
@@ -10192,20 +10240,15 @@ bool ds4_session_vision_state_matches(const ds4_session *session, const ds4_visi
     return picture_count == (int)count && ds4_session_vision_prefix_matches(session, spans, count);
 }
 
-bool ds4_session_rebase_vision_state(const ds4_session *session, ds4_vision_span *spans, size_t count)
+size_t ds4_session_pictures(const ds4_session *session, ds4_vision_span *spans, size_t room)
 {
     VISIT(session);
-    if (picture_count != (int)count || !ds4_session_vision_fingerprint_prefix_matches(session, spans, count))
-        return false;
-    for (int i = 0; i < picture_count; i++)
-        spans[i].token_start = (uint32_t)pictures_in_text[i].at;
-    return true;
-}
-
-bool ds4_session_has_vision_state(const ds4_session *session)
-{
-    VISIT(session);
-    return picture_count;
+    const size_t count = (size_t)count_pictures_before(text_length);
+    for (size_t i = 0; i < count && i < room; i++) {
+        spans[i] = (ds4_vision_span){.token_start = (uint32_t)pictures_in_text[i].at, .embedding.token_count = (uint32_t)pictures_in_text[i].n};
+        memcpy(spans[i].embedding.fingerprint, pictures_in_text[i].sign, sizeof spans[i].embedding.fingerprint);
+    }
+    return count;
 }
 
 /* ---- presence_penalty: what has been said since the answer began */

@@ -5350,10 +5350,6 @@ static bool agent_kv_read_title_trailer(FILE *fp, const ds4_kvstore_entry *hdr,
     return true;
 }
 
-/* Image sessions have no KV payload. After the title, store the exact token
- * stream as little-endian IDs, replacing each image span with UINT32_MAX,
- * its token count, file length and original encoded bytes. Rendered text
- * alone loses image positions (and some models use IDs outside the vocab). */
 static bool agent_put_u32(FILE *fp, uint32_t v) {
     uint8_t bytes[4];
     ds4_kvstore_le_put32(bytes, v);
@@ -5481,12 +5477,13 @@ static bool agent_kv_load_path(agent_worker *w, const char *path,
     char *text = NULL;
     if (ok) ok = agent_kv_read_text(fp, text_bytes, &text, err, err_len);
     char *title = NULL;
+    const off_t payload_at = ok ? ftello(fp) : 0;
     bool has_title = ok && (hdr.ext_flags & DS4_KVSTORE_EXT_SESSION_TITLE);
     if (has_title)
         ok = agent_kv_read_title_trailer(fp, &hdr, &title, err, err_len);
     uint32_t expected_tokens = hdr.tokens;
     bool has_images = ok && (hdr.ext_flags & DS4_KVSTORE_EXT_SESSION_IMAGES);
-    if (has_images && (!has_title || hdr.payload_bytes || !meta_out)) {
+    if (has_images && (!has_title || !meta_out)) {
         snprintf(err, err_len, "invalid image session header");
         ok = false;
     }
@@ -5529,22 +5526,18 @@ static bool agent_kv_load_path(agent_worker *w, const char *path,
 
     char load_err[160] = {0};
     agent_images images = {0};
+    ds4_tokens rebuilt = {0};
+    if (ok && has_images) ok = agent_read_image_session(fp, w->engine, hdr.tokens, &rebuilt, &images, err, err_len) && !fseeko(fp, payload_at, SEEK_SET);
     if (ok && ((expected_sha && (*ds4_e5b_cache_tag() || w->mixed_weights)) || agent_kv_payload_requires_rebuild(w, hdr.payload_bytes))) {
         /* A saved payload contains only the leader's graph state. Rebuild from
          * rendered text under TP so session_sync mirrors the same token prefix
          * to the worker before either rank resumes decoding. */
-        ds4_tokens rebuilt = {0};
-        if (has_images)
-            ok = agent_read_image_session(fp, w->engine, hdr.tokens, &rebuilt,
-                                          &images, err, err_len);
-        else
-            ds4_tokenize_rendered_chat(w->engine, text, &rebuilt);
+        if (!has_images) ds4_tokenize_rendered_chat(w->engine, text, &rebuilt);
         expected_tokens = (uint32_t)rebuilt.len;
         if (ok && agent_worker_sync_tokens(w, &rebuilt, &images, true, err, err_len) != 0) {
             ds4_session_invalidate(w->session);
             ok = false;
         }
-        ds4_tokens_free(&rebuilt);
     } else if (ok &&
                ds4_session_load_payload(w->session, fp, hdr.payload_bytes,
                                         load_err, sizeof(load_err)) != 0)
@@ -5553,6 +5546,7 @@ static bool agent_kv_load_path(agent_worker *w, const char *path,
         ds4_session_invalidate(w->session);
         ok = false;
     }
+    ds4_tokens_free(&rebuilt);
     fclose(fp);
 
     if (ok) {
@@ -5595,10 +5589,9 @@ static bool agent_kv_save_path(agent_worker *w, const char *path,
                                const char *session_title,
                                uint64_t session_created_at,
                                char *err, size_t err_len) {
-    /* Image sessions rebuild from their original inputs. A full context
-     * also needs a rebuild, since syncing it requires generation room. */
+
     const bool has_images = session_title && w->images.count;
-    const bool skip_kv = has_images || (session_title && (w->mixed_weights || *ds4_e5b_cache_tag())) || (session_title &&
+    const bool skip_kv = (session_title && (w->mixed_weights || *ds4_e5b_cache_tag())) || (session_title &&
         tokens->len >= agent_worker_effective_ctx_size(w));
     const ds4_tokens *live = ds4_session_tokens(w->session);
     if (!skip_kv && !agent_tokens_equal(live, tokens)) {
@@ -6096,7 +6089,7 @@ static bool agent_worker_save_session_now(agent_worker *w, char sha_out[41],
     }
 
     const bool text_only = w->transcript.len >= agent_worker_effective_ctx_size(w);
-    if (!text_only && !w->images.count &&
+    if (!text_only &&
         agent_worker_sync_tokens(w, &w->transcript, &w->images, false, err, err_len) != 0)
         return false;
     if (!agent_mkdir_p(w->cache_dir)) {
