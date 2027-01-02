@@ -1,7 +1,7 @@
 # DeepSeek V4.1 Flash 1214 on an M1 Max with 64 GB: antirez's ds4-agent, ds4-server and ds4 on an engine for this model
 CC ?= cc
 CFLAGS := -O2 -mcpu=native -w -std=c99
-LDLIBS := -lm -pthread -framework Foundation -framework Metal -framework Accelerate
+LDLIBS := -lm -pthread -framework Foundation -framework Metal -framework Accelerate -framework ImageIO -framework CoreGraphics
 FRONT := ds4_help.o ds4_kvstore.o ds4_prompt_prefix.o linenoise.o ds4_image.o ds4_gpu_args.o ds4_ssd.o engine.o one_thread.o
 NEEDS := $(wildcard *.h) Makefile
 

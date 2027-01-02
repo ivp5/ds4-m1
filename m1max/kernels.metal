@@ -444,6 +444,14 @@ kernel void pack_columns(constant uint2 &shape [[buffer(0)]], device const float
     to[1] = square[member / 8][member % 8 * 2 + 1];
 }
 
+/* Such columns, as the processor's matrix units leave them, become rows again. */
+kernel void unpack_columns(constant uint2 &shape [[buffer(0)]], device const half *packed [[buffer(1)]], device float4 *y [[buffer(2)]],
+    uint2 at [[thread_position_in_grid]])
+{
+    device const half *from = packed + (at.y / 64 * shape.x + 4 * at.x) * 64 + at.y % 64;
+    y[at.y * (shape.x / 4) + at.x] = in_16_bits(float4(from[0], from[64], from[128], from[192]));
+}
+
 /* 128 outputs for a panel of COLUMNS rows: every thread unpacks one row of the matrix, every team adds up 32 of them for all rows. The product is a
    part of the sum when the matrix is cut into slices; or the rounded result; or the middle of the two output matrices, for one of eight groups of
    heads, as columns in half precision. group: the outputs, the slice and the panel; for heads the outputs, the panel and the group of heads.
@@ -1518,15 +1526,18 @@ static float2 pass_filters(device const float *x, uint at, uint width)
 }
 static uint marks_of(bool mark) { return uint(ulong(simd_ballot(mark))); }
 
+/* A rounded block is scaled so that it is as large along the block as the block itself: rounding adds noise, and at equal length the answer
+   would be too small for it, by half a percent for each matrix at four planes. */
+static float scale_of_rounded(float power, float common) { return common > 0.0f ? power / common : 0.0f; }
+
 /* As whole numbers with a sign, for the older experts of the small model. A negative scale says that the inputs were filtered. */
 static void cut_with_sign(float2 x, uint planes, device uint *words, device float2 *scale, ushort lane)
 {
     const float highest = float((1u << (planes - 1)) - 1);
     const float peak = simd_max(max(max(x.x, x.y) / highest, -min(x.x, x.y) / (highest + 1.0f))), step = peak > 0.0f ? peak : 1.0f;
     const int a = int(rint(x.x / step)), b = int(rint(x.y / step));
-    const float power = simd_sum(x.x * x.x + x.y * x.y);
-    const int energy = simd_sum(a * a + b * b), sum = simd_sum(a + b);
-    const float size = energy > 0 ? sqrt(power / float(energy)) : 1.0f;
+    const int sum = simd_sum(a + b);
+    const float size = scale_of_rounded(simd_sum(dot(x, x)), simd_sum(dot(x, float2(a, b))));
     for (uint bit = 0; bit < 8; bit++) {
         const uint first = bit < planes ? marks_of(uint(a) >> bit & 1) : 0, second = bit < planes ? marks_of(uint(b) >> bit & 1) : 0;
         if (lane == 0) {
@@ -1544,8 +1555,9 @@ static void cut_into_odd_numbers(float2 x, uint planes, uint second_words, devic
     const float2 both = float2(x.x + x.y, x.x - x.y);
     const float peak = simd_max(max(abs(both.x), abs(both.y))), highest = float((1u << planes) - 1), step = (peak > 0.0f ? peak : 1.0f) / highest;
     const float2 odd = clamp(2.0f * floor(both * (.5f / step)) + 1.0f, -highest, highest);
-    const float energy = simd_sum(dot(odd, odd)), size = sqrt(simd_sum(dot(both, both)) / energy);
+    const float power = simd_sum(dot(both, both)), size = scale_of_rounded(power, simd_sum(dot(both, odd)));
     const uint2 codes = uint2((odd + highest) * .5f);
+    const float size_of_four = planes == 6 ? scale_of_rounded(power, simd_sum(dot(both, 8.0f * float2(codes >> 2) - 60.0f))) : 0.0f;   /* its upper four planes alone */
     for (uint bit = 0; bit < planes; bit++) {
         const uint first = marks_of(codes.x & 1u << bit), second = marks_of(codes.y & 1u << bit);
         if (lane == 0) {
@@ -1554,7 +1566,7 @@ static void cut_into_odd_numbers(float2 x, uint planes, uint second_words, devic
         }
     }
     if (lane == 0)
-        *scale = float2(-size, 0.0f);
+        *scale = float2(-size, -size_of_four);
 }
 
 struct Planes {
@@ -1615,7 +1627,7 @@ static void compute_expert_middle(ExpertInputs in, const thread uint (&uses)[ROW
             first[i][plane] = words[plane];
             second[i][plane] = words[SECOND + plane];
         }
-        scales[i] = -in.scales[block].x * float(1 << SKIPPED);
+        scales[i] = -(SKIPPED || is_light[i] ? in.scales[block].y : in.scales[block].x) * float(1 << SKIPPED);
     }
     device const uchar *gate = (device const uchar *)in.gates[name] + first_group * OUTPUTS * GATE_ROW;
     device const uchar *up = (device const uchar *)in.ups[name] + first_group * OUTPUTS * GATE_ROW;
@@ -1838,7 +1850,7 @@ kernel void cut_middle_into_planes(constant uint &planes [[buffer(0)]], device c
     }
     const float power = simd_sum(dot(pair, pair)), step = simd_max(max(max(pair.x, pair.y) / 7.0f, -min(pair.x, pair.y) * .125f));
     const float2 steps = pair / (step > 0.0f ? step : 1.0f);
-    float best = -1.0f, best_energy = 1.0f;
+    float best = -1.0f, best_energy = 1.0f, common = 0.0f;
     int2 codes = 0;
     EACH(i, 4) {
         const float gain = i == 0 ? 1.0f : i == 1 ? 16.0f / 15.0f : i == 2 ? 8.0f / 7.0f : 4.0f / 3.0f;
@@ -1848,9 +1860,10 @@ kernel void cut_middle_into_planes(constant uint &planes [[buffer(0)]], device c
             codes = int2(rounded);
             best = quality;
             best_energy = energy;
+            common = product;
         }
     }
-    const float scale = power > 0.0f ? sqrt(power / best_energy) : 1.0f;
+    const float scale = scale_of_rounded(power, common);
     const int sum = simd_sum(codes.x + codes.y);
     EACH(plane, 4) {
         const uint first = marks_of(uint(codes.x) & 1u << plane), second = marks_of(uint(codes.y) & 1u << plane);
@@ -2349,37 +2362,39 @@ struct PictureRows {
     uint width, rows;
 };
 
-/* 64 outputs for 32 rows: both sides are brought into the memory of the group in half precision, 32 inputs at a time. */
+/* 64 outputs for 64 rows, 32 inputs at a time: both sides are brought into the memory of the group in half precision. Each of the four teams has half of the
+   outputs for half of the rows. All widths are multiples of four. */
 kernel void picture_matrix(constant packed_uint3 &shape [[buffer(0)]], device const bfloat *matrix [[buffer(1)]], device const float *x [[buffer(2)]],
     device float *y [[buffer(3)]], threadgroup half *room [[threadgroup(0)]], THREAD)
 {
-    const uint inputs = shape.x, outputs = shape.y, rows = shape.z, first_row = group.x * 32, first_output = group.y * 64;
-    const uint output = min(first_output + member / 2, outputs - 1), row = min(first_row + member / 4, rows - 1);
-    threadgroup half *weights = room, *columns = room + 32 * 64;   /* [input][output] and [row][input] */
-    simdgroup_float8x8 sums[2][4];
-    EACH(i, 2) EACH(j, 4) sums[i][j] = make_filled_simdgroup_matrix<float, 8>(0.0f);
+    const uint inputs = shape.x, outputs = shape.y, rows = shape.z, first_row = group.x * 64, first_output = group.y * 64;
+    const uint line = member / 2, part = member % 2 * 16, lower = team / 2, right = team % 2;
+    const bool has_output = first_output + line < outputs, has_row = first_row + line < rows;
+    threadgroup half *weights = room, *numbers = room + 2048;      /* [output][input], [row][input] */
+    simdgroup_float8x8 sums[4][4];
+    EACH(i, 4) EACH(j, 4) sums[i][j] = make_filled_simdgroup_matrix<float, 8>(0.0f);
     for (uint begin = 0; begin < inputs; begin += 32) {
-        EACH(i, 16) {
-            const uint input = member % 2 * 16 + i;
-            weights[input * 64 + member / 2] = begin + input < inputs ? half(matrix[output * inputs + begin + input]) : 0.0h;
-        }
-        EACH(i, 8) {
-            const uint input = member % 4 * 8 + i;
-            columns[member / 4 * 32 + input] = begin + input < inputs ? half(x[row * inputs + begin + input]) : 0.0h;
+        EACH(i, 4) {
+            const uint input = begin + part + i * 4;
+            const bool is_there = input < inputs;
+            ((threadgroup half4 *)(weights + line * 32 + part))[i] = is_there && has_output ?
+                half4(float4(*(device const bfloat4 *)(matrix + (first_output + line) * inputs + input))) : half4(0.0h);
+            ((threadgroup half4 *)(numbers + line * 32 + part))[i] = is_there && has_row ?
+                half4(*(device const float4 *)(x + (first_row + line) * inputs + input)) : half4(0.0h);
         }
         WAIT_FOR_GROUP;
         for (uint k = 0; k < 32; k += 8) {
-            simdgroup_half8x8 a[2], b[4];
-            EACH(i, 2) simdgroup_load(a[i], columns + (team / 2 * 2 + i) * 8 * 32 + k, 32);
-            EACH(j, 4) simdgroup_load(b[j], weights + k * 64 + (team % 2 * 4 + j) * 8, 64);
-            EACH(i, 2) EACH(j, 4) simdgroup_multiply_accumulate(sums[i][j], a[i], b[j], sums[i][j]);
+            simdgroup_half8x8 a[4], b[4];
+            EACH(i, 4) simdgroup_load(a[i], weights + (lower * 32 + i * 8) * 32 + k, 32);
+            EACH(j, 4) simdgroup_load(b[j], numbers + (right * 32 + j * 8) * 32 + k, 32, ulong2(0, 0), true);
+            EACH(i, 4) EACH(j, 4) simdgroup_multiply_accumulate(sums[i][j], a[i], b[j], sums[i][j]);
         }
         WAIT_FOR_GROUP;
     }
-    threadgroup float *found = (threadgroup float *)room;
-    EACH(i, 2) EACH(j, 4) simdgroup_store(sums[i][j], found + (team / 2 * 2 + i) * 8 * 64 + (team % 2 * 4 + j) * 8, 64);
+    threadgroup float *found = (threadgroup float *)room;           /* [row][output] */
+    EACH(i, 4) EACH(j, 4) simdgroup_store(sums[i][j], found + (right * 32 + j * 8) * 64 + lower * 32 + i * 8, 64, ulong2(0, 0), true);
     WAIT_FOR_GROUP;
-    for (uint i = member; i < 32 * 64; i += 128)
+    for (uint i = member; i < 64 * 64; i += 128)
         if (first_row + i / 64 < rows && first_output + i % 64 < outputs)
             y[(first_row + i / 64) * outputs + first_output + i % 64] = found[i];
 }
@@ -2414,24 +2429,79 @@ kernel void picture_split_three(constant uint2 &shape [[buffer(0)]], device cons
     values[to + 32] = pairs[2].y;
 }
 
-/* Every piece sees all others. */
+/* Every piece sees all others. A group has 64 pieces of one head and lets the others pass by, 32 at a time: sixteen pieces for each team. The sums are kept
+   as parts of the highest score so far; when a higher one comes they shrink. */
 kernel void picture_attend(constant uint &rows [[buffer(0)]], device const float *queries [[buffer(1)]], device const float *keys [[buffer(2)]],
-    device const float *values [[buffer(3)]], device float *y [[buffer(4)]], THREAD)
+    device const float *values [[buffer(3)]], device float *y [[buffer(4)]], threadgroup half *room [[threadgroup(0)]], THREAD)
 {
-    const uint place = group.x * 1024 + group.y * 64 + lane;
-    const float2 query = float2(queries[place], queries[place + 32]);
-    float2 value = 0;
-    float highest = -INFINITY, all = 0;
-    for (uint row = 0; row < rows; row++) {
-        const uint other = row * 1024 + group.y * 64 + lane;
-        const float score = simd_sum(query.x * keys[other] + query.y * keys[other + 32]) * .125f, new_highest = max(highest, score);
-        const float old_part = row == 0 ? 0.0f : exp(highest - new_highest), new_part = exp(score - new_highest);
-        all = all * old_part + new_part;
-        value = value * old_part + new_part * float2(values[other], values[other + 32]);
-        highest = new_highest;
+    const uint first_row = group.x * 64, head = group.y * 64, own_row = team * 16;
+    threadgroup half *query = room, *key = room + 4096, *value = room + 6144, *part = room + 8192;      /* [piece][64], [own piece][other piece] */
+    threadgroup float *score = (threadgroup float *)room, *shrink = (threadgroup float *)(room + 10240) + team * 128, *found = score;
+    for (uint i = member; i < 4096; i += 128)
+        query[i] = first_row + i / 64 < rows ? half(queries[(first_row + i / 64) * 1024 + head + i % 64]) : 0.0h;
+    WAIT_FOR_GROUP;
+    simdgroup_half8x8 own[2][8];
+    simdgroup_float8x8 sums[2][8];
+    float highest[16], all[16];
+    EACH(h, 2) EACH(k, 8) {
+        simdgroup_load(own[h][k], query + (own_row + h * 8) * 64 + k * 8, 64);
+        sums[h][k] = make_filled_simdgroup_matrix<float, 8>(0.0f);
     }
-    y[place] = value.x / all;
-    y[place + 32] = value.y / all;
+    EACH(i, 16) {
+        highest[i] = -1.0e30f;
+        all[i] = 0.0f;
+    }
+    WAIT_FOR_GROUP;      /* the scores take the place of the queries */
+    for (uint begin = 0; begin < rows; begin += 32) {
+        EACH(i, 4) {
+            const uint at = member + i * 128, other = begin + at / 16, from = other * 1024 + head + at % 16 * 4;
+            ((threadgroup half4 *)key)[at] = other < rows ? half4(*(device const float4 *)(keys + from)) : half4(0.0h);
+            ((threadgroup half4 *)value)[at] = other < rows ? half4(*(device const float4 *)(values + from)) : half4(0.0h);
+        }
+        WAIT_FOR_GROUP;
+        simdgroup_float8x8 scores[2][4];
+        EACH(h, 2) EACH(j, 4) scores[h][j] = make_filled_simdgroup_matrix<float, 8>(0.0f);
+        EACH(j, 4) EACH(k, 8) {
+            simdgroup_half8x8 other;
+            simdgroup_load(other, key + j * 512 + k * 8, 64, ulong2(0, 0), true);
+            EACH(h, 2) simdgroup_multiply_accumulate(scores[h][j], own[h][k], other, scores[h][j]);
+        }
+        EACH(h, 2) EACH(j, 4) simdgroup_store(scores[h][j], score + (own_row + h * 8) * 32 + j * 8, 32);
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        bool is_higher = false;
+        EACH(i, 16) {
+            const float mine = begin + lane < rows ? score[(own_row + i) * 32 + lane] * 0.125f : -1.0e30f, now = max(highest[i], simd_max(mine));
+            const float left = begin == 0 ? 1.0f : exp(highest[i] - now), share = exp(mine - now);
+            part[(own_row + i) * 32 + lane] = half(share);
+            all[i] = all[i] * left + simd_sum(share);
+            is_higher |= left != 1.0f;
+            highest[i] = now;
+            if (lane < 8)
+                shrink[i * 8 + lane] = lane == ushort(i % 8) ? left : 0.0f;
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        if (is_higher)
+            EACH(h, 2) {
+                simdgroup_float8x8 factor;
+                simdgroup_load(factor, shrink + h * 64, 8);
+                EACH(k, 8) sums[h][k] = factor * sums[h][k];
+            }
+        EACH(j, 4) {
+            simdgroup_half8x8 shares[2];
+            EACH(h, 2) simdgroup_load(shares[h], part + (own_row + h * 8) * 32 + j * 8, 32);
+            EACH(k, 8) {
+                simdgroup_half8x8 other;
+                simdgroup_load(other, value + j * 512 + k * 8, 64);
+                EACH(h, 2) simdgroup_multiply_accumulate(sums[h][k], shares[h], other, sums[h][k]);
+            }
+        }
+        WAIT_FOR_GROUP;
+    }
+    EACH(h, 2) EACH(k, 8) simdgroup_store(sums[h][k], found + (own_row + h * 8) * 64 + k * 8, 64);
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    EACH(i, 16) for (uint k = lane; k < 64; k += 32)
+        if (first_row + own_row + i < rows)
+            y[(first_row + own_row + i) * 1024 + head + k] = found[(own_row + i) * 64 + k] / all[i];
 }
 
 /* ---- every number for itself */

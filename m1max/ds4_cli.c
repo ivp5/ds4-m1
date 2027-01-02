@@ -1,4 +1,5 @@
 #include "ds4.h"
+#include "ds4_image.h"
 #include "ds4_distributed.h"
 #include "ds4_gpu_args.h"
 #include "ds4_tp.h"
@@ -1820,16 +1821,6 @@ static int run_chat_turn(ds4_engine *engine, cli_config *cfg, repl_chat *chat,
     return rc;
 }
 
-static bool cli_file_has_image_magic(const char *path) {
-    unsigned char magic[8] = {0};
-    FILE *fp = fopen(path, "rb");
-    if (!fp) return false;
-    size_t n = fread(magic, 1, sizeof(magic), fp);
-    fclose(fp);
-    return (n >= 8 && !memcmp(magic, "\x89PNG\r\n\x1a\n", 8)) ||
-           (n >= 2 && magic[0] == 0xff && magic[1] == 0xd8);
-}
-
 static int run_repl(ds4_engine *engine, cli_config *cfg) {
     repl_chat chat;
     if (repl_chat_init(engine, &chat, cfg) != 0) return 1;
@@ -1956,7 +1947,7 @@ static int run_repl(ds4_engine *engine, cli_config *cfg) {
             char *path = trim_inplace(cmd + 5);
             if (!path[0]) {
                 fprintf(stderr, "ds4: /read needs a file path\n");
-            } else if (cli_file_has_image_magic(path)) {
+            } else if (ds4_image_is_picture(path)) {
                 char image_error[256] = {0};
                 ds4_vision_embedding image = {0};
                 if (!ds4_engine_vision_encode_file(engine, path, &image,

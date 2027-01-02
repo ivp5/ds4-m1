@@ -1,5 +1,6 @@
 #include "ds4_image.h"
 
+#include <ImageIO/ImageIO.h>
 #include <errno.h>
 #include <math.h>
 #include <stdbool.h>
@@ -211,11 +212,10 @@ static int ds4_oriented_rgb(
             }
             const uint8_t *src = pixels + ((size_t)y * width + x) * channels;
             uint8_t *dst = rgb + ((size_t)oy * out_width + ox) * 3;
-            if (channels < 3) {
-                dst[0] = dst[1] = dst[2] = src[0];
-            } else {
-                dst[0] = src[0]; dst[1] = src[1]; dst[2] = src[2];
-            }
+
+            const uint32_t alpha = channels % 2 ? 255 : src[channels - 1];
+            for (int c = 0; c < 3; c++)
+                dst[c] = (uint8_t)((src[channels < 3 ? 0 : c] * alpha + 253 * (255 - alpha) + 127) / 255);
         }
     }
 
@@ -231,6 +231,49 @@ static int ds4_oriented_rgb(
     return 1;
 }
 
+static int ds4_image_decode_by_system(ds4_image *out, const uint8_t *encoded, size_t encoded_len) {
+    int ok = 0, orientation = 1;
+    CFDataRef data = CFDataCreateWithBytesNoCopy(NULL, encoded, (CFIndex)encoded_len, kCFAllocatorNull);
+    CGImageSourceRef source = CGImageSourceCreateWithData(data, NULL);
+    CGImageRef image = source ? CGImageSourceCreateImageAtIndex(source, 0, NULL) : NULL;
+    CFDictionaryRef facts = image ? CGImageSourceCopyPropertiesAtIndex(source, 0, NULL) : NULL;
+    CFNumberRef turned = facts ? CFDictionaryGetValue(facts, kCGImagePropertyOrientation) : NULL;
+    const size_t width = CGImageGetWidth(image), height = CGImageGetHeight(image);
+    if (turned) CFNumberGetValue(turned, kCFNumberIntType, &orientation);
+    if (width && height && width <= DS4_IMAGE_MAX_DIMENSION && height <= DS4_IMAGE_MAX_DIMENSION &&
+        width * height <= DS4_IMAGE_MAX_PIXELS) {
+        CGColorSpaceRef colors = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+        uint8_t *pixels = malloc(width * height * 4);
+        CGContextRef canvas = pixels ? CGBitmapContextCreate(pixels, width, height, 8, width * 4, colors,
+                                                             kCGImageAlphaPremultipliedLast) : NULL;
+        if (canvas) {
+            const CGRect all = CGRectMake(0, 0, width, height);
+            CGContextSetRGBFillColor(canvas, 253.0 / 255.0, 253.0 / 255.0, 253.0 / 255.0, 1.0);
+            CGContextFillRect(canvas, all);
+            CGContextDrawImage(canvas, all, image);
+            ok = ds4_oriented_rgb(out, pixels, (uint32_t)width, (uint32_t)height, 4,
+                                  orientation >= 1 && orientation <= 8 ? orientation : 1);
+            CGContextRelease(canvas);
+        }
+        free(pixels);
+        CGColorSpaceRelease(colors);
+    }
+    if (facts) CFRelease(facts);
+    CGImageRelease(image);
+    if (source) CFRelease(source);
+    CFRelease(data);
+    return ok;
+}
+
+bool ds4_image_is_picture(const char *path) {
+    CFURLRef place = CFURLCreateFromFileSystemRepresentation(NULL, (const UInt8 *)path, (CFIndex)strlen(path), false);
+    CGImageSourceRef source = place ? CGImageSourceCreateWithURL(place, NULL) : NULL;
+    const bool is_picture = source && CGImageSourceGetType(source);
+    if (source) CFRelease(source);
+    if (place) CFRelease(place);
+    return is_picture;
+}
+
 int ds4_image_decode_memory(
         ds4_image *out,
         const uint8_t *encoded,
@@ -244,39 +287,17 @@ int ds4_image_decode_memory(
         return 0;
     }
 
-    if (encoded_len >= 8 &&
-        memcmp(encoded, "\x89PNG\r\n\x1a\n", 8) == 0) {
-        png_image *decoded = png_load_mem(encoded, encoded_len);
-        if (!decoded) {
-            ds4_image_error(error, error_cap, "invalid or unsupported PNG image");
-            return 0;
-        }
-        int ok = ds4_oriented_rgb(out, decoded->data,
-                                  (uint32_t)decoded->width,
-                                  (uint32_t)decoded->height,
-                                  (uint32_t)decoded->channels, 1);
-        png_free(decoded);
-        if (!ok) ds4_image_error(error, error_cap, "unable to allocate decoded PNG pixels");
-        return ok;
-    }
-    if (encoded_len >= 2 && encoded[0] == 0xff && encoded[1] == 0xd8) {
-        jpeg_image *decoded = jpeg_load_mem(encoded, encoded_len);
-        if (!decoded) {
-            ds4_image_error(error, error_cap, "invalid or unsupported JPEG image");
-            return 0;
-        }
-        int orientation = ds4_jpeg_orientation(encoded, encoded_len);
-        int ok = ds4_oriented_rgb(out, decoded->data,
-                                  (uint32_t)decoded->width,
-                                  (uint32_t)decoded->height,
-                                  (uint32_t)decoded->channels, orientation);
-        jpeg_free(decoded);
-        if (!ok) ds4_image_error(error, error_cap, "unable to allocate decoded JPEG pixels");
-        return ok;
-    }
-
-    ds4_image_error(error, error_cap, "image must be JPEG or PNG");
-    return 0;
+    png_image *png = encoded_len >= 8 && !memcmp(encoded, "\x89PNG\r\n\x1a\n", 8) ? png_load_mem(encoded, encoded_len) : NULL;
+    jpeg_image *jpeg = encoded_len >= 2 && encoded[0] == 0xff && encoded[1] == 0xd8 ? jpeg_load_mem(encoded, encoded_len) : NULL;
+    const int ok =
+        png ? ds4_oriented_rgb(out, png->data, (uint32_t)png->width, (uint32_t)png->height, (uint32_t)png->channels, 1) :
+        jpeg ? ds4_oriented_rgb(out, jpeg->data, (uint32_t)jpeg->width, (uint32_t)jpeg->height, (uint32_t)jpeg->channels,
+                                ds4_jpeg_orientation(encoded, encoded_len)) :
+        ds4_image_decode_by_system(out, encoded, encoded_len);
+    if (png) png_free(png);
+    if (jpeg) jpeg_free(jpeg);
+    if (!ok) ds4_image_error(error, error_cap, "this is no picture that macOS can open");
+    return ok;
 }
 
 int ds4_image_read_file(const char *path, uint8_t **bytes, size_t *size,

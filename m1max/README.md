@@ -14,7 +14,7 @@ Measured in whole coding sessions on an M1 Max with 64 GB, December 2026 and Jan
 | writes its thoughts | 34–38 |
 | writes commands and code changes | 40–50 |
 | writes answers to you | 41–46 |
-| reads files and command output | about 320 |
+| reads files and command output | about 450 |
 | reads other text, 12,500 tokens | about 285 |
 
 - **Long conversations:** after 90,000 tokens the model writes almost as fast as at the start of a conversation. 90,000 tokens is the longest conversation in which we measured the speed.

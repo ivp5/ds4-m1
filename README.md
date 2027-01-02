@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="m1max/pictures/top.webp" width="100%" alt="A whale of glass swims out of a MacBook. DeepSeek V4.1 Flash 1214: 263 GB on disk, 64 GB of RAM. Writes 40 to 45 tokens a second, reads 320 tokens a second, fixed 27 of 32 bugs (the full model: 29), 1,000,000 tokens of context.">
+  <img src="m1max/pictures/top.webp" width="100%" alt="A whale of glass swims out of a MacBook. DeepSeek V4.1 Flash 1214: 263 GB on disk, 64 GB of RAM. Writes 40 to 45 tokens a second, reads 450 tokens a second, fixed 27 of 32 bugs (the full model: 29), 1,000,000 tokens of context.">
 </p>
 
 # ds4-m1
@@ -9,7 +9,7 @@
 | | |
 | --- | --- |
 | **Fixes bugs** | 27 of 32 new bug reports from open-source projects. The full-size model fixed 29 of 32. |
-| **Speed** | writes 40–45 tokens per second, reads files and command output at about 320 tokens per second |
+| **Speed** | writes 40–45 tokens per second, reads files and command output at about 450 tokens per second |
 | **Context** | up to 1,000,000 tokens, about 2,000 pages of text or code |
 | **Endless loops** | None in more than 400 test sessions with 1.3 million generated tokens. |
 
@@ -73,7 +73,7 @@ To fit into 64 GB, the model had to be made smaller. We compared the small versi
 
 - **190 GB of GPU memory or more:** [FITQ2](https://huggingface.co/Morrowmake/DeepSeek-V4.1-Flash-1214-FITQ2-2.60bpw) and [SAGE REXL3 2.84](https://huggingface.co/vcruz305/DSV4.1-Flash-1214-SAGE-REXL3-2.84bpw) are closer to the full model.
 - **a PC or another Mac:** the versions of [Unsloth](https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1214-GGUF) run with llama.cpp on Windows, Linux and macOS.
-- **an M5 Mac with 64 GB:** [MacSeek](https://github.com/ideateam/MacSeek) was made for the M5 Pro and reads about twice as fast there as this version on an M1 Max. This version writes faster.
+- **an M5 Mac with 64 GB:** [MacSeek](https://github.com/ideateam/MacSeek) was made for the M5 Pro. By its own numbers MacSeek reads about 500 and writes about 26 tokens per second there.
 
 [How everything was measured](m1max/README.md#quality)
 
@@ -105,13 +105,17 @@ To fit into 64 GB, the model had to be made smaller. We compared the small versi
 
 ## New
 
+**2 January 2027**
+
+- **Please update: a crash is fixed.** The server could end at a short message after a long break.
+- **Reads files and command output 40% faster:** about 450 instead of 320 tokens per second.
+- **Looks at a screenshot in about 5 seconds instead of 30.**
+
 **1 January 2027**
 
-- **Long tool output in a reopened conversation:** 24,000 tokens in about 70 seconds instead of 90.
 - **`ds4-server` answers in JSON on request.**
 - **A new conversation in OpenCode starts about 30 seconds sooner.**
 - **The agent's first start takes about 3 seconds instead of 17.**
-- **Reads files and command output 25% faster:** about 320 instead of 255 tokens per second.
 
 [All changes](m1max/CHANGES.md)
 

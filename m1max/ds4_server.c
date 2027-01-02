@@ -293,10 +293,7 @@ static bool server_decode_base64(const char *src, uint8_t **out, size_t *out_len
 }
 
 static bool server_image_media_type(const char *media_type) {
-    return media_type &&
-           (!strcasecmp(media_type, "image/png") ||
-            !strcasecmp(media_type, "image/jpeg") ||
-            !strcasecmp(media_type, "image/jpg"));
+    return media_type && !strncasecmp(media_type, "image/", 6);
 }
 
 static bool server_image_inputs_push_base64(server_image_inputs *images,
@@ -337,20 +334,8 @@ static bool server_image_inputs_push_base64(server_image_inputs *images,
 static bool server_image_inputs_push_data_uri(
         server_image_inputs *images, const char *uri,
         char marker[SERVER_IMAGE_MARKER_BYTES]) {
-    static const char png[] = "data:image/png;base64,";
-    static const char jpeg[] = "data:image/jpeg;base64,";
-    static const char jpg[] = "data:image/jpg;base64,";
-    if (!uri) return false;
-    if (!strncmp(uri, png, sizeof(png) - 1))
-        return server_image_inputs_push_base64(
-            images, "image/png", uri + sizeof(png) - 1, marker);
-    if (!strncmp(uri, jpeg, sizeof(jpeg) - 1))
-        return server_image_inputs_push_base64(
-            images, "image/jpeg", uri + sizeof(jpeg) - 1, marker);
-    if (!strncmp(uri, jpg, sizeof(jpg) - 1))
-        return server_image_inputs_push_base64(
-            images, "image/jpg", uri + sizeof(jpg) - 1, marker);
-    return false;
+    const char *bytes = uri && !strncmp(uri, "data:image/", 11) ? strstr(uri, ";base64,") : NULL;
+    return bytes && server_image_inputs_push_base64(images, uri + 5, bytes + 8, marker);
 }
 
 static void append_owned_text(char **dst, const char *text) {
@@ -565,6 +550,7 @@ typedef struct {
     tool_calls calls;
     tool_result_span *tool_results;
     int tool_results_len;
+    bool is_begun;
 } chat_msg;
 
 typedef struct {
@@ -620,6 +606,7 @@ typedef struct {
     bool has_tools;
     bool one_call;
     bool tool_forced;
+    char *tool_named;
     bool prompt_preserves_reasoning;
     /* For /v1/responses: emit reasoning_summary_* events / fields only when the
      * client opted in via reasoning.summary. Other APIs leave this false; the
@@ -814,6 +801,7 @@ static void request_free(request *r) {
     free(r->stops.v);
     free(r->raw_body);
     free(r->prompt_text);
+    free(r->tool_named);
     stop_list_clear(&r->responses_live_call_ids);
     free(r->responses_live_call_ids.v);
     free(r->responses_live_suffix_text);
@@ -3320,8 +3308,9 @@ static char *render_deepseek41_chat_ordered(const chat_msgs *msgs, int start,
             }
             append_as_text(&out, m->content);
             append_dsml_tool_calls_text(&out, &m->calls, true);
-            buf_puts(&out, "<｜end▁of▁sentence｜>");
-            pending = user_open = false;
+            if (!m->is_begun) buf_puts(&out, "<｜end▁of▁sentence｜>");
+            pending = i == msgs->len - 1 && !m->is_begun;
+            user_open = false;
         }
     }
     if (pending) {
@@ -4297,6 +4286,42 @@ static void append_response_format(chat_msgs *msgs, const char *schema) {
  * fields that affect model semantics, rendering, streaming, or cache keys, and
  * skip extension fields.  The output is always a rendered DS4 chat/completion
  * prompt plus the small amount of protocol state needed to translate the reply. */
+
+static bool mark_begun_answer(chat_msgs *msgs) {
+    chat_msg *m = msgs->len ? &msgs->v[msgs->len - 1] : NULL;
+    return m && (m->is_begun = !strcmp(m->role, "assistant") && !m->calls.len && m->content && m->content[0]);
+}
+
+static bool json_tool_choice(const char **p, request *r, bool *none) {
+    json_ws(p);
+    if (**p == '"') {
+        char *word = NULL;
+        if (!json_string(p, &word)) return false;
+        if (!strcmp(word, "none")) *none = true;
+        if (!strcmp(word, "required") || !strcmp(word, "any") || !strcmp(word, "tool")) r->tool_forced = true;
+        free(word);
+        return true;
+    }
+    if (**p != '{') return json_skip_value(p);
+    for ((*p)++, json_ws(p); **p && **p != '}'; json_ws(p)) {
+        char *key = NULL;
+        bool is_right = json_string(p, &key);
+        json_ws(p);
+        is_right = is_right && *(*p)++ == ':';
+        json_ws(p);
+        if (is_right && !strcmp(key, "name")) is_right = r->tool_forced = json_string_replace(p, &r->tool_named);
+        else if (is_right && !strcmp(key, "disable_parallel_tool_use")) is_right = json_bool(p, &r->one_call);
+        else if (is_right && (!strcmp(key, "type") || !strcmp(key, "mode") || !strcmp(key, "function")))
+            is_right = json_tool_choice(p, r, none);
+        else is_right = is_right && json_skip_value(p);
+        free(key);
+        if (!is_right) return false;
+        json_ws(p);
+        if (**p == ',') (*p)++;
+    }
+    return *(*p)++ == '}';
+}
+
 static bool parse_chat_request(ds4_engine *e, server *s, const char *body, int def_tokens,
                                int ctx_size, request *r, char *err, size_t errlen) {
     request_init(r, REQ_CHAT, def_tokens);
@@ -4356,17 +4381,7 @@ static bool parse_chat_request(ds4_engine *e, server *s, const char *body, int d
             }
             r->one_call = !parallel;
         } else if (!strcmp(key, "tool_choice")) {
-            json_ws(&p);
-            if (*p == '"') {
-                char *choice = NULL;
-                if (!json_string(&p, &choice)) {
-                    free(key);
-                    goto bad;
-                }
-                tool_choice_none = !strcmp(choice, "none");
-                r->tool_forced = !strcmp(choice, "required");
-                free(choice);
-            } else if ((r->tool_forced = *p == '{'), !json_skip_value(&p)) {
+            if (!json_tool_choice(&p, r, &tool_choice_none)) {
                 free(key);
                 goto bad;
             }
@@ -4457,10 +4472,11 @@ static bool parse_chat_request(ds4_engine *e, server *s, const char *body, int d
         return false;
     }
     r->has_tools = tool_schemas && tool_schemas[0] && !tool_choice_none;
+    r->tool_forced &= r->has_tools;
     if (!got_thinking && model_alias_disables_thinking(r->model)) thinking_enabled = false;
     if (!got_thinking && model_alias_enables_thinking(r->model)) thinking_enabled = true;
     r->think_mode = ds4_think_mode_for_context(
-        think_mode_from_enabled(thinking_enabled, reasoning_effort), ctx_size);
+        think_mode_from_enabled(!mark_begun_answer(&msgs) && thinking_enabled && !r->tool_forced, reasoning_effort), ctx_size);
     ds4_apply_qwen4_sampling_defaults(e, r->think_mode, &r->sampling);
     kv_cache_restore_tool_memory_for_messages(s, &msgs);
     tool_memory_attach_to_messages(s, &msgs, &r->tool_replay);
@@ -4537,55 +4553,7 @@ static bool parse_anthropic_request(ds4_engine *e, server *s, const char *body, 
                 goto bad;
             }
         } else if (!strcmp(key, "tool_choice")) {
-            json_ws(&p);
-            if (*p == '{') {
-                p++;
-                json_ws(&p);
-                while (*p && *p != '}') {
-                    char *ckey = NULL;
-                    if (!json_string(&p, &ckey)) {
-                        free(key);
-                        goto bad;
-                    }
-                    json_ws(&p);
-                    if (*p != ':') {
-                        free(ckey);
-                        free(key);
-                        goto bad;
-                    }
-                    p++;
-                    if (!strcmp(ckey, "disable_parallel_tool_use")) {
-                        if (!json_bool(&p, &r->one_call)) {
-                            free(ckey);
-                            free(key);
-                            goto bad;
-                        }
-                    } else if (!strcmp(ckey, "type")) {
-                        char *choice = NULL;
-                        if (!json_string(&p, &choice)) {
-                            free(ckey);
-                            free(key);
-                            goto bad;
-                        }
-                        tool_choice_none = !strcmp(choice, "none");
-                        r->tool_forced = !strcmp(choice, "any") || !strcmp(choice, "tool");
-                        free(choice);
-                    } else if (!json_skip_value(&p)) {
-                        free(ckey);
-                        free(key);
-                        goto bad;
-                    }
-                    free(ckey);
-                    json_ws(&p);
-                    if (*p == ',') p++;
-                    json_ws(&p);
-                }
-                if (*p != '}') {
-                    free(key);
-                    goto bad;
-                }
-                p++;
-            } else if (!json_skip_value(&p)) {
+            if (!json_tool_choice(&p, r, &tool_choice_none)) {
                 free(key);
                 goto bad;
             }
@@ -4658,10 +4626,11 @@ static bool parse_anthropic_request(ds4_engine *e, server *s, const char *body, 
         }
     }
     r->has_tools = tool_schemas && tool_schemas[0] && !tool_choice_none;
+    r->tool_forced &= r->has_tools;
     if (!got_thinking && model_alias_disables_thinking(r->model)) thinking_enabled = false;
     if (!got_thinking && model_alias_enables_thinking(r->model)) thinking_enabled = true;
     r->think_mode = ds4_think_mode_for_context(
-        think_mode_from_enabled(thinking_enabled, reasoning_effort), ctx_size);
+        think_mode_from_enabled(!mark_begun_answer(&msgs) && thinking_enabled && !r->tool_forced, reasoning_effort), ctx_size);
     ds4_apply_qwen4_sampling_defaults(e, r->think_mode, &r->sampling);
     if (!anthropic_validate_tool_results(s, &msgs,
                                          &r->anthropic_requires_live_tool_state,
@@ -5535,41 +5504,7 @@ static bool parse_responses_request(ds4_engine *e, server *s, const char *body, 
             }
             r->one_call = !parallel;
         } else if (!strcmp(key, "tool_choice")) {
-            json_ws(&p);
-            if (*p == '"') {
-                char *choice = NULL;
-                if (!json_string(&p, &choice)) {
-                    free(key);
-                    goto bad;
-                }
-                /* DS4 honours "none" (disable tools) and "auto" (model decides).
-                 * "required" and explicit function targets need constrained
-                 * decoding we don't implement — reject so clients see the
-                 * limitation instead of silently downgrading to auto. */
-                if (!strcmp(choice, "none")) {
-                    tool_choice_none = true;
-                } else if (strcmp(choice, "auto") != 0) {
-                    snprintf(err, errlen, "tool_choice=%s not supported", choice);
-                    free(choice);
-                    free(key);
-                    chat_msgs_free(&msgs);
-                    buf_free(&loaded_tool_schemas);
-                    free(instructions);
-                    free(tool_schemas);
-                    request_free(r);
-                    return false;
-                }
-                free(choice);
-            } else if (*p == '{') {
-                snprintf(err, errlen, "forced tool_choice not supported");
-                free(key);
-                chat_msgs_free(&msgs);
-                buf_free(&loaded_tool_schemas);
-                free(instructions);
-                free(tool_schemas);
-                request_free(r);
-                return false;
-            } else if (!json_skip_value(&p)) {
+            if (!json_tool_choice(&p, r, &tool_choice_none)) {
                 free(key);
                 goto bad;
             }
@@ -5678,10 +5613,11 @@ static bool parse_responses_request(ds4_engine *e, server *s, const char *body, 
         (!tool_choice_none && combined_tool_schemas.len) ?
         combined_tool_schemas.ptr : NULL;
     r->has_tools = active_tool_schemas && active_tool_schemas[0];
+    r->tool_forced &= r->has_tools;
     if (!got_thinking && model_alias_disables_thinking(r->model)) thinking_enabled = false;
     if (!got_thinking && model_alias_enables_thinking(r->model)) thinking_enabled = true;
     r->think_mode = ds4_think_mode_for_context(
-        think_mode_from_enabled(thinking_enabled, reasoning_effort), ctx_size);
+        think_mode_from_enabled(thinking_enabled && !r->tool_forced, reasoning_effort), ctx_size);
     ds4_apply_qwen4_sampling_defaults(e, r->think_mode, &r->sampling);
     if (!responses_validate_tool_outputs(s, &msgs, r->think_mode,
                                          &r->responses_requires_live_tool_state,
@@ -5856,7 +5792,7 @@ static bool parse_completion_request(ds4_engine *e, const char *body, int def_to
     if (!got_thinking && model_alias_disables_thinking(r->model)) thinking_enabled = false;
     if (!got_thinking && model_alias_enables_thinking(r->model)) thinking_enabled = true;
     r->think_mode = ds4_think_mode_for_context(
-        think_mode_from_enabled(thinking_enabled, reasoning_effort), ctx_size);
+        think_mode_from_enabled(thinking_enabled && !r->tool_forced, reasoning_effort), ctx_size);
     ds4_apply_qwen4_sampling_defaults(e, r->think_mode, &r->sampling);
     chat_msgs msgs = {0};
     chat_msg sys = {0};
@@ -13684,8 +13620,17 @@ decode_again:
     bool tool_scan_waiting_for_think_close =
         thinking_gates_tool_markers && thinking.inside;
     size_t think_recovery_scan_from = 0;
-    ds4_tokens closing = {0};
-    int close_at = 0;
+    ds4_tokens given = {0};
+    int given_at = 0;
+    bool is_closing = false;
+    if (j->req.tool_forced && j->req.model_syntax == SERVER_MODEL_SYNTAX_DEEPSEEK41) {
+        buf beginning = {0};
+        buf_puts(&beginning, "\n\n" DS41_TOOL_CALLS_START "\n" DS41_INVOKE_START " name=\"");
+        if (j->req.tool_named) buf_puts(&beginning, j->req.tool_named);
+        if (j->req.tool_named) buf_puts(&beginning, "\">\n");
+        ds4_tokenize_rendered_chat(s->engine, beginning.ptr, &given);
+        buf_free(&beginning);
+    }
     dsml_decode_tracker dsml_tracker;
     dsml_decode_tracker_init(&dsml_tracker);
     dsml_tracker.model_syntax = j->req.model_syntax;
@@ -13711,8 +13656,8 @@ decode_again:
             temperature = 0.0f;
         }
         const int eos_token = ds4_token_eos(s->engine);
-        const bool closing_call = close_at < closing.len;
-        int token = closing_call ? closing.v[close_at++] : j->req.ignore_eos ?
+        const bool is_given = given_at < given.len;
+        int token = is_given ? given.v[given_at++] : j->req.ignore_eos ?
             ds4_session_argmax_ignoring_eos(slot->session,
                                             j->req.think_mode) :
             ds4_session_sample(slot->session, temperature, top_k,
@@ -13734,7 +13679,7 @@ decode_again:
         int toks[DS4_VERIFY_CAP];
         int ntok = 0;
         const int block_start = ds4_session_pos(slot->session);
-        if (!closing_call && ds4_engine_mtp_draft_tokens(s->engine) > 1 &&
+        if (!is_given && ds4_engine_mtp_draft_tokens(s->engine) > 1 &&
             getenv("DS4_MTP_SPEC_DISABLE") == NULL)
         {
             if (j->req.ignore_eos) {
@@ -13979,7 +13924,7 @@ decode_again:
             }
 
             if (j->req.one_call && j->req.model_syntax == SERVER_MODEL_SYNTAX_DEEPSEEK41 &&
-                dsml_tracker.first_end && !closing.len) {
+                dsml_tracker.first_end && !is_closing) {
                 const char *end = dsml_tracker.syn->tool_calls_end;
                 const char *tail = text.ptr + dsml_tracker.first_end;
                 while (*tail && isspace((unsigned char)*tail)) tail++;
@@ -13989,7 +13934,8 @@ decode_again:
                     finish = "error";
                     snprintf(err, sizeof(err), "unexpected text after single tool invocation");
                     stop_decode = true;
-                } else ds4_tokenize_rendered_chat(s->engine, end + n, &closing);
+                } else ds4_tokenize_rendered_chat(s->engine, end + n, &given);
+                is_closing = true;
                 break;
             }
             const bool next_greedy = !sample_tool_syntax && !thinking.inside &&
@@ -14020,7 +13966,7 @@ decode_again:
         }
         if (stop_decode) break;
     }
-    ds4_tokens_free(&closing);
+    ds4_tokens_free(&given);
 
     if (text.len) {
         text.len = utf8_stream_safe_len(text.ptr, 0, text.len, false);
@@ -15032,7 +14978,8 @@ static void *client_main(void *arg) {
     char err[160];
     bool ok = false;
     const int ctx_size = s->ctx_size;
-    if (!strcmp(hr.method, "POST") && !strcmp(hr.path, "/v1/messages")) {
+    const bool only_counts = !strcmp(hr.path, "/v1/messages/count_tokens");
+    if (!strcmp(hr.method, "POST") && (only_counts || !strcmp(hr.path, "/v1/messages"))) {
         ok = parse_anthropic_request(s->engine, s, hr.body, s->default_tokens,
                                      ctx_size, &req, err, sizeof(err));
     } else if (!strcmp(hr.method, "POST") && !strcmp(hr.path, "/v1/chat/completions")) {
@@ -15058,6 +15005,13 @@ static void *client_main(void *arg) {
     if (!req.model_from_request) {
         free(req.model);
         req.model = xstrdup(server_model_id_from_engine(s->engine));
+    }
+    if (only_counts) {
+        char count[64];
+        snprintf(count, sizeof(count), "{\"input_tokens\":%d}", req.prompt.len);
+        http_response(fd, s->enable_cors, 200, "application/json", count);
+        request_free(&req);
+        goto done;
     }
     if (request_exceeds_context(&req, ctx_size)) {
         http_error_context_length_exceeded(fd, s->enable_cors, &req, req.prompt.len, ctx_size);

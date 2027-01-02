@@ -1,6 +1,7 @@
 #ifndef DS4_IMAGE_H
 #define DS4_IMAGE_H
 
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -58,6 +59,8 @@ typedef struct {
     uint8_t *types;
     uint32_t *perm;
 } ds4_deepseek4_image_layout;
+
+bool ds4_image_is_picture(const char *path);
 
 int ds4_image_decode_memory(
         ds4_image     *out,

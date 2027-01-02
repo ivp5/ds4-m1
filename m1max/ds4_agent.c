@@ -11441,6 +11441,34 @@ static int worker_force_generated_text(agent_worker *w,
     return rc;
 }
 
+static bool worker_end_calls_unread(agent_worker *w, int token,
+                                    const agent_dsml_parser *p, int max_tokens,
+                                    int *generated, double t0,
+                                    agent_stream_renderer *stream) {
+    static ds4_tokens end;
+    char err[160];
+    if (p->syntax != AGENT_TOOL_SYNTAX_DSML41 || p->state != AGENT_DSML_STRUCTURAL ||
+        p->current.name || !p->calls.len) return false;
+    if (!end.len) ds4_tokenize_rendered_chat(w->engine, "</｜DSML｜ calls>", &end);
+    const char *written = p->raw + p->parse_pos;
+    size_t left = p->raw_len - p->parse_pos;
+    int i = 0;
+    for (; i < end.len && left; i++) {
+        size_t n = 0;
+        char *text = ds4_token_text(w->engine, end.v[i], &n);
+        const bool is_same = n <= left && !memcmp(text, written, n);
+        free(text);
+        if (!is_same) return false;
+        written += n;
+        left -= n;
+    }
+    if (i == end.len || end.v[i] != token || end.len - i > max_tokens - *generated)
+        return false;
+    for (; i < end.len; i++)
+        worker_finish_generated_token(w, end.v[i], generated, t0, stream, false, err, sizeof(err));
+    return p->state == AGENT_DSML_DONE;
+}
+
 /* ============================================================================
  * Model Worker Thread
  * ============================================================================
@@ -11826,6 +11854,10 @@ static int worker_run_turn(agent_worker *w, const char *user_text) {
                     token != ds4_token_eos(w->engine)) {
                     agent_trace(w, "glm assistant generation stopped before control token id=%d", token);
                 }
+                break;
+            }
+            if (!batch_on && worker_end_calls_unread(w, token, &dsml, max_tokens, &generated, t0, &stream)) {
+                got_tool = true;
                 break;
             }
 

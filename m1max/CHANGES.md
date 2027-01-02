@@ -2,6 +2,16 @@
 
 To update: `git pull`, then `make deepseek-setup`. Only new or changed model files are downloaded.
 
+## 2 January 2027: a crash is fixed, files are read 40% faster
+
+- **Fixed, please update: `ds4-server` and `ds4-agent` could crash at a short message after a long break.** All versions since 31 December had this fault. The crash needed an idle server that programs had contacted some dozens of times, and then a message of fewer than 16 tokens. The conversation in memory was lost. Reported in issue #7, thank you.
+- **Reads files and command output about 40% faster:** about 450 instead of 320 tokens per second, measured over 133 reads in 7 bug fixes on an M1 Max with 64 GB. The two matrix units of the processor now multiply while the GPU works on another part of the text.
+- **Looks at pictures faster.** The model sees a screenshot of full size after about 5 seconds. Before this change the engine needed about 30 seconds for the same picture.
+- **Files are read at full speed in conversations with pictures.** Before this change one picture anywhere in a conversation turned the fast reading off.
+- **More kinds of pictures:** HEIC (photos of an iPhone), WebP, GIF and TIFF. A PNG with a transparent background no longer looks black to the model.
+- **`ds4-server` follows three more requests.** A program can demand a tool call (`tool_choice`: `required`, `any` or the name of one tool). A program can begin the answer itself: the model goes on with a last message of the assistant. `/v1/messages/count_tokens` says how many tokens a conversation has.
+- **`ds4-agent --system`:** an agent with your own instructions starts about 7 seconds sooner. This needs one new model file of 8 MB.
+
 ## 1 January 2027: long tool output in a reopened conversation is read faster
 
 - **Long tool results in a conversation that the engine does not have in memory are read the fast way.** This is the case after a restart, when a saved conversation is opened again, and when a client sends a whole conversation at once. Before this change only a running conversation got the fast reading. 24,300 tokens of a file that a tool returned, on an M1 Max with 64 GB: about 70 seconds instead of 90. Earlier tool results of such a conversation are read the fast way too: 18,400 tokens of a conversation with several tool results took 56 seconds instead of 70.
